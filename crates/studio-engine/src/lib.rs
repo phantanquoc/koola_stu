@@ -1,4 +1,4 @@
-//! Lõi điều phối của Agent Studio, không phụ thuộc giao diện.
+//! Lõi điều phối của KOOLA_Studio, không phụ thuộc giao diện.
 //!
 //! App desktop (Tauri) gọi trực tiếp; nếu sau này cần server dùng chung, chỉ cần
 //! bọc thêm một lớp HTTP mỏng quanh `Engine`.
@@ -7,10 +7,20 @@
 //! Runtime gọi tool đó qua MCP server trên localhost (`mcp.rs`); Rust thực thi (`tools.rs`)
 //! nên trạng thái team (lượt chạy con, hộp thư) nằm trong SQLite, không phụ thuộc runtime.
 
+mod catalog;
+mod conversations;
+mod files;
 mod mcp;
+mod projects;
 mod tools;
 mod workspaces;
 
+pub use catalog::{AgentInput, SaveAgentResult, SaveTeamResult, TeamInput};
+pub use studio_core::{AgentView, TeamView};
+pub use conversations::{ConversationDetail, ConversationRow, PlanRow, TurnRow};
+pub use files::{FileRoot, FileRootRef, RootKind};
+pub use projects::{ProjectInput, ProjectView, RepoInspection};
+pub use studio_workspace::files::{DirListing, FileContent, FileDiff, FileStat, FileStatus, TreeStatus};
 pub use workspaces::{WorkspaceDiff, WorkspaceRow};
 
 use std::collections::{HashMap, HashSet};
@@ -23,16 +33,23 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
-use studio_core::{AgentDef, McpAccess, RunEvent, RunRequest, RuntimeKind, Usage};
+use studio_core::{AgentDef, McpAccess, RunEvent, RunRequest, RuntimeKind, SessionSpec, TeamKind, Usage};
 use studio_runtime::{AgentRuntime, ClaudeSdkRuntime, ManagedAgentsConfig, ManagedAgentsRuntime};
 use tokio::sync::{mpsc, watch};
 
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
     pub db_path: PathBuf,
+    /// Thư mục `agents/*.md` dựng sẵn (chỉ đọc khi đã cài).
     pub agents_dir: PathBuf,
-    /// Thư mục `teams/*.toml`. Không tồn tại thì mọi team do studio tự quản lý.
+    /// Agent của người dùng (tạo mới hoặc sửa từ app); file cùng tên đè lên `agents_dir`. Không tồn tại thì rỗng.
+    pub user_agents_dir: PathBuf,
+    /// Thư mục `teams/*.toml` dựng sẵn: các team mẫu dùng chung.
     pub teams_dir: PathBuf,
+    /// Team của người dùng; file cùng slug đè lên `teams_dir`. Không tồn tại thì rỗng.
+    pub user_teams_dir: PathBuf,
+    /// Thư mục `projects/*.toml`: mỗi project gắn một danh sách team mẫu. Không tồn tại thì chưa có project nào.
+    pub projects_dir: PathBuf,
     pub work_dir: PathBuf,
     pub runner_entry: PathBuf,
     /// `claude.exe` cho runner bản đóng gói; `None` khi dev (SDK tự tìm trong node_modules).
@@ -48,8 +65,12 @@ pub struct EngineConfig {
 pub struct StartRun {
     pub agent: String,
     pub prompt: String,
+    /// Mã project (cột `team` trong DB cũng chứa mã project).
     #[serde(default)]
     pub team: Option<String>,
+    /// Team mẫu của project; bỏ trống thì dùng team mặc định (lượt con luôn kế thừa từ lượt cha).
+    #[serde(default)]
+    pub team_template: Option<String>,
     /// Ghi đè runtime trong file agent, dùng cho spike so sánh.
     #[serde(default)]
     pub runtime: Option<RuntimeKind>,
@@ -76,6 +97,10 @@ pub enum StudioEvent {
     Status(RunStatus),
     /// Việc coding được tạo, xin merge, đã merge hoặc bị huỷ.
     Workspace(WorkspaceRow),
+    /// Kế hoạch được đề xuất, bị thay bằng bản mới hoặc được duyệt.
+    Plan(PlanRow),
+    /// Hội thoại được tạo hoặc đổi tiêu đề.
+    Conversation(ConversationRow),
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -112,7 +137,10 @@ pub struct RunOutcome {
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 pub struct RunRow {
     pub id: String,
+    /// Mã project.
     pub team: String,
+    /// Mã team mẫu; NULL ở lượt chạy cũ.
+    pub team_template: Option<String>,
     pub agent: String,
     pub runtime: String,
     pub model: String,
@@ -129,6 +157,9 @@ pub struct RunRow {
     pub parent_run_id: Option<String>,
     pub depth: i64,
     pub workspace_id: Option<String>,
+    pub conversation_id: Option<String>,
+    /// chat | execute với lượt của lead trong hội thoại.
+    pub turn: Option<String>,
     pub started_at: String,
     pub finished_at: Option<String>,
 }
@@ -150,8 +181,24 @@ pub struct RuntimeSettings {
 
 pub type Sink = Arc<dyn Fn(StudioEvent) + Send + Sync>;
 
-const RUN_COLUMNS: &str = "id, team, agent, runtime, model, prompt, status, result, error, num_turns, \
-     input_tokens, output_tokens, cost_usd, commit_sha, worktree, parent_run_id, depth, workspace_id, started_at, finished_at";
+/// Tham số riêng của lượt chạy trong hội thoại với lead; lượt thường để mặc định.
+#[derive(Debug, Default)]
+pub(crate) struct RunExtras {
+    /// Ghi đè danh sách tool của vai: lượt chat chỉ được đọc và đề xuất kế hoạch.
+    pub tools: Option<Vec<String>>,
+    pub session: Option<SessionSpec>,
+    pub conversation_id: Option<String>,
+    /// chat | execute
+    pub turn: Option<&'static str>,
+    pub user_message: Option<String>,
+    /// Bối cảnh thêm sau khối bối cảnh của team: chế độ làm việc, kế hoạch đã duyệt.
+    pub preamble: Option<String>,
+    /// Team mẫu của hội thoại (nếu `StartRun.team_template` không chỉ định).
+    pub team_template: Option<String>,
+}
+
+const RUN_COLUMNS: &str = "id, team, team_template, agent, runtime, model, prompt, status, result, error, num_turns, \
+     input_tokens, output_tokens, cost_usd, commit_sha, worktree, parent_run_id, depth, workspace_id, conversation_id, turn, started_at, finished_at";
 
 const SETTING_SDK_USES_KEY: &str = "claude_sdk_uses_api_key";
 
@@ -159,7 +206,10 @@ const SETTING_SDK_USES_KEY: &str = "claude_sdk_uses_api_key";
 #[derive(Debug, Clone)]
 pub(crate) struct Caller {
     pub run_id: String,
+    /// Mã project.
     pub team: String,
+    /// Mã team mẫu của lượt chạy.
+    pub team_template: String,
     pub agent: String,
     pub depth: i64,
     pub allowed: Vec<String>,
@@ -178,6 +228,8 @@ pub struct Engine {
     aborts: Mutex<HashMap<String, tokio::task::AbortHandle>>,
     /// Lượt bị người dùng dừng, để ghi trạng thái `cancelled` thay vì `error`.
     cancelled: Mutex<HashSet<String>>,
+    /// Số dòng của tệp chưa theo dõi (cây tệp hỏi lại trạng thái mỗi vài giây).
+    line_cache: studio_workspace::files::LineCache,
 }
 
 impl Engine {
@@ -214,7 +266,12 @@ impl Engine {
             outcomes: Mutex::new(HashMap::new()),
             aborts: Mutex::new(HashMap::new()),
             cancelled: Mutex::new(HashSet::new()),
+            line_cache: Default::default(),
         });
+        // Dữ liệu cũ chưa có team mẫu: gán team mặc định của project. Project lỗi thì bỏ qua, không chặn mở app.
+        if let Err(e) = engine.backfill_team_templates().await {
+            tracing::warn!("không điền được team mẫu cho dữ liệu cũ: {e:#}");
+        }
         let sdk_uses_key = engine.setting(SETTING_SDK_USES_KEY).await?.as_deref() == Some("true");
         engine.configure(api_key, sdk_uses_key).await?;
 
@@ -281,9 +338,9 @@ impl Engine {
         Ok(RuntimeSettings { has_api_key, sdk_uses_api_key, managed_agents_enabled })
     }
 
-    /// Đọc lại thư mục agents mỗi lần, để sửa file `.md` là thấy ngay.
+    /// Agent dựng sẵn chồng với agent của người dùng, đọc lại mỗi lần để sửa file `.md` là thấy ngay.
     pub fn agents(&self) -> Result<Vec<AgentDef>> {
-        AgentDef::load_dir(&self.cfg.agents_dir)
+        Ok(self.agents_with_source()?.into_iter().map(|(a, _)| a).collect())
     }
 
     /// Bắt đầu một lượt chạy do người dùng yêu cầu và trả về ngay.
@@ -293,13 +350,27 @@ impl Engine {
 
     /// Tạo lượt chạy (của người dùng, hoặc lượt con do `assign_task` giao) rồi chạy nền.
     pub(crate) async fn spawn_run(self: &Arc<Self>, req: StartRun, parent: Option<&Caller>) -> Result<StartedRun> {
-        let mut agent = self
-            .agents()?
-            .into_iter()
+        self.spawn_run_with(req, parent, RunExtras::default()).await
+    }
+
+    pub(crate) async fn spawn_run_with(
+        self: &Arc<Self>,
+        req: StartRun,
+        parent: Option<&Caller>,
+        extras: RunExtras,
+    ) -> Result<StartedRun> {
+        let all_agents = self.agents()?;
+        let mut agent = all_agents
+            .iter()
             .find(|a| a.name == req.agent)
+            .cloned()
             .with_context(|| format!("không có agent '{}'", req.agent))?;
         if let Some(rt) = req.runtime {
             agent.runtime = rt;
+        }
+        // Lượt trong hội thoại: engine quyết định tool, nên quyền MCP (Caller.allowed) cũng theo đó.
+        if let Some(tools) = extras.tools {
+            agent.tools = tools;
         }
         let runtime = self
             .runtimes
@@ -308,34 +379,52 @@ impl Engine {
             .get(&agent.runtime)
             .cloned()
             .with_context(|| format!("runtime {:?} chưa bật (chưa có API key?)", agent.runtime))?;
+        // `team` ở đây là MÃ PROJECT (tên cột trong DB giữ nguyên).
         let team = match parent {
             Some(p) => p.team.clone(),
-            None => req.team.unwrap_or_else(|| "default".into()),
+            None => req.team.clone().filter(|t| !t.is_empty()).context("thiếu project (tham số team)")?,
         };
-        if team.is_empty() || !team.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
-            bail!("tên team chỉ gồm chữ, số, '-' và '_'");
+        if !team.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            bail!("mã project chỉ gồm chữ, số, '-' và '_'");
         }
         let depth = parent.map_or(0, |p| p.depth + 1);
         let parent_run_id = parent.map(|p| p.run_id.clone());
-        let team_def = self.team(&team)?;
-        if let Some(t) = &team_def {
-            if !t.has(&agent.name) {
-                bail!("agent '{}' không thuộc team '{}'", agent.name, t.slug);
-            }
+        let project = self
+            .project(&team)?
+            .with_context(|| format!("không có project '{team}'; thêm project trong app hoặc projects/{team}.toml"))?;
+        // Team mẫu: lượt cha (lượt con kế thừa) > tham số rõ ràng > team của hội thoại > team mặc định.
+        let template_slug = match parent {
+            Some(p) => p.team_template.clone(),
+            None => req
+                .team_template
+                .clone()
+                .or_else(|| extras.team_template.clone())
+                .unwrap_or_else(|| project.default_team().to_string()),
+        };
+        let template = self.attached_template(&project, &template_slug)?;
+        if !template.has(&agent.name) {
+            bail!("agent '{}' không thuộc team '{}'", agent.name, template.slug);
         }
 
         // Chọn thư mục làm việc:
         // - có việc (workspace): worktree của việc, commit sau lượt chạy;
-        // - team trỏ tới repo có sẵn: vai chỉ đọc chạy ngay trong repo và KHÔNG commit; vai có
+        // - team code: vai chỉ đọc chạy ngay trong repo của project và KHÔNG commit; vai có
         //   quyền sửa hoặc chạy lệnh bị từ chối, vì phải làm trong worktree của một việc;
-        // - team do studio quản lý: mỗi agent một worktree, commit sau lượt chạy.
+        // - team báo cáo: mỗi agent một worktree trong thư mục work/<project>, commit sau lượt chạy.
         let workspace = match &req.workspace {
-            Some(name) => Some(workspaces::open_for_run(self, &team, name, &agent).await?),
+            Some(name) => {
+                let ws = workspaces::open_for_run(self, &team, name, &agent).await?;
+                let ws_template = ws.team_template.clone().unwrap_or_else(|| project.default_team().to_string());
+                if ws_template != template.slug {
+                    bail!("việc '{name}' thuộc team '{ws_template}', không giao cho team '{}' được", template.slug);
+                }
+                Some(ws)
+            }
             None => None,
         };
-        let (cwd, commit) = match (&workspace, team_def.as_ref().and_then(|t| t.repo.as_ref())) {
+        let (cwd, commit) = match (&workspace, template.kind) {
             (Some(ws), _) => (PathBuf::from(&ws.path), true),
-            (None, Some(repo_path)) => {
+            (None, TeamKind::Code) => {
                 if agent.can_modify() {
                     bail!(
                         "vai '{}' có quyền sửa file hoặc chạy lệnh nên phải làm trong một việc: \
@@ -343,21 +432,28 @@ impl Engine {
                         agent.name
                     );
                 }
-                (studio_workspace::TeamRepo::open_existing(repo_path).await?.root, false)
+                (self.repo_for(&project, TeamKind::Code).await?.root, false)
             }
-            (None, None) => {
-                let repo = studio_workspace::TeamRepo::ensure(self.cfg.work_dir.join(&team)).await?;
+            (None, TeamKind::Report) => {
+                let repo = self.repo_for(&project, TeamKind::Report).await?;
                 (repo.worktree(&agent.name).await?, true)
             }
+        };
+        // Team báo cáo được ĐỌC repo code của project (không sửa).
+        let read_dirs: Vec<PathBuf> = match (&project.repo, template.kind) {
+            (Some(repo), TeamKind::Report) => vec![repo.clone()],
+            _ => Vec::new(),
         };
         let run_id = uuid::Uuid::new_v4();
         let id = run_id.to_string();
 
         let mut prompt = String::new();
-        if let Some(t) = &team_def {
-            prompt.push_str(&workspaces::context_block(t, &agent.name, &cwd, workspace.as_ref()));
-            prompt.push_str("\n\nViệc được giao:\n");
+        prompt.push_str(&workspaces::context_block(&project, &template, &agent.name, &cwd, workspace.as_ref(), &all_agents));
+        if let Some(extra) = &extras.preamble {
+            prompt.push_str("\n\n");
+            prompt.push_str(extra);
         }
+        prompt.push_str(if extras.conversation_id.is_some() { "\n\nNgười dùng:\n" } else { "\n\nViệc được giao:\n" });
         prompt.push_str(&req.prompt);
         // Tin nhắn chờ trong hộp thư được giao kèm lượt chạy mới của agent nhận.
         let inbox = tools::take_inbox(&self.pool, &team, &agent.name).await?;
@@ -369,11 +465,12 @@ impl Engine {
         }
 
         sqlx::query(
-            "INSERT INTO runs (id, team, agent, runtime, model, prompt, worktree, parent_run_id, depth, workspace_id) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO runs (id, team, team_template, agent, runtime, model, prompt, worktree, parent_run_id, depth, \
+             workspace_id, conversation_id, turn, user_message) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(&team)
+        .bind(&template.slug)
         .bind(&agent.name)
         .bind(runtime.name())
         .bind(&agent.model)
@@ -382,6 +479,9 @@ impl Engine {
         .bind(&parent_run_id)
         .bind(depth)
         .bind(workspace.as_ref().map(|w| w.id.clone()))
+        .bind(&extras.conversation_id)
+        .bind(extras.turn)
+        .bind(&extras.user_message)
         .execute(&self.pool)
         .await?;
 
@@ -392,7 +492,14 @@ impl Engine {
             let token = uuid::Uuid::new_v4().simple().to_string();
             self.callers.lock().unwrap().insert(
                 token.clone(),
-                Caller { run_id: id.clone(), team: team.clone(), agent: agent.name.clone(), depth, allowed },
+                Caller {
+                    run_id: id.clone(),
+                    team: team.clone(),
+                    team_template: template.slug.clone(),
+                    agent: agent.name.clone(),
+                    depth,
+                    allowed,
+                },
             );
             Some(McpAccess { url: self.mcp_url.clone(), token })
         };
@@ -407,8 +514,12 @@ impl Engine {
             status: "running".into(),
         }));
 
-        let request = RunRequest { run_id, agent, prompt, cwd: cwd.clone(), max_budget_usd: req.max_budget_usd, mcp };
+        let request =
+            RunRequest { run_id, agent, prompt, cwd: cwd.clone(), max_budget_usd: req.max_budget_usd, mcp, session: extras.session, read_dirs };
         let engine = self.clone();
+        // Commit sau lượt chạy, trừ file chỉ để trên máy (`copy_files` của project code, như `.env`).
+        let keep_out = if template.kind == TeamKind::Code { project.copy_files.clone() } else { Vec::new() };
+        let commit = commit.then_some(keep_out);
         tokio::spawn(async move { engine.drive(runtime, request, team, parent_run_id, commit, done_tx).await });
         Ok(StartedRun { id, worktree: cwd })
     }
@@ -419,7 +530,8 @@ impl Engine {
         req: RunRequest,
         team: String,
         parent_run_id: Option<String>,
-        commit: bool,
+        // `Some(giữ_lại)`: commit worktree sau lượt chạy, trừ các đường dẫn `giữ_lại`.
+        commit: Option<Vec<String>>,
         done_tx: watch::Sender<Option<RunOutcome>>,
     ) {
         let id = req.run_id.to_string();
@@ -474,10 +586,17 @@ impl Engine {
         }
 
         // Không bao giờ commit vào repo của người dùng; chỉ commit trong worktree.
-        let commit = if commit {
-            studio_workspace::commit_all(&cwd, &format!("{agent}: lượt chạy {id}")).await.ok().flatten()
-        } else {
-            None
+        let commit = match &commit {
+            Some(keep_out) => {
+                match studio_workspace::commit_all(&cwd, &format!("{agent}: lượt chạy {id}"), keep_out).await {
+                    Ok(sha) => sha,
+                    Err(e) => {
+                        tracing::warn!(run_id = %id, "không commit được worktree: {e:#}");
+                        None
+                    }
+                }
+            }
+            None => None,
         };
         let outcome = match self.finish(&id, &agent, terminal, summed, commit, cancelled).await {
             Ok(o) => o,

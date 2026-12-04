@@ -1,9 +1,14 @@
-//! Kiểu dùng chung của Agent Studio: định nghĩa agent và giao thức chạy.
+//! Kiểu dùng chung của KOOLA_Studio: định nghĩa agent và giao thức chạy.
 
 pub mod agent;
 pub mod protocol;
-pub mod team;
+pub mod project;
+mod common;
+pub mod template;
+pub mod catalog;
 
-pub use agent::{AgentDef, RuntimeKind, STUDIO_TOOL_PREFIX};
-pub use protocol::{McpAccess, RunEvent, RunRequest, Usage};
-pub use team::TeamDef;
+pub use agent::{AgentDef, RuntimeKind, STUDIO_TOOL_PREFIX, check_agent_name, is_modifying_tool};
+pub use catalog::{AgentView, Source, TeamView, check_new_team_slug, check_team_rules, composition_warnings, merge_agents, merge_teams};
+pub use project::ProjectDef;
+pub use protocol::{McpAccess, RunEvent, RunRequest, SessionSpec, Usage};
+pub use template::{TeamKind, TeamTemplate};

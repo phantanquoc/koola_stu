@@ -23,6 +23,20 @@ pub struct RunRequest {
     /// MCP server của studio cho lượt chạy này (chỉ có khi vai khai báo tool `studio.*`).
     #[serde(default)]
     pub mcp: Option<McpAccess>,
+    /// Phiên hội thoại nối tiếp qua nhiều lượt (chat với lead). `None`: lượt chạy độc lập,
+    /// không lưu phiên. Runtime không hỗ trợ phiên thì bỏ qua.
+    #[serde(default)]
+    pub session: Option<SessionSpec>,
+    /// Thư mục agent được đọc thêm (chỉ đọc), ví dụ repo code của project khi team báo cáo chạy ở thư mục riêng.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read_dirs: Vec<PathBuf>,
+}
+
+/// Phiên Agent SDK: lượt đầu tạo phiên với `id` cho trước, các lượt sau `resume` đúng phiên đó.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionSpec {
+    pub id: String,
+    pub resume: bool,
 }
 
 /// Địa chỉ và token MCP của studio. Token gắn với đúng một lượt chạy và hết hạn khi lượt chạy xong.

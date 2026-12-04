@@ -1,0 +1,12 @@
+# Project mẫu: repo todo-api đi kèm. Repo tương đối được tính từ thư mục gốc của KOOLA_Studio.
+name = "todo-api (mẫu)"
+repo = "samples/todo-api"
+base_branch = "main"
+test_command = "npm test"
+# Nấc tự động: 1 = bạn duyệt kế hoạch và bấm Merge; 2 = kế hoạch tự duyệt, bạn chỉ bấm Merge.
+autonomy = 1
+# Worktree của mỗi việc chỉ có file trong git: chưa cài thư viện, chưa có .env.
+# setup_command = "npm ci"
+# copy_files = [".env"]
+# Team mẫu được gắn (tên file trong teams/); team đầu tiên là mặc định.
+teams = ["coding"]

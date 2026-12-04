@@ -2,6 +2,7 @@
 
 import { query } from "@anthropic-ai/claude-agent-sdk";
 import { makeGuard } from "./guard.js";
+import { readDirOptions } from "./options.js";
 import type { RunEvent, RunRequest, Usage } from "./protocol.js";
 
 const STUDIO_PREFIX = "studio.";
@@ -38,12 +39,22 @@ async function main(): Promise<void> {
     ? { studio: { type: "http" as const, url: req.mcp.url, headers: { Authorization: `Bearer ${req.mcp.token}` } } }
     : undefined;
 
+  // Chat với lead: một phiên SDK cho cả hội thoại, để lead nhớ phần code đã đọc và đã bàn.
+  const session = req.session
+    ? req.session.resume
+      ? { resume: req.session.id }
+      : { sessionId: req.session.id }
+    : {};
+
   const q = query({
     prompt: req.prompt,
     options: {
+      ...session,
       model: agent.model,
       effort: agent.effort ?? undefined,
       cwd: req.cwd,
+      // Thư mục đọc thêm chỉ để đọc: guard vẫn chặn mọi lần ghi ngoài cwd.
+      ...readDirOptions(req),
       // Giữ cách dùng tool của Claude Code, thêm role prompt của vai.
       systemPrompt: { type: "preset", preset: "claude_code", append: agent.prompt },
       tools: builtins,
@@ -55,11 +66,14 @@ async function main(): Promise<void> {
       settingSources: [],
       maxTurns: agent.maxTurns ?? undefined,
       maxBudgetUsd: req.max_budget_usd ?? undefined,
-      persistSession: false,
+      // Chỉ lưu phiên khi có hội thoại cần nối tiếp.
+      persistSession: Boolean(req.session),
       // Bản đóng gói (runner .exe) không có node_modules: app chỉ đường tới claude.exe.
       pathToClaudeCodeExecutable: process.env.STUDIO_CLAUDE_EXE || undefined,
       hooks: { PreToolUse: [{ hooks: [makeGuard(req.cwd)] }] },
-      env: { ...process.env, CLAUDE_AGENT_SDK_CLIENT_APP: "agent-studio/0.1" },
+      // Auto memory (~/.claude/projects/<dự án>/memory/) được đọc bất kể settingSources:
+      // tắt để agent không mang theo trí nhớ ngầm từ các phiên Claude Code khác trên máy.
+      env: { ...process.env, CLAUDE_AGENT_SDK_CLIENT_APP: "koola-studio/0.1", CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1" },
     },
   });
 

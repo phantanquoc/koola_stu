@@ -1,8 +1,9 @@
-# Team coding. Đổi `repo` sang đường dẫn repo thật của bạn (tuyệt đối, hoặc tương đối từ thư mục gốc của Agent Studio).
+# Team mẫu "Coding": làm việc trên repo code của project (mỗi việc một nhánh và worktree riêng).
+# Dùng chung cho nhiều project; repo, lệnh test, nấc tự động nằm trong projects/<mã>.toml.
 name = "Coding"
+# Agent điều phối và các thành viên, là tên file trong agents/.
 lead = "tech-lead"
 members = ["coder", "tester", "reviewer"]
-repo = "samples/todo-api"
-base_branch = "main"
-test_command = "npm test"
+# "code" = làm trên repo của project; "report" = ghi báo cáo vào thư mục work/<project>.
+kind = "code"
 max_review_rounds = 3

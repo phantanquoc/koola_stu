@@ -1,4 +1,4 @@
-// Gọi lõi Rust qua lệnh Tauri. Kiểu khớp với studio-engine; sau này sinh tự động bằng ts-rs.
+// KOOLA_Studio: gọi lõi Rust qua lệnh Tauri. Kiểu khớp với studio-engine; sau này sinh tự động bằng ts-rs.
 
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
@@ -10,23 +10,161 @@ export interface AgentDef {
   effort: string | null;
   runtime: "claude-sdk" | "managed-agents";
   tools: string[];
+  /** null: dùng mặc định của runner. */
+  maxTurns: number | null;
   prompt: string;
 }
 
-export interface TeamDef {
+/** Nguồn của một định nghĩa: đóng sẵn, đóng sẵn nhưng đã sửa, hoặc người dùng tự tạo. */
+export type DefSource = "builtin" | "modified" | "custom";
+/** used_by: mã các team đang dùng vai này. */
+/** capability do backend tính: "viết code" | "chạy lệnh, không sửa file" | "chỉ đọc". */
+export type AgentView = AgentDef & { source: DefSource; used_by: string[]; capability: string };
+export interface AgentInput {
+  name: string;
+  description: string;
+  model: string;
+  effort: string | null;
+  tools: string[];
+  maxTurns: number | null;
+  prompt: string;
+}
+export interface SaveResult<T> { item: T; warnings: string[] }
+
+/** Project: repo (có thể không có) + danh sách team mẫu; team đầu tiên là mặc định. */
+export interface ProjectDef {
+  slug: string;
+  name: string;
+  /** null: project không có repo. */
+  repo: string | null;
+  base_branch: string;
+  test_command: string | null;
+  setup_command: string | null;
+  copy_files: string[];
+  /** 1: duyệt kế hoạch và merge tay; 2: kế hoạch tự duyệt, merge tay. */
+  autonomy: number;
+  /** Mã các team mẫu được gắn vào project; phần tử đầu là team mặc định. */
+  teams: string[];
+}
+
+/** Project kèm thư mục báo cáo do app quản lý (work/<project>). */
+export type ProjectView = ProjectDef & { report_dir: string };
+
+/** "code": làm việc trong worktree rồi merge; "report": ghi báo cáo vào thư mục của app, chỉ đọc repo. */
+export type TeamKind = "code" | "report";
+
+/** Team mẫu dùng chung, nằm trong teams/<slug>.toml. */
+export interface TeamTemplate {
   slug: string;
   name: string;
   lead: string;
   members: string[];
-  repo: string | null;
+  kind: TeamKind;
+  max_review_rounds: number;
+}
+
+/** used_by: mã các project đang gắn team này. */
+export type TeamView = TeamTemplate & { source: DefSource; used_by: string[] };
+export interface TeamInput {
+  slug: string;
+  name: string;
+  lead: string;
+  members: string[];
+  kind: TeamKind;
+  max_review_rounds: number;
+}
+
+/** Kết quả đọc thư mục repo, để điền sẵn form thêm project. */
+export interface RepoInspection {
+  root: string;
+  picked_subdir: boolean;
+  branches: string[];
+  current_branch: string | null;
+  base_branch: string | null;
+  dirty: boolean;
+  name: string;
+  slug: string;
+  stack: string[];
+  test_command: string | null;
+  setup_command: string | null;
+  /** File .env* git không theo dõi: nên chép sang worktree của mỗi việc. */
+  local_files: string[];
+  used_by: string | null;
+  warnings: string[];
+}
+
+export interface ProjectInput {
+  slug: string;
+  name: string;
+  /** Chỉ dùng khi thêm; repo của project đã có không đổi được. "" = project không có repo. */
+  repo: string;
   base_branch: string;
   test_command: string | null;
-  max_review_rounds: number;
+  setup_command: string | null;
+  copy_files: string[];
+  autonomy: number;
+  /** Mã các team mẫu; phần tử đầu là team mặc định. */
+  teams: string[];
+}
+
+export interface ConversationRow {
+  id: string;
+  /** Mã project. */
+  team: string;
+  team_template: string | null;
+  title: string;
+  session_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PlanBody {
+  title: string;
+  goal: string;
+  workspace: string;
+  steps: string[];
+  files: string[];
+  acceptance_criteria: string[];
+  risks: string[];
+  risk_level: "low" | "medium" | "high";
+}
+
+export interface PlanRow {
+  id: string;
+  conversation_id: string;
+  version: number;
+  status: "proposed" | "approved" | "superseded";
+  body: PlanBody;
+  created_by_run: string | null;
+  approved_at: string | null;
+  approved_by: "user" | "auto" | null;
+  execution_run: string | null;
+  workspace_id: string | null;
+  created_at: string;
+}
+
+export interface TurnRow {
+  id: string;
+  turn: "chat" | "execute";
+  user_message: string | null;
+  status: "running" | "done" | "error" | "cancelled";
+  result: string | null;
+  error: string | null;
+  cost_usd: number | null;
+  started_at: string;
+  finished_at: string | null;
+}
+
+export interface ConversationDetail {
+  conversation: ConversationRow;
+  turns: TurnRow[];
+  plans: PlanRow[];
 }
 
 export interface RunRow {
   id: string;
   team: string;
+  team_template: string | null;
   agent: string;
   runtime: string;
   model: string;
@@ -38,12 +176,15 @@ export interface RunRow {
   parent_run_id: string | null;
   depth: number;
   workspace_id: string | null;
+  conversation_id: string | null;
+  turn: "chat" | "execute" | null;
   started_at: string;
 }
 
 export interface WorkspaceRow {
   id: string;
   team: string;
+  team_template: string | null;
   name: string;
   branch: string;
   path: string;
@@ -83,7 +224,9 @@ export interface RunStatus {
 export type StudioEvent =
   | ({ kind: "run" } & RunEvent)
   | ({ kind: "status" } & RunStatus)
-  | ({ kind: "workspace" } & WorkspaceRow);
+  | ({ kind: "workspace" } & WorkspaceRow)
+  | ({ kind: "plan" } & PlanRow)
+  | ({ kind: "conversation" } & ConversationRow);
 
 export interface Settings {
   has_api_key: boolean;
@@ -97,18 +240,73 @@ export interface RunDetail {
   events: RunEvent[];
 }
 
+export type FileRootKind = "repo" | "task" | "report";
+/** Gốc cây tệp: repo của project, worktree của một việc (task = id việc), hoặc thư mục báo cáo. */
+export interface FileRootRef { project: string; kind: FileRootKind; task?: string | null }
+export interface FileRoot { kind: FileRootKind; task: string | null; label: string; name: string; parent: string; path: string; has_base: boolean; exists: boolean }
+export interface DirEntry { name: string; rel: string; kind: "dir" | "file" | "link"; size: number | null; mtime_ms: number | null }
+export interface DirListing { entries: DirEntry[]; total: number; truncated: boolean }
+/** `dir`: repo/worktree lồng nhau mà git báo là một mục chưa theo dõi; đó là THƯ MỤC có trên đĩa (không có "/" cuối, status "added", không đếm dòng). */
+export interface FileChange { path: string; status: "added" | "modified" | "deleted"; added: number | null; removed: number | null; dir: boolean }
+/** Trạng thái nhẹ của một đường dẫn (gốc báo cáo: change null, ignored false). */
+export interface FileStatus { change: FileChange | null; ignored: boolean; git_error: string | null }
+export interface TreeStatus { base: string | null; changes: FileChange[]; ignored: string[]; git_error: string | null }
+export interface FileStat { path: string; exists: boolean; is_dir: boolean; size: number | null; mtime_ms: number | null }
+export interface FileContent { path: string; size: number; mtime_ms: number; kind: "text" | "binary"; text: string | null; truncated: boolean }
+export interface FileDiff { patch: string; truncated: boolean }
+
 export const api = {
-  agents: () => invoke<AgentDef[]>("list_agents"),
-  teams: () => invoke<TeamDef[]>("list_teams"),
+  fileRoots: (project: string) => invoke<FileRoot[]>("list_file_roots", { project }),
+  listDir: (root: FileRootRef, rel: string) => invoke<DirListing>("list_dir", { root, rel }),
+  treeStatus: (root: FileRootRef) => invoke<TreeStatus>("tree_status", { root }),
+  fileStatus: (root: FileRootRef, rel: string) => invoke<FileStatus>("file_status", { root, rel }),
+  statFile: (root: FileRootRef, rel: string) => invoke<FileStat>("stat_file", { root, rel }),
+  readFile: (root: FileRootRef, rel: string) => invoke<FileContent>("read_file", { root, rel }),
+  fileDiff: (root: FileRootRef, rel: string) => invoke<FileDiff>("file_diff", { root, rel }),
+  revealFile: (root: FileRootRef, rel: string) => invoke<null>("reveal_file", { root, rel }),
+  agents: () => invoke<AgentView[]>("list_agents"),
+  /** Các công cụ gán được cho vai, theo thứ tự hiển thị (có sẵn trước, rồi "studio.<tên>"). */
+  agentTools: () => invoke<string[]>("list_agent_tools"),
+  saveAgent: (input: AgentInput, create: boolean) => invoke<SaveResult<AgentView>>("save_agent", { input, create }),
+  deleteAgent: (name: string) => invoke<null>("delete_agent", { name }),
+  resetAgent: (name: string) => invoke<AgentView>("reset_agent", { name }),
+  projects: () => invoke<ProjectView[]>("list_projects"),
+  teamTemplates: () => invoke<TeamView[]>("list_team_templates"),
+  saveTeam: (input: TeamInput, create: boolean) => invoke<SaveResult<TeamView>>("save_team", { input, create }),
+  deleteTeam: (slug: string) => invoke<null>("delete_team", { slug }),
+  resetTeam: (slug: string) => invoke<TeamView>("reset_team", { slug }),
+  inspectRepo: (path: string) => invoke<RepoInspection>("inspect_repo", { path }),
+  cloneRepo: (url: string, parentDir: string, folderName: string) =>
+    invoke<string>("clone_repo", { url, parentDir, folderName }),
+  createRepo: (parentDir: string, folderName: string) => invoke<string>("create_repo", { parentDir, folderName }),
+  createProject: (input: ProjectInput) => invoke<ProjectDef>("create_project", { input }),
+  updateProject: (input: ProjectInput) => invoke<ProjectDef>("update_project", { input }),
+  removeProject: (slug: string) => invoke<null>("remove_project", { slug }),
   runs: () => invoke<RunRow[]>("list_runs"),
   run: (id: string) => invoke<RunDetail | null>("get_run", { id }),
-  startRun: (req: { agent: string; prompt: string; team?: string; runtime?: string; max_budget_usd?: number; workspace?: string }) =>
+  startRun: (req: {
+    agent: string;
+    prompt: string;
+    /** Mã project. */
+    team: string;
+    team_template?: string;
+    runtime?: string;
+    max_budget_usd?: number;
+    workspace?: string;
+  }) =>
     invoke<{ id: string; worktree: string }>("start_run", { req }),
   workspaces: (team?: string) => invoke<WorkspaceRow[]>("list_workspaces", { team: team ?? null }),
   workspaceDiff: (id: string) => invoke<WorkspaceDiff>("workspace_diff", { id }),
   mergeWorkspace: (id: string) => invoke<WorkspaceRow>("merge_workspace", { id }),
   discardWorkspace: (id: string) => invoke<WorkspaceRow>("discard_workspace", { id }),
   cancelRun: (id: string) => invoke<number>("cancel_run", { id }),
+  conversations: (team: string) => invoke<ConversationRow[]>("list_conversations", { team }),
+  createConversation: (project: string, teamTemplate?: string | null) =>
+    invoke<ConversationRow>("create_conversation", { project, teamTemplate: teamTemplate ?? null }),
+  conversation: (id: string) => invoke<ConversationDetail | null>("get_conversation", { id }),
+  sendChat: (conversationId: string, text: string) =>
+    invoke<{ id: string; worktree: string }>("send_chat", { conversationId, text }),
+  approvePlan: (planId: string) => invoke<{ id: string; worktree: string }>("approve_plan", { planId }),
   settings: () => invoke<Settings>("get_settings"),
   saveSettings: (apiKey: string | null, sdkUsesApiKey: boolean) =>
     invoke<Settings>("save_settings", { apiKey, sdkUsesApiKey }),

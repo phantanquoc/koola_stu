@@ -1,6 +1,6 @@
 [package]
 name = "studio-desktop"
-description = "Agent Studio – app desktop"
+description = "KOOLA_Studio – app desktop"
 edition.workspace = true
 version.workspace = true
 publish.workspace = true
@@ -15,6 +15,8 @@ anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tauri = { version = "2", features = [] }
+# Hộp thoại chọn thư mục repo khi thêm project.
+tauri-plugin-dialog = "2"
 keyring = "4"
 tracing.workspace = true
 tracing-subscriber.workspace = true

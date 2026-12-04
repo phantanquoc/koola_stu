@@ -1,4 +1,4 @@
-//! App desktop Agent Studio: lõi Rust (`studio-engine`) chạy ngay trong tiến trình app.
+//! App desktop KOOLA_Studio: lõi Rust (`studio-engine`) chạy ngay trong tiến trình app.
 //! Giao diện React gọi các lệnh bên dưới qua `invoke` và nghe event `studio-event`.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -7,8 +7,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde::Serialize;
-use studio_core::{AgentDef, TeamDef};
-use studio_engine::{Engine, EngineConfig, RunDetail, RunRow, RuntimeSettings, StartRun, StartedRun, WorkspaceDiff, WorkspaceRow};
+use studio_core::ProjectDef;
+use studio_engine::{
+    AgentInput, AgentView, SaveAgentResult, SaveTeamResult, TeamInput, TeamView, ConversationDetail, ConversationRow, DirListing, Engine, EngineConfig, FileContent, FileDiff, FileRoot, FileRootRef, FileStat, FileStatus,
+    ProjectInput, ProjectView, RepoInspection, RunDetail, RunRow, RuntimeSettings, StartRun, StartedRun, TreeStatus,
+    WorkspaceDiff, WorkspaceRow,
+};
 use tauri::{Emitter, Manager};
 
 struct AppState(Arc<Engine>);
@@ -94,9 +98,34 @@ async fn clear_api_key(state: tauri::State<'_, AppState>) -> Result<Settings, St
     get_settings(state).await
 }
 
+/// Mọi vai (dựng sẵn và của người dùng), kèm nguồn và các team đang dùng.
 #[tauri::command]
-fn list_agents(state: tauri::State<'_, AppState>) -> Result<Vec<AgentDef>, String> {
-    state.0.agents().map_err(anyhow_err)
+fn list_agents(state: tauri::State<'_, AppState>) -> Result<Vec<AgentView>, String> {
+    state.0.agent_views().map_err(anyhow_err)
+}
+
+/// Tạo (`create` = true) hoặc sửa một vai. Tên vai không đổi được sau khi tạo.
+#[tauri::command]
+async fn save_agent(state: tauri::State<'_, AppState>, input: AgentInput, create: bool) -> Result<SaveAgentResult, String> {
+    state.0.save_agent(input, create).await.map_err(anyhow_err)
+}
+
+/// Chỉ xoá được vai tự tạo và không team nào dùng.
+#[tauri::command]
+async fn delete_agent(state: tauri::State<'_, AppState>, name: String) -> Result<(), String> {
+    state.0.delete_agent(&name).await.map_err(anyhow_err)
+}
+
+/// Bỏ bản sửa của vai dựng sẵn, trả về bản gốc.
+#[tauri::command]
+async fn reset_agent(state: tauri::State<'_, AppState>, name: String) -> Result<AgentView, String> {
+    state.0.reset_agent(&name).await.map_err(anyhow_err)
+}
+
+/// Tool gán được cho một vai (tool có sẵn rồi `studio.<tên>`), theo thứ tự hiển thị.
+#[tauri::command]
+fn list_agent_tools(state: tauri::State<'_, AppState>) -> Vec<String> {
+    state.0.assignable_tools()
 }
 
 #[tauri::command]
@@ -114,9 +143,116 @@ async fn get_run(state: tauri::State<'_, AppState>, id: String) -> Result<Option
     state.0.get_run(&id).await.map_err(anyhow_err)
 }
 
+/// Danh sách project (kèm thư mục báo cáo của từng project).
 #[tauri::command]
-fn list_teams(state: tauri::State<'_, AppState>) -> Result<Vec<TeamDef>, String> {
-    state.0.teams().map_err(anyhow_err)
+fn list_projects(state: tauri::State<'_, AppState>) -> Result<Vec<ProjectView>, String> {
+    state.0.project_views().map_err(anyhow_err)
+}
+
+/// Các team mẫu dùng chung (code / report) để gắn vào project, kèm nguồn và các project đang gắn.
+#[tauri::command]
+fn list_team_templates(state: tauri::State<'_, AppState>) -> Result<Vec<TeamView>, String> {
+    state.0.team_views().map_err(anyhow_err)
+}
+
+/// Tạo (`create` = true) hoặc sửa một team. Mã team không đổi được sau khi tạo.
+#[tauri::command]
+async fn save_team(state: tauri::State<'_, AppState>, input: TeamInput, create: bool) -> Result<SaveTeamResult, String> {
+    state.0.save_team(input, create).await.map_err(anyhow_err)
+}
+
+/// Chỉ xoá được team tự tạo và không project nào gắn.
+#[tauri::command]
+async fn delete_team(state: tauri::State<'_, AppState>, slug: String) -> Result<(), String> {
+    state.0.delete_team(&slug).await.map_err(anyhow_err)
+}
+
+/// Bỏ bản sửa của team dựng sẵn, trả về bản gốc.
+#[tauri::command]
+async fn reset_team(state: tauri::State<'_, AppState>, slug: String) -> Result<TeamView, String> {
+    state.0.reset_team(&slug).await.map_err(anyhow_err)
+}
+
+/// Clone repo từ URL vào `parent_dir/folder_name`, trả về đường dẫn repo.
+#[tauri::command]
+async fn clone_repo(
+    state: tauri::State<'_, AppState>,
+    url: String,
+    parent_dir: String,
+    folder_name: String,
+) -> Result<String, String> {
+    state.0.clone_repo(&url, &parent_dir, &folder_name).await.map_err(anyhow_err)
+}
+
+/// Tạo repo git mới tại `parent_dir/folder_name`, trả về đường dẫn repo.
+#[tauri::command]
+async fn create_repo(state: tauri::State<'_, AppState>, parent_dir: String, folder_name: String) -> Result<String, String> {
+    state.0.create_repo(&parent_dir, &folder_name).await.map_err(anyhow_err)
+}
+
+/// Đọc thư mục repo người dùng chọn để điền sẵn form thêm project.
+#[tauri::command]
+async fn inspect_repo(state: tauri::State<'_, AppState>, path: String) -> Result<RepoInspection, String> {
+    state.0.inspect_repo(&path).await.map_err(anyhow_err)
+}
+
+#[tauri::command]
+async fn create_project(state: tauri::State<'_, AppState>, input: ProjectInput) -> Result<ProjectDef, String> {
+    state.0.create_project(input).await.map_err(anyhow_err)
+}
+
+#[tauri::command]
+async fn update_project(state: tauri::State<'_, AppState>, input: ProjectInput) -> Result<ProjectDef, String> {
+    state.0.update_project(input).await.map_err(anyhow_err)
+}
+
+/// Gỡ project khỏi app (chỉ xoá file cấu hình; repo và lịch sử giữ nguyên).
+#[tauri::command]
+async fn remove_project(state: tauri::State<'_, AppState>, slug: String) -> Result<(), String> {
+    state.0.remove_project(&slug).await.map_err(anyhow_err)
+}
+
+/// Các gốc xem tệp của project: repo, việc đang mở, thư mục báo cáo.
+#[tauri::command]
+async fn list_file_roots(state: tauri::State<'_, AppState>, project: String) -> Result<Vec<FileRoot>, String> {
+    state.0.list_file_roots(&project).await.map_err(anyhow_err)
+}
+
+#[tauri::command]
+async fn list_dir(state: tauri::State<'_, AppState>, root: FileRootRef, rel: String) -> Result<DirListing, String> {
+    state.0.list_dir(&root, &rel).await.map_err(anyhow_err)
+}
+
+#[tauri::command]
+async fn tree_status(state: tauri::State<'_, AppState>, root: FileRootRef) -> Result<TreeStatus, String> {
+    state.0.tree_status(&root).await.map_err(anyhow_err)
+}
+
+/// Trạng thái của một đường dẫn: rẻ hơn `tree_status` khi chỉ cần một tệp.
+#[tauri::command]
+async fn file_status(state: tauri::State<'_, AppState>, root: FileRootRef, rel: String) -> Result<FileStatus, String> {
+    state.0.file_status(&root, &rel).await.map_err(anyhow_err)
+}
+
+#[tauri::command]
+async fn stat_file(state: tauri::State<'_, AppState>, root: FileRootRef, rel: String) -> Result<FileStat, String> {
+    state.0.stat_file(&root, &rel).await.map_err(anyhow_err)
+}
+
+#[tauri::command]
+async fn read_file(state: tauri::State<'_, AppState>, root: FileRootRef, rel: String) -> Result<FileContent, String> {
+    state.0.read_file(&root, &rel).await.map_err(anyhow_err)
+}
+
+#[tauri::command]
+async fn file_diff(state: tauri::State<'_, AppState>, root: FileRootRef, rel: String) -> Result<FileDiff, String> {
+    state.0.file_diff(&root, &rel).await.map_err(anyhow_err)
+}
+
+/// Hiện tệp trong trình quản lý tệp của hệ điều hành (không mở tệp bằng ứng dụng nào).
+#[tauri::command]
+async fn reveal_file(state: tauri::State<'_, AppState>, root: FileRootRef, rel: String) -> Result<(), String> {
+    state.0.reveal_file(&root, &rel).await.map_err(anyhow_err)
 }
 
 #[tauri::command]
@@ -140,6 +276,37 @@ async fn discard_workspace(state: tauri::State<'_, AppState>, id: String) -> Res
     state.0.discard_workspace(&id).await.map_err(anyhow_err)
 }
 
+#[tauri::command]
+async fn list_conversations(state: tauri::State<'_, AppState>, team: String) -> Result<Vec<ConversationRow>, String> {
+    state.0.list_conversations(&team).await.map_err(anyhow_err)
+}
+
+#[tauri::command]
+async fn create_conversation(
+    state: tauri::State<'_, AppState>,
+    project: String,
+    team_template: Option<String>,
+) -> Result<ConversationRow, String> {
+    state.0.create_conversation(&project, team_template.as_deref()).await.map_err(anyhow_err)
+}
+
+#[tauri::command]
+async fn get_conversation(state: tauri::State<'_, AppState>, id: String) -> Result<Option<ConversationDetail>, String> {
+    state.0.conversation(&id).await.map_err(anyhow_err)
+}
+
+/// Người dùng gửi tin cho lead trong một hội thoại.
+#[tauri::command]
+async fn send_chat(state: tauri::State<'_, AppState>, conversation_id: String, text: String) -> Result<StartedRun, String> {
+    state.0.send_chat(&conversation_id, &text).await.map_err(anyhow_err)
+}
+
+/// Chỉ người dùng gọi được (qua nút Duyệt): lead không có đường nào tự duyệt kế hoạch của mình.
+#[tauri::command]
+async fn approve_plan(state: tauri::State<'_, AppState>, plan_id: String) -> Result<StartedRun, String> {
+    state.0.approve_plan(&plan_id, "user").await.map_err(anyhow_err)
+}
+
 /// Người dùng dừng một lượt chạy (và các lượt con của nó).
 #[tauri::command]
 async fn cancel_run(state: tauri::State<'_, AppState>, id: String) -> Result<usize, String> {
@@ -149,38 +316,60 @@ async fn cancel_run(state: tauri::State<'_, AppState>, id: String) -> Result<usi
 /// Thư mục mặc định khi chạy dev từ repo. Bản phát hành sẽ đóng gói `agents/` và runner
 /// làm resource/sidecar; hiện có thể ghi đè bằng biến môi trường.
 fn repo_path(rel: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").join(rel)
+    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").join(rel);
+    // `absolute` gỡ `..` trên Windows để đường dẫn hiển thị gọn; lỗi thì dùng nguyên bản.
+    std::path::absolute(&p).unwrap_or(p)
 }
 
 fn env_path(key: &str, default: PathBuf) -> PathBuf {
     std::env::var_os(key).map(PathBuf::from).unwrap_or(default)
 }
 
-/// Đường dẫn runner, thư mục agents và claude.exe.
-/// - Dev (`debug_assertions`): runner `main.js` chạy bằng node, `agents/` trong repo, SDK tự tìm claude.exe.
-/// - Bản phát hành: runner đóng gói nằm cạnh app (sidecar `runner-claude`), `agents/` và
-///   (nếu đóng gói kèm) `claude/claude.exe` nằm trong thư mục resource của bản cài.
+/// Đường dẫn runner, thư mục agents, team mẫu (`teams/`), project (`projects/`) và claude.exe.
+/// - Dev (`debug_assertions`): runner `main.js` chạy bằng node; `agents/`, `teams/`, `projects/` trong repo;
+///   agent và team người dùng tạo hoặc sửa nằm ở `.studio/agents`, `.studio/teams` (đã gitignore);
+///   SDK tự tìm claude.exe.
+/// - Bản phát hành: runner đóng gói nằm cạnh app (sidecar `runner-claude`); `agents/`, `teams/` (team mẫu)
+///   và (nếu đóng gói kèm) `claude/claude.exe` nằm trong thư mục resource của bản cài (chỉ đọc). Project, agent
+///   và team người dùng thêm hoặc sửa nằm trong thư mục dữ liệu của app, để cài lại hay nâng cấp không làm mất.
 /// Biến môi trường luôn được ưu tiên.
-fn bundled_paths(app: &tauri::App) -> anyhow::Result<(PathBuf, PathBuf, PathBuf, Option<PathBuf>)> {
+fn bundled_paths(app: &tauri::App) -> anyhow::Result<BundledPaths> {
     let claude_env = std::env::var_os("STUDIO_CLAUDE_EXE").map(PathBuf::from);
     if cfg!(debug_assertions) {
-        return Ok((
-            env_path("STUDIO_RUNNER_ENTRY", repo_path("runner-claude/dist/main.js")),
-            env_path("STUDIO_AGENTS_DIR", repo_path("agents")),
-            env_path("STUDIO_TEAMS_DIR", repo_path("teams")),
-            claude_env,
-        ));
+        return Ok(BundledPaths {
+            runner_entry: env_path("STUDIO_RUNNER_ENTRY", repo_path("runner-claude/dist/main.js")),
+            agents_dir: env_path("STUDIO_AGENTS_DIR", repo_path("agents")),
+            user_agents_dir: env_path("STUDIO_USER_AGENTS_DIR", repo_path(".studio/agents")),
+            teams_dir: env_path("STUDIO_TEAMS_DIR", repo_path("teams")),
+            user_teams_dir: env_path("STUDIO_USER_TEAMS_DIR", repo_path(".studio/teams")),
+            projects_dir: env_path("STUDIO_PROJECTS_DIR", repo_path("projects")),
+            claude_exe: claude_env,
+        });
     }
     let exe_dir = std::env::current_exe()?.parent().map(PathBuf::from).unwrap_or_default();
     let runner = exe_dir.join(if cfg!(windows) { "runner-claude.exe" } else { "runner-claude" });
     let resources = app.path().resource_dir()?;
+    let data = app.path().app_data_dir()?;
     let bundled_claude = resources.join("claude").join(if cfg!(windows) { "claude.exe" } else { "claude" });
-    Ok((
-        env_path("STUDIO_RUNNER_ENTRY", runner),
-        env_path("STUDIO_AGENTS_DIR", resources.join("agents")),
-        env_path("STUDIO_TEAMS_DIR", resources.join("teams")),
-        claude_env.or_else(|| bundled_claude.exists().then_some(bundled_claude)),
-    ))
+    Ok(BundledPaths {
+        runner_entry: env_path("STUDIO_RUNNER_ENTRY", runner),
+        agents_dir: env_path("STUDIO_AGENTS_DIR", resources.join("agents")),
+        user_agents_dir: env_path("STUDIO_USER_AGENTS_DIR", data.join("agents")),
+        teams_dir: env_path("STUDIO_TEAMS_DIR", resources.join("teams")),
+        user_teams_dir: env_path("STUDIO_USER_TEAMS_DIR", data.join("teams")),
+        projects_dir: env_path("STUDIO_PROJECTS_DIR", data.join("projects")),
+        claude_exe: claude_env.or_else(|| bundled_claude.exists().then_some(bundled_claude)),
+    })
+}
+
+struct BundledPaths {
+    runner_entry: PathBuf,
+    agents_dir: PathBuf,
+    user_agents_dir: PathBuf,
+    teams_dir: PathBuf,
+    user_teams_dir: PathBuf,
+    projects_dir: PathBuf,
+    claude_exe: Option<PathBuf>,
 }
 
 fn main() {
@@ -189,24 +378,28 @@ fn main() {
         .init();
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let data = app.path().app_data_dir()?;
             let home = app.path().home_dir()?;
-            let (runner_entry, agents_dir, teams_dir, claude_exe) = bundled_paths(app)?;
+            let p = bundled_paths(app)?;
             let cfg = EngineConfig {
                 db_path: env_path("STUDIO_DB", data.join("studio.db")),
-                agents_dir,
-                teams_dir,
-                // Giống ảnh chụp: mỗi team một thư mục làm việc trong thư mục người dùng.
+                agents_dir: p.agents_dir,
+                user_agents_dir: p.user_agents_dir,
+                teams_dir: p.teams_dir,
+                user_teams_dir: p.user_teams_dir,
+                projects_dir: p.projects_dir,
+                // Thư mục làm việc (báo cáo) của mỗi project nằm trong thư mục người dùng.
                 work_dir: env_path("STUDIO_WORK_DIR", home.join("AgentStudio").join("work")),
-                runner_entry,
-                claude_exe,
+                runner_entry: p.runner_entry,
+                claude_exe: p.claude_exe,
                 anthropic_api_key: current_key().0,
                 anthropic_base_url: std::env::var("ANTHROPIC_BASE_URL").unwrap_or_else(|_| "https://api.anthropic.com".into()),
                 managed_environment_id: std::env::var("MANAGED_ENVIRONMENT_ID").ok().filter(|k| !k.is_empty()),
                 managed_lock_path: data.join("managed-agents.lock.json"),
             };
-            tracing::info!(db = %cfg.db_path.display(), work = %cfg.work_dir.display(), "mở Agent Studio");
+            tracing::info!(db = %cfg.db_path.display(), work = %cfg.work_dir.display(), "mở KOOLA_Studio");
             let handle = app.handle().clone();
             let sink = Arc::new(move |event: studio_engine::StudioEvent| {
                 if let Err(e) = handle.emit("studio-event", &event) {
@@ -219,19 +412,46 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             list_agents,
+            save_agent,
+            delete_agent,
+            reset_agent,
+            list_agent_tools,
             start_run,
             list_runs,
             get_run,
             get_settings,
             save_settings,
             clear_api_key,
-            list_teams,
+            list_projects,
+            list_team_templates,
+            save_team,
+            delete_team,
+            reset_team,
+            clone_repo,
+            create_repo,
             list_workspaces,
             workspace_diff,
             merge_workspace,
             discard_workspace,
-            cancel_run
+            cancel_run,
+            list_conversations,
+            create_conversation,
+            get_conversation,
+            send_chat,
+            approve_plan,
+            inspect_repo,
+            create_project,
+            update_project,
+            remove_project,
+            list_file_roots,
+            list_dir,
+            tree_status,
+            file_status,
+            stat_file,
+            read_file,
+            file_diff,
+            reveal_file
         ])
         .run(tauri::generate_context!())
-        .expect("không khởi động được Agent Studio");
+        .expect("không khởi động được KOOLA_Studio");
 }

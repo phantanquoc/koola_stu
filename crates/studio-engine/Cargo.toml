@@ -16,6 +16,8 @@ tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 axum.workspace = true
+# Sửa teams/<slug>.toml mà vẫn giữ chú thích người dùng viết.
+toml_edit = "0.25"
 
 [dev-dependencies]
 reqwest.workspace = true

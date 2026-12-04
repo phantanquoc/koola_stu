@@ -1,24 +1,39 @@
-//! Việc coding (workspace): một nhánh `studio/<tên>` và worktree riêng trong repo của team.
+//! Việc (workspace): một nhánh `studio/<tên>` và worktree riêng trong repo làm việc của project.
 //!
-//! Agent tạo việc, sửa code trong worktree, rồi `request_merge`. Chỉ người dùng (qua app) mới
+//! Team code làm trên repo của project; team báo cáo làm trong thư mục `work/<project>` do app quản lý.
+//! Agent tạo việc, sửa trong worktree, rồi `request_merge`. Chỉ người dùng (qua app) mới
 //! merge vào nhánh gốc hoặc huỷ việc. Studio không bao giờ push.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
-use studio_core::{AgentDef, TeamDef};
+use studio_core::{AgentDef, ProjectDef, TeamKind, TeamTemplate};
 use studio_workspace::TeamRepo;
 
 use crate::{Engine, StudioEvent};
 
-/// Bản vá dài hơn mức này bị cắt khi trả cho model hoặc giao diện.
-const PATCH_LIMIT: usize = 80_000;
+/// Trần thời gian cho `setup_command` (cài thư viện lần đầu có thể lâu).
+const SETUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// Kết quả chuẩn bị worktree của một việc mới.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct WorktreePrep {
+    pub copied_files: Vec<String>,
+    /// Có trong `copy_files` nhưng không thấy trong repo chính.
+    pub missing_files: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub copy_error: Option<String>,
+    pub setup: Option<studio_workspace::SetupOutcome>,
+}
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 pub struct WorkspaceRow {
     pub id: String,
+    /// Mã project.
     pub team: String,
+    /// Mã team mẫu tạo việc; NULL ở dữ liệu cũ chưa được điền lại.
+    pub team_template: Option<String>,
     pub name: String,
     pub branch: String,
     pub path: String,
@@ -40,17 +55,45 @@ pub struct WorkspaceDiff {
     pub truncated: bool,
 }
 
-const COLUMNS: &str = "id, team, name, branch, path, base_branch, base_commit, status, summary, \
+const COLUMNS: &str = "id, team, team_template, name, branch, path, base_branch, base_commit, status, summary, \
      created_by_run, merge_commit, created_at, updated_at";
 
 /// Khối bối cảnh đặt trước việc được giao, để agent biết mình đang ở đâu và chạy test thế nào.
-pub(crate) fn context_block(team: &TeamDef, agent: &str, cwd: &Path, ws: Option<&WorkspaceRow>) -> String {
-    let mut s = String::from("Bối cảnh do Agent Studio cung cấp:\n");
+pub(crate) fn context_block(
+    project: &ProjectDef,
+    team: &TeamTemplate,
+    agent: &str,
+    cwd: &Path,
+    ws: Option<&WorkspaceRow>,
+    agents: &[AgentDef],
+) -> String {
+    let code = team.kind == TeamKind::Code;
+    let mut s = String::from("Bối cảnh do KOOLA_Studio cung cấp:\n");
+    s.push_str(&format!("- Project: {} ({})\n", project.name, project.slug));
     s.push_str(&format!("- Team: {} ({})\n", team.name, team.slug));
-    if let Some(repo) = &team.repo {
-        s.push_str(&format!("- Repo: {} (nhánh gốc: {})\n", repo.display(), team.base_branch));
+    // Lead cần biết tên và khả năng thật của từng vai, vì team có thể do người dùng tự đặt.
+    if team.lead == agent {
+        let mut any = false;
+        for def in team.members.iter().filter_map(|m| agents.iter().find(|a| &a.name == m)) {
+            let description = def.description.trim().replace('\n', " ");
+            s.push_str(&format!("- Thành viên: {} — {} ({})\n", def.name, description, def.capability()));
+            any = true;
+        }
+        if any {
+            s.push_str("- Chỉ giao việc cho các thành viên trên; tên vai lấy đúng như danh sách.\n");
+        }
     }
-    s.push_str(&format!("- Thư mục làm việc của bạn: {}\n", cwd.display()));
+    if code {
+        if let Some(repo) = &project.repo {
+            s.push_str(&format!("- Repo: {} (nhánh gốc: {})\n", repo.display(), project.base_branch));
+        }
+        s.push_str(&format!("- Thư mục làm việc của bạn: {}\n", cwd.display()));
+    } else {
+        s.push_str(&format!("- Thư mục làm việc của bạn, ghi báo cáo và file kết quả vào đây: {}\n", cwd.display()));
+        if let Some(repo) = &project.repo {
+            s.push_str(&format!("- Repo code của project (chỉ đọc): {}\n", repo.display()));
+        }
+    }
     match ws {
         Some(w) => {
             s.push_str(&format!(
@@ -71,13 +114,26 @@ pub(crate) fn context_block(team: &TeamDef, agent: &str, cwd: &Path, ws: Option<
                 ));
             }
         }
-        None if team.repo.is_some() => {
+        None if code && project.repo.is_some() => {
             s.push_str("- Bạn đang đọc repo chính: chỉ đọc, không sửa. Sửa code phải làm trong một việc (workspace).\n")
         }
         None => {}
     }
-    if let Some(cmd) = &team.test_command {
-        s.push_str(&format!("- Lệnh chạy test: `{cmd}` (chạy trong thư mục làm việc)\n"));
+    if code {
+        if let Some(cmd) = &project.test_command {
+            s.push_str(&format!("- Lệnh chạy test: `{cmd}` (chạy trong thư mục làm việc)\n"));
+        }
+        if let Some(cmd) = &project.setup_command {
+            s.push_str(&format!(
+                "- Worktree của mỗi việc đã chạy sẵn `{cmd}` khi tạo; chỉ chạy lại khi bạn đổi danh sách thư viện.\n"
+            ));
+        }
+        if !project.copy_files.is_empty() {
+            s.push_str(&format!(
+                "- File chỉ để trên máy, chép từ repo chính và không bao giờ được commit: {}. Đừng đưa nội dung của chúng vào code hay câu trả lời.\n",
+                project.copy_files.join(", ")
+            ));
+        }
     }
     s.push_str(&format!("- Số vòng sửa tối đa cho một việc: {}\n", team.max_review_rounds));
     s.push_str("- Không push, không merge, không đổi nhánh: người dùng sẽ duyệt và merge trong app.");
@@ -119,24 +175,85 @@ pub(crate) async fn open_for_run(engine: &Engine, team: &str, name: &str, agent:
 }
 
 impl Engine {
-    pub fn teams(&self) -> Result<Vec<TeamDef>> {
-        TeamDef::load_dir(&self.cfg.teams_dir)
+    /// Các team mẫu dựng sẵn chồng với team của người dùng, đọc lại mỗi lần để sửa file là thấy ngay.
+    pub fn team_templates(&self) -> Result<Vec<TeamTemplate>> {
+        Ok(self.teams_with_source()?.into_iter().map(|(t, _)| t).collect())
     }
 
-    pub fn team(&self, slug: &str) -> Result<Option<TeamDef>> {
-        Ok(self.teams()?.into_iter().find(|t| t.slug == slug))
+    pub fn team_template(&self, slug: &str) -> Result<Option<TeamTemplate>> {
+        Ok(self.team_templates()?.into_iter().find(|t| t.slug == slug))
     }
 
-    async fn team_repo(&self, team: &str) -> Result<(TeamRepo, String)> {
-        match self.team(team)? {
-            Some(TeamDef { repo: Some(path), base_branch, .. }) => Ok((TeamRepo::open_existing(path).await?, base_branch)),
-            Some(t) => Ok((TeamRepo::ensure(self.cfg.work_dir.join(team)).await?, t.base_branch)),
-            None => Ok((TeamRepo::ensure(self.cfg.work_dir.join(team)).await?, "main".into())),
+    /// Đọc `projects/` nhưng chưa kiểm team gắn vào (dùng khi chỉ cần danh sách project).
+    pub(crate) fn load_projects(&self) -> Result<Vec<ProjectDef>> {
+        ProjectDef::load_dir(&self.cfg.projects_dir)
+    }
+
+    /// Các project, đã kiểm mọi team gắn vào có file mẫu và hợp với repo. Lỗi nêu rõ project hỏng.
+    pub fn projects(&self) -> Result<Vec<ProjectDef>> {
+        let projects = self.load_projects()?;
+        let templates = self.team_templates()?;
+        for p in &projects {
+            p.check_teams(&templates).with_context(|| format!("project '{}' không hợp lệ", p.slug))?;
+        }
+        Ok(projects)
+    }
+
+    pub fn project(&self, slug: &str) -> Result<Option<ProjectDef>> {
+        Ok(self.projects()?.into_iter().find(|p| p.slug == slug))
+    }
+
+    /// Thư mục báo cáo do app quản lý của project: `work/<project>`.
+    pub fn report_dir(&self, project: &str) -> PathBuf {
+        self.cfg.work_dir.join(project)
+    }
+
+    /// Team mẫu phải được gắn vào project, trả về bản đọc từ `teams/`.
+    pub(crate) fn attached_template(&self, project: &ProjectDef, slug: &str) -> Result<TeamTemplate> {
+        if !project.teams.iter().any(|t| t == slug) {
+            bail!("team '{slug}' chưa gắn vào project '{}'", project.slug);
+        }
+        self.team_template(slug)?.with_context(|| format!("không có teams/{slug}.toml"))
+    }
+
+    /// Repo làm việc theo loại team: code → repo có sẵn của project; báo cáo → `work/<project>`.
+    pub(crate) async fn repo_for(&self, project: &ProjectDef, kind: TeamKind) -> Result<TeamRepo> {
+        match kind {
+            TeamKind::Code => {
+                let path = project
+                    .repo
+                    .as_ref()
+                    .with_context(|| format!("project '{}' không có repo nên không chạy được team code", project.slug))?;
+                TeamRepo::open_existing(path).await
+            }
+            TeamKind::Report => TeamRepo::ensure(self.report_dir(&project.slug)).await,
         }
     }
 
-    fn tasks_dir(&self, team: &str) -> PathBuf {
-        self.cfg.work_dir.join(".tasks").join(team)
+    /// Project và team mẫu của một việc (NULL → team mặc định của project).
+    async fn workspace_context(&self, ws: &WorkspaceRow) -> Result<(ProjectDef, TeamTemplate)> {
+        let project = self.project(&ws.team)?.with_context(|| format!("không có project '{}'", ws.team))?;
+        let slug = ws.team_template.clone().unwrap_or_else(|| project.default_team().to_string());
+        let template = self.team_template(&slug)?.with_context(|| format!("không có teams/{slug}.toml"))?;
+        Ok((project, template))
+    }
+
+    /// Điền team mặc định của project cho hội thoại và việc cũ chưa có team mẫu.
+    pub(crate) async fn backfill_team_templates(&self) -> Result<()> {
+        for p in self.projects()? {
+            for table in ["conversations", "workspaces"] {
+                sqlx::query(&format!("UPDATE {table} SET team_template = ? WHERE team = ? AND team_template IS NULL"))
+                    .bind(p.default_team())
+                    .bind(&p.slug)
+                    .execute(&self.pool)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    fn tasks_dir(&self, project: &str) -> PathBuf {
+        self.cfg.work_dir.join(".tasks").join(project)
     }
 
     async fn set_status(&self, id: &str, status: &str, summary: Option<&str>) -> Result<()> {
@@ -155,26 +272,34 @@ impl Engine {
         Ok(())
     }
 
+    /// Tạo việc rồi chuẩn bị worktree: chép file cục bộ (`copy_files`) và chạy `setup_command`.
+    /// Setup lỗi thì việc vẫn được giữ; kết quả trả về để lead quyết định giao sửa hay dừng.
     pub(crate) async fn create_workspace(
         &self,
-        team: &str,
+        project: &str,
         name: &str,
         base_branch: Option<&str>,
         created_by_run: Option<&str>,
-    ) -> Result<WorkspaceRow> {
-        if self.workspace_by_name(team, name).await?.is_some() {
-            bail!("team '{team}' đã có việc '{name}'; đặt tên khác");
+        team_template: Option<&str>,
+    ) -> Result<(WorkspaceRow, WorktreePrep)> {
+        if self.workspace_by_name(project, name).await?.is_some() {
+            bail!("project '{project}' đã có việc '{name}'; đặt tên khác");
         }
-        let (repo, default_base) = self.team_repo(team).await?;
-        let base = base_branch.unwrap_or(&default_base);
-        let task = repo.create_task(name, base, &self.tasks_dir(team)).await?;
+        let def = self.project(project)?.with_context(|| format!("không có project '{project}'"))?;
+        let template = self.attached_template(&def, team_template.unwrap_or_else(|| def.default_team()))?;
+        let repo = self.repo_for(&def, template.kind).await?;
+        // Team báo cáo làm trong repo do app tạo: nhánh gốc luôn là `main`.
+        let default_base = if template.kind == TeamKind::Code { def.base_branch.as_str() } else { "main" };
+        let base = base_branch.unwrap_or(default_base);
+        let task = repo.create_task(name, base, &self.tasks_dir(project)).await?;
         let id = uuid::Uuid::new_v4().to_string();
         sqlx::query(
-            "INSERT INTO workspaces (id, team, name, branch, path, base_branch, base_commit, created_by_run) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO workspaces (id, team, team_template, name, branch, path, base_branch, base_commit, created_by_run) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
-        .bind(team)
+        .bind(project)
+        .bind(&template.slug)
         .bind(name)
         .bind(&task.branch)
         .bind(task.path.to_string_lossy().to_string())
@@ -185,7 +310,30 @@ impl Engine {
         .await?;
         let ws = self.workspace(&id).await?.context("vừa tạo việc mà không đọc lại được")?;
         (self.sink)(StudioEvent::Workspace(ws.clone()));
-        Ok(ws)
+
+        // Từ đây việc đã có: lỗi chuẩn bị chỉ là cảnh báo, để lead không bị kẹt với một tên việc đã dùng.
+        let mut prep = WorktreePrep::default();
+        if template.kind == TeamKind::Code {
+            if !def.copy_files.is_empty() {
+                match studio_workspace::copy_local_files(&repo.root, &task.path, &def.copy_files).await {
+                    Ok((copied, missing)) => (prep.copied_files, prep.missing_files) = (copied, missing),
+                    Err(e) => prep.copy_error = Some(format!("{e:#}")),
+                }
+            }
+            if let Some(command) = &def.setup_command {
+                tracing::info!(workspace = %name, "chạy setup: {command}");
+                let outcome = studio_workspace::run_setup(&task.path, command, SETUP_TIMEOUT).await;
+                prep.setup = Some(outcome.unwrap_or_else(|e| studio_workspace::SetupOutcome {
+                    command: command.clone(),
+                    ok: false,
+                    exit_code: None,
+                    timed_out: false,
+                    seconds: 0,
+                    output_tail: Some(format!("{e:#}")),
+                }));
+            }
+        }
+        Ok((ws, prep))
     }
 
     pub async fn workspace(&self, id: &str) -> Result<Option<WorkspaceRow>> {
@@ -215,15 +363,8 @@ impl Engine {
         if !Path::new(&ws.path).exists() {
             bail!("worktree của việc '{}' không còn (việc đã {})", ws.name, ws.status);
         }
-        let (stat, mut patch) = studio_workspace::diff_since(Path::new(&ws.path), &ws.base_commit).await?;
-        let truncated = patch.len() > PATCH_LIMIT;
-        if truncated {
-            let mut cut = PATCH_LIMIT;
-            while !patch.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            patch.truncate(cut);
-        }
+        let (stat, patch) = studio_workspace::diff_since(Path::new(&ws.path), &ws.base_commit).await?;
+        let (patch, truncated) = studio_workspace::files::truncate_patch(patch);
         Ok(WorkspaceDiff { stat, patch, truncated })
     }
 
@@ -254,8 +395,9 @@ impl Engine {
     pub async fn merge_workspace(&self, id: &str) -> Result<WorkspaceRow> {
         let ws = self.workspace(id).await?.context("không có việc này")?;
         self.ensure_idle(&ws).await?;
-        let (repo, _) = self.team_repo(&ws.team).await?;
-        let mut message = format!("Merge việc '{}' từ Agent Studio", ws.name);
+        let (project, template) = self.workspace_context(&ws).await?;
+        let repo = self.repo_for(&project, template.kind).await?;
+        let mut message = format!("Merge việc '{}' từ KOOLA_Studio", ws.name);
         if let Some(summary) = ws.summary.as_deref().filter(|s| !s.trim().is_empty()) {
             message.push_str("\n\n");
             message.push_str(summary.trim());
@@ -271,7 +413,8 @@ impl Engine {
     pub async fn discard_workspace(&self, id: &str) -> Result<WorkspaceRow> {
         let ws = self.workspace(id).await?.context("không có việc này")?;
         self.ensure_idle(&ws).await?;
-        let (repo, _) = self.team_repo(&ws.team).await?;
+        let (project, template) = self.workspace_context(&ws).await?;
+        let repo = self.repo_for(&project, template.kind).await?;
         repo.remove_task(Path::new(&ws.path), &ws.branch, true).await?;
         self.set_status(id, "discarded", None).await?;
         self.workspace(id).await?.context("không đọc lại được việc")

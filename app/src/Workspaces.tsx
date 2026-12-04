@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, type WorkspaceDiff, type WorkspaceRow } from "./api";
+import { Patch } from "./Patch";
+import { askConfirm } from "./confirm";
 
 const STATUS: Record<WorkspaceRow["status"], string> = {
   open: "đang làm",
@@ -8,26 +10,18 @@ const STATUS: Record<WorkspaceRow["status"], string> = {
   discarded: "đã huỷ",
 };
 
-function Patch({ text }: { text: string }) {
-  return (
-    <pre className="patch">
-      {text.split("\n").map((line, i) => {
-        const cls = line.startsWith("+++") || line.startsWith("---") ? "meta"
-          : line.startsWith("+") ? "add"
-          : line.startsWith("-") ? "del"
-          : line.startsWith("@@") || line.startsWith("diff ") ? "meta" : "";
-        return <span key={i} className={cls}>{line}{"\n"}</span>;
-      })}
-    </pre>
-  );
-}
-
 export function Workspaces({
   items,
   onChanged,
   onFollowUp,
+  onShowFiles,
+  teamLabel,
 }: {
+  /** Mở cây tệp của worktree việc này. */
+  onShowFiles: (workspaceId: string) => void;
   items: WorkspaceRow[];
+  /** Tên team của một việc (NULL là team mặc định của project). */
+  teamLabel: (teamTemplate: string | null) => string;
   onChanged: () => void;
   /** Giao lead làm tiếp trên việc này với phản hồi của người dùng. */
   onFollowUp: (workspace: string, feedback: string) => Promise<void>;
@@ -51,7 +45,7 @@ export function Workspaces({
     const question = kind === "merge"
       ? `Merge nhánh ${current.branch} vào ${current.base_branch} trong repo của bạn?`
       : `Huỷ việc '${current.name}'? Worktree và nhánh ${current.branch} sẽ bị xoá.`;
-    if (!window.confirm(question)) return;
+    if (!(await askConfirm(question, { okLabel: kind === "merge" ? "Merge" : "Huỷ việc", cancelLabel: "Thôi" }))) return;
     setBusy(true);
     setMsg(null);
     try {
@@ -66,7 +60,7 @@ export function Workspaces({
   }
 
   if (items.length === 0) {
-    return <p className="muted">Chưa có việc nào. Giao yêu cầu cho lead ở tab Chạy; lead sẽ tạo việc và nhánh riêng.</p>;
+    return <p className="muted">Chưa có việc nào. Chat với lead và duyệt kế hoạch; team sẽ tạo việc và nhánh riêng.</p>;
   }
 
   return (
@@ -76,6 +70,7 @@ export function Workspaces({
           <li key={w.id} className={w.id === openId ? "active" : ""} onClick={() => setOpenId(w.id === openId ? null : w.id)}>
             <span className={`badge ${w.status}`}>{STATUS[w.status]}</span>
             <strong>{w.name}</strong>
+            <span className="tag">{teamLabel(w.team_template)}</span>
             <span className="muted"> {w.branch}</span>
           </li>
         ))}
@@ -90,6 +85,7 @@ export function Workspaces({
                 Merge vào {current.base_branch}
               </button>
               <button onClick={() => act("discard")} disabled={busy}>Huỷ việc</button>
+              <button onClick={() => onShowFiles(current.id)} title="Mở cây tệp của worktree việc này">Xem cây tệp</button>
             </div>
           )}
           {msg && <p className="muted">{msg}</p>}
@@ -99,7 +95,7 @@ export function Workspaces({
                 rows={3}
                 value={feedback}
                 onChange={(e) => setFeedback(e.target.value)}
-                placeholder="Chưa ưng? Ghi yêu cầu sửa thêm; lead sẽ làm tiếp trên đúng nhánh này…"
+                placeholder="Chưa ưng? Ghi yêu cầu sửa thêm; lead sẽ đề xuất kế hoạch sửa trên đúng nhánh này trong khung chat…"
               />
               <button
                 disabled={busy || !feedback.trim()}
@@ -115,7 +111,7 @@ export function Workspaces({
                   }
                 }}
               >
-                Giao lead sửa tiếp
+                Gửi cho lead
               </button>
             </div>
           )}

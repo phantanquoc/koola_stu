@@ -64,7 +64,7 @@ async fn handle(State(engine): State<Arc<Engine>>, headers: HeaderMap, body: Str
                     "protocolVersion": version,
                     "capabilities": { "tools": { "listChanged": false } },
                     "serverInfo": { "name": "agent-studio", "version": env!("CARGO_PKG_VERSION") },
-                    "instructions": "Tool của Agent Studio: giao việc cho agent khác trong team và dùng hộp thư."
+                    "instructions": "Tool của KOOLA_Studio: giao việc cho agent khác trong team và dùng hộp thư."
                 }),
             )
         }

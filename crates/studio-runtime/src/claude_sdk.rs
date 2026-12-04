@@ -6,6 +6,9 @@
 use std::path::PathBuf;
 use std::process::Stdio;
 
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use studio_core::{RunEvent, RunRequest};
@@ -48,8 +51,9 @@ impl ClaudeSdkRuntime {
     }
 }
 
-/// Một lần `wait_task` có thể chờ agent con vài phút; nâng trần thời gian gọi tool MCP của Claude Code.
-const MCP_TOOL_TIMEOUT_MS: &str = "900000";
+/// Một lần `wait_task` có thể chờ agent con vài phút, và `create_workspace` chạy `setup_command`
+/// tới 15 phút; nâng trần thời gian gọi tool MCP của Claude Code lên cao hơn cả hai.
+const MCP_TOOL_TIMEOUT_MS: &str = "1200000";
 
 #[async_trait]
 impl AgentRuntime for ClaudeSdkRuntime {
@@ -74,6 +78,9 @@ impl AgentRuntime for ClaudeSdkRuntime {
         }
         #[cfg(unix)]
         cmd.process_group(0);
+        // Bản phát hành không có console: thiếu cờ này thì mỗi lượt chạy loé một cửa sổ đen.
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -148,6 +155,7 @@ impl Drop for TreeKill {
         #[cfg(windows)]
         let result = std::process::Command::new("taskkill")
             .args(["/T", "/F", "/PID", &pid.to_string()])
+            .creation_flags(0x0800_0000)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();

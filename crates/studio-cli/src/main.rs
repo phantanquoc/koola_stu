@@ -1,8 +1,8 @@
 //! CLI cho Giai đoạn 0: chạy một agent trên một hoặc nhiều runtime, không cần DB.
 //!
 //! Ví dụ spike so sánh hai runtime trên cùng một use case:
-//!   studio run --agent github-researcher --runtime claude-sdk --runtime managed-agents \
-//!       --budget 3 --prompt "Viết báo cáo AI trending hôm nay"
+//!   studio run --agent coder --runtime claude-sdk --runtime managed-agents \
+//!       --budget 3 --prompt "Viết file hello.md giới thiệu ngắn về KOOLA_Studio"
 //! Mỗi lượt ghi một dòng vào `work/spike-results.jsonl`.
 
 use std::io::Write;
@@ -17,14 +17,26 @@ use studio_runtime::{AgentRuntime, ClaudeSdkRuntime, ManagedAgentsConfig, Manage
 use tokio::sync::mpsc;
 
 #[derive(Parser)]
-#[command(name = "studio", about = "Agent Studio CLI")]
+#[command(name = "studio", about = "KOOLA_Studio CLI")]
 struct Cli {
     #[arg(long, env = "STUDIO_AGENTS_DIR", default_value = "agents")]
     agents_dir: PathBuf,
+    /// Agent của người dùng (tạo hoặc sửa từ app); file cùng tên đè lên agents/.
+    #[arg(long, env = "STUDIO_USER_AGENTS_DIR", default_value = ".studio/agents")]
+    user_agents_dir: PathBuf,
     #[arg(long, env = "STUDIO_WORK_DIR", default_value = "work")]
     work_dir: PathBuf,
+    /// Team mẫu dùng chung (teams/*.toml).
     #[arg(long, env = "STUDIO_TEAMS_DIR", default_value = "teams")]
     teams_dir: PathBuf,
+    /// Team của người dùng (tạo hoặc sửa từ app); file cùng mã đè lên teams/.
+    #[arg(long, env = "STUDIO_USER_TEAMS_DIR", default_value = ".studio/teams")]
+    user_teams_dir: PathBuf,
+    /// Project (projects/*.toml): mỗi project gắn một danh sách team mẫu.
+    #[arg(long, env = "STUDIO_PROJECTS_DIR", default_value = "projects")]
+    projects_dir: PathBuf,
+    #[arg(long, env = "STUDIO_DB", default_value = ".studio/cli.db")]
+    db: PathBuf,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -63,8 +75,12 @@ enum Cmd {
         agent: Option<String>,
         #[arg(long)]
         prompt: String,
+        /// Mã project (projects/<mã>.toml).
         #[arg(long, default_value = "coding")]
         team: String,
+        /// Team mẫu của project; bỏ trống thì dùng team mặc định (team đầu của project).
+        #[arg(long)]
+        team_template: Option<String>,
         /// Trần chi phí của lượt gốc, USD. Mỗi lượt con có trần riêng do engine đặt.
         #[arg(long)]
         budget: Option<f64>,
@@ -103,7 +119,7 @@ async fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
     let cli = Cli::parse();
-    let agents = AgentDef::load_dir(&cli.agents_dir)?;
+    let agents: Vec<AgentDef> = studio_core::merge_agents(&cli.agents_dir, &cli.user_agents_dir)?.into_iter().map(|(a, _)| a).collect();
 
     match cli.cmd {
         Cmd::Agents => {
@@ -131,9 +147,9 @@ async fn main() -> Result<()> {
                 run_one(rt, def, &prompt, cwd, budget, &cli.work_dir).await?;
             }
         }
-        Cmd::Team { ref agent, ref prompt, ref team, budget, ref workspace, ref runner_entry } => {
+        Cmd::Team { ref agent, ref prompt, ref team, ref team_template, budget, ref workspace, ref runner_entry } => {
             let engine = open_engine(&cli, runner_entry.clone()).await?;
-            run_team(engine, agent.clone(), prompt.clone(), team.clone(), budget, workspace.clone()).await?;
+            run_team(engine, agent.clone(), prompt.clone(), team.clone(), team_template.clone(), budget, workspace.clone()).await?;
         }
         Cmd::Ws { ref action } => {
             let engine = open_engine(&cli, PathBuf::from("runner-claude/dist/main.js")).await?;
@@ -166,6 +182,8 @@ async fn open_engine(cli: &Cli, runner_entry: PathBuf) -> Result<Arc<studio_engi
 
     let sink = Arc::new(|e: StudioEvent| match e {
         StudioEvent::Workspace(w) => eprintln!("[việc {}] {}", w.name, w.status),
+        StudioEvent::Plan(p) => eprintln!("[kế hoạch v{}] {} ({})", p.version, p.body.title, p.status),
+        StudioEvent::Conversation(_) => {}
         StudioEvent::Status(s) => eprintln!("[{}] {}", s.agent, s.status),
         StudioEvent::Run(u) => {
             let line = match &u.event {
@@ -185,9 +203,12 @@ async fn open_engine(cli: &Cli, runner_entry: PathBuf) -> Result<Arc<studio_engi
     });
     Engine::open(
         EngineConfig {
-            db_path: PathBuf::from(".studio/cli.db"),
+            db_path: cli.db.clone(),
             agents_dir: cli.agents_dir.clone(),
+            user_agents_dir: cli.user_agents_dir.clone(),
             teams_dir: cli.teams_dir.clone(),
+            user_teams_dir: cli.user_teams_dir.clone(),
+            projects_dir: cli.projects_dir.clone(),
             work_dir: cli.work_dir.clone(),
             runner_entry: std::path::absolute(runner_entry)?,
             claude_exe: std::env::var_os("STUDIO_CLAUDE_EXE").map(PathBuf::from),
@@ -206,17 +227,23 @@ async fn run_team(
     agent: Option<String>,
     prompt: String,
     team: String,
+    team_template: Option<String>,
     budget: Option<f64>,
     workspace: Option<String>,
 ) -> Result<()> {
     use studio_engine::StartRun;
 
+    // `team` là mã project; lead lấy từ team mẫu được chọn (mặc định: team đầu của project).
     let agent = match agent {
         Some(a) => a,
-        None => engine.team(&team)?.with_context(|| format!("không có teams/{team}.toml; chỉ rõ --agent"))?.lead,
+        None => {
+            let project = engine.project(&team)?.with_context(|| format!("không có projects/{team}.toml; chỉ rõ --agent"))?;
+            let slug = team_template.clone().unwrap_or_else(|| project.default_team().to_string());
+            engine.team_template(&slug)?.with_context(|| format!("không có teams/{slug}.toml"))?.lead
+        }
     };
     let started = engine
-        .start_run(StartRun { agent, prompt, team: Some(team), runtime: None, max_budget_usd: budget, workspace })
+        .start_run(StartRun { agent, prompt, team: Some(team), team_template, runtime: None, max_budget_usd: budget, workspace })
         .await?;
     let outcome = engine
         .wait_for(&started.id, std::time::Duration::from_secs(45 * 60))
@@ -301,7 +328,7 @@ async fn run_one(
 ) -> Result<()> {
     let run_id = uuid::Uuid::new_v4();
     eprintln!("\n=== {} · {} · {} · run {run_id}", def.name, rt.name(), def.model);
-    let req = RunRequest { run_id, agent: def.clone(), prompt: prompt.to_string(), cwd: cwd.clone(), max_budget_usd: budget, mcp: None };
+    let req = RunRequest { run_id, agent: def.clone(), prompt: prompt.to_string(), cwd: cwd.clone(), max_budget_usd: budget, mcp: None, session: None, read_dirs: Vec::new() };
     let (tx, mut rx) = mpsc::channel(256);
     let rt2 = rt.clone();
     let task = tokio::spawn(async move { rt2.run(req, tx).await });
@@ -333,7 +360,7 @@ async fn run_one(
         Some(RunEvent::Done { result, num_turns, cost_usd, usage, duration_ms }) => {
             let usage = if usage.input_tokens + usage.output_tokens > 0 { usage } else { summed };
             std::fs::write(cwd.join("report.md"), &result)?;
-            let sha = studio_workspace::commit_all(&cwd, &format!("{} via {}", def.name, rt.name())).await?;
+            let sha = studio_workspace::commit_all(&cwd, &format!("{} via {}", def.name, rt.name()), &[]).await?;
             eprintln!(
                 "=== xong: {num_turns} lượt · {}s · in {} / out {} / cache-read {} token · {}",
                 duration_ms / 1000,

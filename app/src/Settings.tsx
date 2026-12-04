@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 import { api, type Settings as S } from "./api";
 
-export function Settings({ onClose }: { onClose: () => void }) {
+/** Mục "Chung" của màn hình cài đặt: API key và cách runner claude-sdk xác thực. */
+export function GeneralSettings() {
   const [s, setS] = useState<S | null>(null);
   const [key, setKey] = useState("");
   const [sdkUsesKey, setSdkUsesKey] = useState(false);
@@ -42,34 +43,30 @@ export function Settings({ onClose }: { onClose: () => void }) {
     : "chưa có";
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal" onClick={(e) => e.stopPropagation()}>
-        <h2>Cài đặt</h2>
-        <h3>API key của Anthropic</h3>
-        <p className="muted">Trạng thái: {source}. Key không bao giờ được ghi vào file hay gửi cho agent.</p>
-        <input
-          type="password"
-          placeholder={s?.has_api_key ? "Nhập key mới để thay" : "sk-ant-..."}
-          value={key}
-          onChange={(e) => setKey(e.target.value)}
-          autoComplete="off"
-        />
-        <label className="check">
-          <input type="checkbox" checked={sdkUsesKey} onChange={(e) => setSdkUsesKey(e.target.checked)} />
-          Runner claude-sdk dùng API key này
-        </label>
-        <p className="muted">
-          Bỏ chọn thì runner claude-sdk dùng phiên đăng nhập Claude Code trên máy (gói claude.ai).
-          Runtime managed-agents luôn cần API key: {s?.managed_agents_enabled ? "đang bật" : "đang tắt"}.
-        </p>
-        <div className="row">
-          <button onClick={save}>Lưu</button>
-          {s?.api_key_source === "keychain" && <button onClick={clear}>Xoá key</button>}
-          <span style={{ flex: 1 }} />
-          <button onClick={onClose}>Đóng</button>
-        </div>
-        {msg && <p className="muted">{msg}</p>}
+    <div className="ss-general">
+      <h3>API key của Anthropic</h3>
+      <p className="muted">Trạng thái: {source}. Key không bao giờ được ghi vào file hay gửi cho agent.</p>
+      <input
+        type="password"
+        aria-label="API key của Anthropic"
+        placeholder={s?.has_api_key ? "Nhập key mới để thay" : "sk-ant-..."}
+        value={key}
+        onChange={(e) => setKey(e.target.value)}
+        autoComplete="off"
+      />
+      <label className="check">
+        <input type="checkbox" checked={sdkUsesKey} onChange={(e) => setSdkUsesKey(e.target.checked)} />
+        Runner claude-sdk dùng API key này
+      </label>
+      <p className="muted">
+        Bỏ chọn thì runner claude-sdk dùng phiên đăng nhập Claude Code trên máy (gói claude.ai).
+        Runtime managed-agents luôn cần API key: {s?.managed_agents_enabled ? "đang bật" : "đang tắt"}.
+      </p>
+      <div className="row">
+        <button onClick={save}>Lưu</button>
+        {s?.api_key_source === "keychain" && <button onClick={clear}>Xoá key</button>}
       </div>
+      {msg && <p className="muted" role="status">{msg}</p>}
     </div>
   );
 }

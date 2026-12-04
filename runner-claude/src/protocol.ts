@@ -19,7 +19,11 @@ export interface RunRequest {
   prompt: string;
   cwd: string;
   max_budget_usd?: number | null;
+  /** Thư mục đọc thêm (vd. repo code của dự án khi team báo cáo chạy trong thư mục riêng). Chỉ đọc, ghi vẫn giới hạn trong cwd. */
+  read_dirs?: string[] | null;
   mcp?: { url: string; token: string } | null;
+  /** Phiên nối tiếp qua nhiều lượt (chat với lead). Lượt đầu tạo phiên với id này, các lượt sau resume. */
+  session?: { id: string; resume: boolean } | null;
 }
 
 export interface Usage {

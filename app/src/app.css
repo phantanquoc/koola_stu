@@ -1,0 +1,57 @@
+:root { font-family: system-ui, sans-serif; color: #1d1d1f; background: #f6f6f4; }
+body { margin: 0; }
+.shell { display: grid; grid-template-columns: minmax(0, 1fr) 400px; grid-template-rows: auto 1fr; height: 100vh; }
+header { grid-column: 1 / -1; display: flex; gap: 12px; align-items: baseline; padding: 12px 20px; border-bottom: 1px solid #ddd; background: #fff; }
+header h1 { font-size: 18px; margin: 0; }
+.canvas { min-height: 0; min-width: 0; }
+.inspector { overflow: auto; padding: 16px 20px; border-left: 1px solid #ddd; background: #fff; }
+.inspector h2 { margin: 0 0 4px; font-size: 16px; }
+.muted { color: #6b6b6b; font-size: 13px; }
+.error { color: #b42318; font-size: 13px; }
+textarea { width: 100%; box-sizing: border-box; font: inherit; padding: 8px; }
+.inspector button, .modal button, header button { margin-top: 8px; padding: 6px 16px; font: inherit; cursor: pointer; }
+.events { padding-left: 18px; font-size: 13px; }
+.events li { margin: 4px 0; white-space: pre-wrap; }
+.events .tool_use { color: #555; font-family: ui-monospace, monospace; font-size: 12px; }
+.events .error, .events .tool_result { color: #b42318; }
+.events .done { font-weight: 600; }
+table { width: 100%; border-collapse: collapse; font-size: 12px; }
+th, td { text-align: left; padding: 4px; border-bottom: 1px solid #eee; }
+.node { display: flex; flex-direction: column; gap: 2px; font-size: 12px; }
+.node span { color: #6b6b6b; }
+.node .tag { font-size: 11px; }
+.row { display: flex; gap: 8px; align-items: center; margin-top: 8px; }
+.row button { margin-top: 0; }
+select { font: inherit; padding: 5px; flex: 1; }
+header button { font-size: 13px; }
+.react-flow__node.busy { box-shadow: 0 0 0 2px #2563eb; border-radius: 4px; }
+.events .child { color: #3d3d3d; }
+.events .who { display: inline-block; margin-right: 6px; padding: 0 6px; border-radius: 4px; background: #eef2ff; color: #3730a3; font-size: 11px; }
+.modal-backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.3); display: grid; place-items: center; }
+.modal { width: 460px; background: #fff; border-radius: 8px; padding: 20px 24px; box-shadow: 0 8px 30px rgba(0, 0, 0, 0.2); }
+.modal h2 { margin: 0 0 8px; font-size: 16px; }
+.modal h3 { margin: 12px 0 4px; font-size: 14px; }
+.modal input[type="password"] { width: 100%; box-sizing: border-box; font: inherit; padding: 6px 8px; }
+.check { display: flex; gap: 6px; align-items: center; font-size: 13px; margin-top: 10px; }
+header select { font: inherit; font-size: 13px; padding: 3px 6px; }
+.tabs { display: flex; gap: 4px; margin-bottom: 12px; border-bottom: 1px solid #e5e5e5; }
+.tabs button { margin: 0; border: none; background: none; padding: 6px 10px; font-size: 13px; border-bottom: 2px solid transparent; }
+.tabs button.on { border-bottom-color: #2563eb; font-weight: 600; }
+.ws-list { list-style: none; padding: 0; margin: 0 0 12px; }
+.ws-list li { padding: 6px 8px; border-radius: 6px; cursor: pointer; font-size: 13px; display: flex; gap: 8px; align-items: baseline; }
+.ws-list li:hover, .ws-list li.active { background: #f1f5f9; }
+.badge { font-size: 11px; padding: 1px 6px; border-radius: 4px; background: #eee; white-space: nowrap; }
+.badge.ready { background: #fef3c7; color: #92400e; }
+.badge.open { background: #e0e7ff; color: #3730a3; }
+.badge.merged { background: #dcfce7; color: #166534; }
+.badge.discarded { background: #f3f4f6; color: #6b7280; }
+.ws-detail .summary { white-space: pre-wrap; font-size: 13px; background: #fafafa; padding: 8px; border-radius: 6px; }
+pre.stat, pre.patch { font-family: ui-monospace, monospace; font-size: 11.5px; background: #fafafa; padding: 8px; border-radius: 6px; overflow: auto; }
+pre.patch { max-height: 420px; }
+pre.patch .add { color: #166534; background: #f0fdf4; }
+pre.patch .del { color: #991b1b; background: #fef2f2; }
+pre.patch .meta { color: #6b7280; }
+button.stop { color: #b42318; border-color: #f1b5ae; }
+.followup { margin: 10px 0; }
+.followup textarea { width: 100%; box-sizing: border-box; font: inherit; padding: 6px 8px; }
+.followup button { margin-top: 6px; }

@@ -1,0 +1,100 @@
+//! Giao thức giữa Rust và mọi runtime agent.
+//!
+//! Runner TS (`runner-claude/src/protocol.ts`) đọc `RunRequest` từ stdin và ghi
+//! `RunEvent` ra stdout, mỗi dòng một JSON. Sửa file này thì sửa cả file TS.
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::agent::AgentDef;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunRequest {
+    pub run_id: Uuid,
+    pub agent: AgentDef,
+    pub prompt: String,
+    /// Thư mục làm việc (worktree của agent).
+    pub cwd: PathBuf,
+    /// Trần chi phí cho một lượt chạy, tính bằng USD.
+    #[serde(default)]
+    pub max_budget_usd: Option<f64>,
+    /// MCP server của studio cho lượt chạy này (chỉ có khi vai khai báo tool `studio.*`).
+    #[serde(default)]
+    pub mcp: Option<McpAccess>,
+}
+
+/// Địa chỉ và token MCP của studio. Token gắn với đúng một lượt chạy và hết hạn khi lượt chạy xong.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpAccess {
+    pub url: String,
+    pub token: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Usage {
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub cache_read_input_tokens: u64,
+    #[serde(default)]
+    pub cache_creation_input_tokens: u64,
+}
+
+impl Usage {
+    pub fn add(&mut self, other: &Usage) {
+        self.input_tokens += other.input_tokens;
+        self.output_tokens += other.output_tokens;
+        self.cache_read_input_tokens += other.cache_read_input_tokens;
+        self.cache_creation_input_tokens += other.cache_creation_input_tokens;
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RunEvent {
+    Text { text: String },
+    ToolUse { id: String, name: String, input: serde_json::Value },
+    ToolResult { tool_use_id: String, is_error: bool, content: String },
+    /// Token của một lần gọi model.
+    Usage { usage: Usage },
+    /// Kết thúc lượt chạy. `cost_usd` là số runtime báo, có thể thiếu.
+    Done {
+        result: String,
+        num_turns: u32,
+        cost_usd: Option<f64>,
+        usage: Usage,
+        duration_ms: u64,
+    },
+    Error { message: String },
+}
+
+impl RunEvent {
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, RunEvent::Done { .. } | RunEvent::Error { .. })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Các dòng mẫu đúng như runner TS ghi ra: giữ hai bên khớp nhau.
+    #[test]
+    fn parses_runner_lines() {
+        let lines = [
+            r#"{"type":"text","text":"xin chào"}"#,
+            r#"{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"a.md"}}"#,
+            r#"{"type":"tool_result","tool_use_id":"t1","is_error":false,"content":"ok"}"#,
+            r#"{"type":"usage","usage":{"input_tokens":10,"output_tokens":5,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}"#,
+            r#"{"type":"done","result":"xong","num_turns":2,"cost_usd":0.01,"usage":{"input_tokens":10,"output_tokens":5},"duration_ms":1200}"#,
+            r#"{"type":"error","message":"hỏng"}"#,
+        ];
+        for line in lines {
+            serde_json::from_str::<RunEvent>(line).unwrap_or_else(|e| panic!("{line}: {e}"));
+        }
+    }
+}

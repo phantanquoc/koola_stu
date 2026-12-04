@@ -1,0 +1,10 @@
+{
+  "name": "todo-api",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Repo mẫu để thử team coding của Agent Studio.",
+  "scripts": {
+    "test": "node --test"
+  }
+}

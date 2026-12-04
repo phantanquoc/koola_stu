@@ -1,0 +1,12 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "targets": ["nsis"],
+    "externalBin": ["binaries/runner-claude"],
+    "resources": {
+      "../../agents/": "agents/",
+      "../../teams/": "teams/",
+      "../../runner-claude/node_modules/@anthropic-ai/claude-agent-sdk-win32-x64/claude.exe": "claude/claude.exe"
+    }
+  }
+}

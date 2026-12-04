@@ -1,0 +1,14 @@
+/target
+node_modules/
+dist/
+app/dist/
+/work/
+.env
+.studio/
+.app-shot.png
+.tauri-dev.log
+.codex/config.toml
+opencode.json
+.claude/settings.local.json
+.mcp.json
+*.tsbuildinfo

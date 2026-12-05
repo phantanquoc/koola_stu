@@ -16,6 +16,16 @@ let s = ""; process.stdin.on("data", d => s += d); process.stdin.on("end", async
   const r = JSON.parse(s);
   const out = e => process.stdout.write(JSON.stringify(e) + "\n");
   const usage = { input_tokens: 10, output_tokens: 4, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 };
+  // Gọi tool studio qua MCP (chỉ khi lượt chạy có MCP).
+  const mcpCall = async (name, args) => (await (await fetch(r.mcp.url, { method: "POST",
+    headers: { "content-type": "application/json", accept: "application/json, text/event-stream", authorization: "Bearer " + r.mcp.token },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }) })).json()).result;
+  if (r.agent.name === "scribe") {
+    // Vai chỉ đọc nhưng làm rơi một file: lượt chỉ đọc không được commit nó.
+    require("fs").writeFileSync(require("path").join(r.cwd, "zz.txt"), "rơi\n");
+    out({ type: "done", result: "đã ghi zz.txt", num_turns: 1, cost_usd: 0, usage, duration_ms: 5 });
+    return;
+  }
   if (r.agent.name === "slow") {
     // Giống runner thật: một tiến trình cháu (như claude.exe) sống lâu hơn runner nếu không bị tắt cả cây.
     const g = require("child_process").spawn(process.execPath, ["-e", "setTimeout(() => {}, 120000)"], { stdio: "ignore" });
@@ -29,7 +39,24 @@ let s = ""; process.stdin.on("data", d => s += d); process.stdin.on("end", async
     fs.writeFileSync(path.join(r.cwd, "b.txt"), "hai\n");
     // Agent sửa file cục bộ: thay đổi này phải ở lại trên máy, không lên commit.
     if (fs.existsSync(path.join(r.cwd, ".env"))) fs.appendFileSync(path.join(r.cwd, ".env"), "THEM=1\n");
-    out({ type: "done", result: "đã thêm b.txt", num_turns: 1, cost_usd: 0.001, usage, duration_ms: 5 });
+    // File mới là rác (thư mục cài đặt không bị ignore): không được commit.
+    if (r.prompt.includes("RAC")) {
+      fs.mkdirSync(path.join(r.cwd, "node_modules/p"), { recursive: true });
+      fs.writeFileSync(path.join(r.cwd, "node_modules/p/i.js"), "x");
+    }
+    // Coder tự chạy test rồi báo kết quả có cấu trúc (team thử không có vai kiểm thử riêng).
+    // Việc sửa trực tiếp: cwd là repo của người dùng nên tên việc đi kèm trong lời giao (WS=<tên>).
+    if (r.prompt.includes("SUA_A")) fs.writeFileSync(path.join(r.cwd, "a.txt"), "đã sửa\n");
+    if (r.prompt.includes("XOA_A")) fs.unlinkSync(path.join(r.cwd, "a.txt"));
+    if (r.prompt.includes("TAO_THU_MUC")) {
+      fs.mkdirSync(path.join(r.cwd, "moi/sau"), { recursive: true });
+      fs.writeFileSync(path.join(r.cwd, "moi/sau/c.txt"), "c\n");
+    }
+    if (r.mcp && !r.prompt.includes("KHONG_BAO")) {
+      const ws = (r.prompt.match(/WS=([a-z0-9-]+)/) || [])[1] || path.basename(r.cwd);
+      await mcpCall("report_test_result", { workspace: ws, passed: true, command: "node --test", summary: "qua hết" });
+    }
+    out({ type: "done", result: "đã thêm b.txt" + (r.git_read_only ? " [git chỉ đọc]" : ""), num_turns: 1, cost_usd: 0.001, usage, duration_ms: 5 });
     return;
   }
   if (r.agent.name === "reporter") {
@@ -54,6 +81,11 @@ let s = ""; process.stdin.on("data", d => s += d); process.stdin.on("end", async
   const note = await post({ jsonrpc: "2.0", method: "notifications/initialized" });
   const list = (await rpc("tools/list", {})).result.tools.map(t => t.name);
   const call = async (name, args) => (await rpc("tools/call", { name, arguments: args })).result;
+  if (r.agent.name === "lead" && /Chế độ: (KIỂM LẠI SAU CẬP NHẬT|GỠ XUNG ĐỘT|LÀM TIẾP)/.test(r.prompt)) {
+    out({ type: "done", num_turns: 1, cost_usd: 0.001, usage, duration_ms: 5, result: JSON.stringify({
+      list, tools: r.agent.tools, session: r.session, prompt: r.prompt }) });
+    return;
+  }
   if (r.agent.name === "waiter") {
     const a = JSON.parse((await call("assign_task", { agent: "slow", task: "chạy lâu" })).content[0].text);
     await call("wait_task", { run_ids: [a.run_id], timeout_seconds: 120 });
@@ -65,7 +97,8 @@ let s = ""; process.stdin.on("data", d => s += d); process.stdin.on("end", async
     const assign = await call("assign_task", { agent: "coder", task: "x", workspace: "them-b" });
     const ws = r.prompt.includes("TEN_KHAC") ? "them-c" : "them-b";
     const p = await call("propose_plan", { title: "Thêm b.txt", goal: "cần file b", workspace: ws,
-      steps: ["tạo b.txt"], files: ["b.txt"], acceptance_criteria: ["b.txt chứa 'hai'"], risk_level: "low" });
+      steps: ["tạo b.txt"], files: ["b.txt"], acceptance_criteria: ["b.txt chứa 'hai'"], risk_level: "low",
+      mode: r.prompt.includes("MODE_DIRECT") ? "direct" : undefined });
     out({ type: "done", num_turns: 1, cost_usd: 0.001, usage, duration_ms: 5, result: JSON.stringify({
       list, tools: r.agent.tools, assignError: assign.isError, plan: p.content[0].text, planError: p.isError,
       session: r.session, prompt: r.prompt }) });
@@ -74,8 +107,9 @@ let s = ""; process.stdin.on("data", d => s += d); process.stdin.on("end", async
   if (r.agent.name === "lead" && r.session) {
     // Lượt thực hiện kế hoạch đã duyệt: việc đã được engine tạo sẵn.
     const ws = (r.prompt.match(/Việc '([a-z0-9-]+)'/) || [])[1];
-    const a = JSON.parse((await call("assign_task", { agent: "coder", task: "thêm b.txt", workspace: ws })).content[0].text);
+    const a = JSON.parse((await call("assign_task", { agent: "coder", task: "thêm b.txt WS=" + ws, workspace: ws })).content[0].text);
     const w = JSON.parse((await call("wait_task", { run_ids: [a.run_id], timeout_seconds: 30 })).content[0].text);
+    await call("report_review", { workspace: ws, approved: true, summary: "đạt tiêu chí" });
     const ready = (await call("request_merge", { workspace: ws, summary: "xong theo kế hoạch" })).content[0].text;
     const other = await call("create_workspace", { name: "khac" });
     out({ type: "done", num_turns: 1, cost_usd: 0.002, usage, duration_ms: 5, result: JSON.stringify({
@@ -92,6 +126,7 @@ let s = ""; process.stdin.on("data", d => s += d); process.stdin.on("end", async
     const a = JSON.parse((await call("assign_task", { agent: "coder", task: "thêm b.txt", workspace: "them-b" })).content[0].text);
     const w = JSON.parse((await call("wait_task", { run_ids: [a.run_id], timeout_seconds: 30 })).content[0].text);
     const diff = (await call("workspace_diff", { workspace: "them-b" })).content[0].text;
+    await call("report_review", { workspace: "them-b", approved: true, summary: "đạt" });
     const ready = (await call("request_merge", { workspace: "them-b", summary: "thêm b.txt, test qua" })).content[0].text;
     out({ type: "done", num_turns: 1, cost_usd: 0.002, usage, duration_ms: 5, result: JSON.stringify({
       noWsError: noWs.isError, noWsText: noWs.content[0].text, branch: ws.branch, ws, coder: w[0].status, diff, ready, cwd: r.cwd }) });
@@ -294,8 +329,12 @@ async fn make_repo(f: &Fixture) -> PathBuf {
 fn code_template(f: &Fixture) {
     write_template(&f.root, "coding", "lead", &["coder"], "code");
     let agents = f.root.join("agents");
-    write_agent(&agents, "lead", "Read, studio.create_workspace, studio.assign_task, studio.wait_task, studio.workspace_diff, studio.request_merge");
-    write_agent(&agents, "coder", "Read, Write, Edit, Bash");
+    write_agent(
+        &agents,
+        "lead",
+        "Read, studio.create_workspace, studio.assign_task, studio.wait_task, studio.workspace_diff, studio.request_merge, studio.report_review",
+    );
+    write_agent(&agents, "coder", "Read, Write, Edit, Bash, studio.report_test_result");
 }
 
 /// Project `coding` trỏ tới repo của "người dùng", gắn team mẫu `coding`.
@@ -376,12 +415,12 @@ copy_files = [".env", "khong-co.json"]
     assert_eq!(ws.summary.as_deref(), Some("thêm b.txt, test qua"));
 
     // Người dùng duyệt: merge vào main, worktree và nhánh việc được dọn.
-    let merged = f.engine.merge_workspace(&ws.id).await.unwrap();
+    let merged = f.engine.merge_workspace(&ws.id, false).await.unwrap();
     assert_eq!(merged.status, "merged");
     assert!(repo.join("b.txt").exists());
     assert!(!Path::new(&ws.path).exists());
     assert!(git(&repo, &["branch", "--list", "studio/them-b"]).await.is_empty());
-    assert!(f.engine.merge_workspace(&ws.id).await.is_err(), "không merge lại việc đã merge");
+    assert!(f.engine.merge_workspace(&ws.id, false).await.is_err(), "không merge lại việc đã merge");
     assert!(
         f.events.lock().unwrap().iter().any(|e| matches!(e, StudioEvent::Workspace(w) if w.status == "merged")),
         "giao diện phải nhận được sự kiện merge"
@@ -423,10 +462,10 @@ async fn chat_plan_approve_execute() {
     assert_eq!(detail.turns[0].user_message.as_deref(), Some("thêm b.txt\nchi tiết"));
     let plans: Vec<_> = detail.plans.iter().map(|p| (p.version, p.status.as_str(), p.body.workspace.as_str())).collect();
     assert_eq!(plans, vec![(1, "superseded", "them-b"), (2, "proposed", "them-c")]);
-    assert!(f.engine.approve_plan(&detail.plans[0].id, "user").await.is_err(), "không duyệt bản đã bị thay");
+    assert!(f.engine.approve_plan(&detail.plans[0].id, "user", None).await.is_err(), "không duyệt bản đã bị thay");
     assert!(f.engine.list_workspaces(Some("coding")).await.unwrap().is_empty(), "chưa duyệt thì chưa có việc");
 
-    let started = f.engine.approve_plan(&detail.plans[1].id, "user").await.unwrap();
+    let started = f.engine.approve_plan(&detail.plans[1].id, "user", None).await.unwrap();
     let out = f.engine.wait_for(&started.id, Duration::from_secs(60)).await.unwrap().unwrap();
     assert_eq!(out.status, "done", "{:?}", out.error);
     let r: Value = serde_json::from_str(out.result.as_deref().unwrap()).unwrap();
@@ -442,7 +481,7 @@ async fn chat_plan_approve_execute() {
     assert_eq!(plan.approved_by.as_deref(), Some("user"));
     assert_eq!(plan.workspace_id.as_deref(), Some(ws.id.as_str()));
     assert_eq!(plan.execution_run.as_deref(), Some(started.id.as_str()));
-    assert!(f.engine.approve_plan(&plan.id, "user").await.is_err(), "không duyệt lại");
+    assert!(f.engine.approve_plan(&plan.id, "user", None).await.is_err(), "không duyệt lại");
     let turns = f.engine.conversation(&conv.id).await.unwrap().unwrap().turns;
     assert_eq!(turns.last().unwrap().turn, "execute");
     assert_eq!(turns.last().unwrap().user_message.as_deref(), Some("Đã duyệt kế hoạch v2"));
@@ -764,7 +803,7 @@ async fn report_team_plan_creates_task_in_report_repo() {
     let first = chat(&f, &conv.id, "thêm b.txt").await;
     assert_eq!(first["planError"], false, "{}", first["plan"]);
     let plan = f.engine.conversation(&conv.id).await.unwrap().unwrap().plans.remove(0);
-    let started = f.engine.approve_plan(&plan.id, "user").await.unwrap();
+    let started = f.engine.approve_plan(&plan.id, "user", None).await.unwrap();
     let out = f.engine.wait_for(&started.id, Duration::from_secs(60)).await.unwrap().unwrap();
     assert_eq!(out.status, "done", "{:?}", out.error);
     let r: Value = serde_json::from_str(out.result.as_deref().unwrap()).unwrap();
@@ -787,7 +826,7 @@ async fn report_team_plan_creates_task_in_report_repo() {
     assert_eq!(template.as_deref(), Some("bao-cao"), "lượt con kế thừa team của lượt cha");
 
     // Người dùng merge: vào repo báo cáo, không vào repo code.
-    let merged = f.engine.merge_workspace(&ws.id).await.unwrap();
+    let merged = f.engine.merge_workspace(&ws.id, false).await.unwrap();
     assert_eq!(merged.status, "merged");
     assert!(report_repo.join("b.txt").exists());
     assert!(!repo.join("b.txt").exists());
@@ -1570,3 +1609,6 @@ async fn reset_custom_has_distinct_message_and_capability_and_tools() {
     assert!(!tools_list.contains(&"studio.propose_plan".to_string()));
     e.save_agent(ai("du", &tools_list.iter().map(String::as_str).collect::<Vec<_>>()), true).await.unwrap();
 }
+
+mod direct;
+mod lifecycle;

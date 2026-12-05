@@ -2,7 +2,18 @@
 //!
 //! Gọi `git` CLI thay vì libgit2 vì `worktree` qua CLI ổn định và dễ đọc log.
 
+pub mod direct;
 pub mod files;
+pub mod task;
+
+pub use direct::{
+    DirectChanges, DirectScope, RevertOutcome, commit_changes as commit_direct_changes, current_branch, direct_changes, direct_diff,
+    direct_fingerprint, head_commit, revert_changes as revert_direct_changes, tracked_changes, untracked_files,
+};
+pub use task::{
+    CommitOutcome, MergeCheck, MergeState, SyncOutcome, abort_merge, check_merge, commit_checkpoint, committed_changes, fingerprint,
+    fingerprint_excluding, head_tree, is_ancestor, is_junk_path, merge_base, merge_in_progress, sync_from_base, unmerged_files,
+};
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -225,14 +236,20 @@ impl TeamRepo {
         git(&dir, &["rev-parse", "--short", "HEAD"]).await
     }
 
-    /// Xoá worktree của việc; tuỳ chọn xoá luôn nhánh.
+    /// Xoá worktree của việc; tuỳ chọn xoá luôn nhánh. Gọi lại được sau khi lỗi giữa chừng:
+    /// worktree hay nhánh đã mất thì bỏ qua phần đó.
     pub async fn remove_task(&self, path: &Path, branch: &str, delete_branch: bool) -> Result<()> {
-        if path.exists() {
-            git(&self.root, &["worktree", "remove", "--force", &path.to_string_lossy()]).await?;
-        } else {
+        if path.exists()
+            && let Err(e) = git(&self.root, &["worktree", "remove", "--force", &path.to_string_lossy()]).await
+        {
+            // Lần gỡ trước có thể đã bỏ đăng ký worktree nhưng còn sót thư mục: dọn nốt phần đó.
             let _ = git(&self.root, &["worktree", "prune"]).await;
+            if path.exists() {
+                tokio::fs::remove_dir_all(path).await.map_err(|e2| anyhow::anyhow!("{e:#}; xoá thư mục cũng lỗi: {e2}"))?;
+            }
         }
-        if delete_branch {
+        let _ = git(&self.root, &["worktree", "prune"]).await;
+        if delete_branch && self.has_branch(branch).await {
             git(&self.root, &["branch", "-D", branch]).await?;
         }
         Ok(())
@@ -248,21 +265,11 @@ pub async fn diff_since(worktree: &Path, base_commit: &str) -> Result<(String, S
     Ok((stat, patch))
 }
 
-/// Commit mọi thay đổi trong worktree, trừ các đường dẫn trong `keep_out` (file chỉ để trên máy
-/// như `.env`): chúng được bỏ khỏi index dù agent có `git add`. Trả về `None` nếu không có gì đổi.
+/// Commit mọi thay đổi trong worktree (xem `commit_checkpoint`), trừ các đường dẫn trong `keep_out`
+/// (file chỉ để trên máy như `.env`): chúng được bỏ khỏi index dù agent có `git add`.
+/// Trả về `None` nếu không có gì đổi.
 pub async fn commit_all(worktree: &Path, message: &str, keep_out: &[String]) -> Result<Option<String>> {
-    git(worktree, &["add", "-A"]).await?;
-    if !keep_out.is_empty() {
-        let mut args = vec!["reset", "-q", "--"];
-        args.extend(keep_out.iter().map(String::as_str));
-        git(worktree, &args).await?;
-    }
-    if git(worktree, &["diff", "--cached", "--name-only"]).await?.is_empty() {
-        return Ok(None);
-    }
-    let [c1, n, c2, e] = fallback_identity_args();
-    git(worktree, &[&c1, &n, &c2, &e, "commit", "-m", message]).await?;
-    Ok(Some(git(worktree, &["rev-parse", "--short", "HEAD"]).await?))
+    Ok(commit_checkpoint(worktree, message, keep_out).await?.sha)
 }
 
 /// Dạng "1 file changed, 17 insertions(+), 2 deletions(-)" của commit cuối.

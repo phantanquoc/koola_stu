@@ -1,7 +1,7 @@
 // Chat với leader bot: trao đổi → lead đề xuất kế hoạch → bạn duyệt → team chạy.
 
 import { useEffect, useImperativeHandle, useRef, useState, type KeyboardEvent, type ReactNode, type Ref } from "react";
-import { api, type ConversationDetail, type ConversationRow, type PlanRow, type ProjectView, type RunEvent, type TeamTemplate, type TurnRow } from "./api";
+import { api, type ConversationDetail, type ConversationRow, type PlanRow, type ProjectView, type RunEvent, type TeamTemplate, type TurnRow, type WorkspaceMode } from "./api";
 import { describe, eventKey, mergeEvents } from "./events";
 
 export interface ChatHandle {
@@ -65,9 +65,22 @@ function EventList({ events, lead }: { events: RunEvent[]; lead: string }) {
   );
 }
 
-function PlanCard({ plan, canApprove, onApprove }: { plan: PlanRow; canApprove: boolean; onApprove: () => void }) {
+function PlanCard({ plan, canApprove, canDirect, baseBranch, error, onApprove }: {
+  plan: PlanRow;
+  canApprove: boolean;
+  /** Sửa trực tiếp cần repo và team viết code (không phải team báo cáo). */
+  canDirect: boolean;
+  baseBranch: string;
+  /** Lỗi khi duyệt thẻ này; thẻ vẫn giữ nguyên để thử lại. */
+  error: string | null;
+  onApprove: (mode: WorkspaceMode) => void;
+}) {
   const [open, setOpen] = useState(plan.status !== "superseded");
   useEffect(() => setOpen(plan.status !== "superseded"), [plan.status]);
+  const suggested: WorkspaceMode = plan.body.mode ?? "worktree";
+  const [mode, setMode] = useState<WorkspaceMode>(suggested);
+  useEffect(() => setMode(plan.body.mode ?? "worktree"), [plan.id, plan.body.mode]);
+  const chosen: WorkspaceMode = canDirect ? mode : "worktree";
   const b = plan.body;
   const status = plan.status === "approved" && plan.approved_by === "auto" ? "tự duyệt" : PLAN_STATUS[plan.status];
   return (
@@ -99,10 +112,30 @@ function PlanCard({ plan, canApprove, onApprove }: { plan: PlanRow; canApprove: 
             </>
           )}
           {plan.status === "proposed" && (
-            <div className="row">
-              <button className="primary" disabled={!canApprove} onClick={onApprove}>Duyệt & chạy</button>
-              <span className="muted">Muốn sửa thì gõ góp ý bên dưới, lead sẽ đề xuất bản mới.</span>
-            </div>
+            <>
+              <fieldset className="plan-mode">
+                <legend>Cách làm</legend>
+                <label className={chosen === "worktree" ? "on" : ""}>
+                  <input type="radio" name={`mode-${plan.id}`} checked={chosen === "worktree"} onChange={() => setMode("worktree")} />
+                  <span>Nhánh riêng (an toàn, chạy song song được){suggested === "worktree" && " (lead gợi ý)"}</span>
+                </label>
+                <label className={chosen === "direct" ? "on" : ""}>
+                  <input type="radio" name={`mode-${plan.id}`} checked={chosen === "direct"} disabled={!canDirect}
+                    aria-describedby={`mode-direct-${plan.id}`} onChange={() => setMode("direct")} />
+                  <span>Sửa trực tiếp trên {baseBranch} (nhanh, cho việc nhỏ){suggested === "direct" && " (lead gợi ý)"}</span>
+                </label>
+                <p className="muted" id={`mode-direct-${plan.id}`}>
+                  {canDirect
+                    ? `Agent sửa ngay trong repo của bạn, không tự commit; repo phải sạch và đang ở ${baseBranch}. Đừng sửa repo trong lúc việc chạy.`
+                    : "Không dùng được: project không có repo hoặc team này chỉ viết báo cáo."}
+                </p>
+              </fieldset>
+              <div className="row">
+                <button className="primary" disabled={!canApprove} onClick={() => onApprove(chosen)}>Duyệt & chạy</button>
+                <span className="muted">Muốn sửa thì gõ góp ý bên dưới, lead sẽ đề xuất bản mới.</span>
+              </div>
+              {error && <p className="error" role="alert">{error}</p>}
+            </>
           )}
         </div>
       )}
@@ -156,6 +189,7 @@ export function Chat({ project, templates, sidebarTop, sidebarBottom, onActiveTe
   const [text, setText] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
+  const [approveError, setApproveError] = useState<{ plan: string; text: string } | null>(null);
   const activeRef = useRef<string | null>(null);
   activeRef.current = activeId;
   const runningRef = useRef<string | null>(null);
@@ -298,14 +332,15 @@ export function Chat({ project, templates, sidebarTop, sidebarBottom, onActiveTe
     setPicking(project.teams.length > 1);
   }
 
-  async function approve(plan: PlanRow) {
+  async function approve(plan: PlanRow, mode: WorkspaceMode) {
     setError(null);
+    setApproveError(null);
     setPending(true);
     try {
-      await api.approvePlan(plan.id);
+      await api.approvePlan(plan.id, mode);
       if (activeRef.current) await loadDetail(activeRef.current);
     } catch (e) {
-      setError(String(e));
+      setApproveError({ plan: plan.id, text: String(e) });
     } finally {
       setPending(false);
     }
@@ -383,7 +418,10 @@ export function Chat({ project, templates, sidebarTop, sidebarBottom, onActiveTe
               <div key={t.id} className="turn">
                 <Turn turn={t} lead={lead} live={t.id === running?.id ? live : []} running={t.id === running?.id} />
                 {(plansByTurn.get(t.id) ?? []).map((p) => (
-                  <PlanCard key={p.id} plan={p} canApprove={!busy && !removed} onApprove={() => approve(p)} />
+                  <PlanCard key={p.id} plan={p} canApprove={!busy && !removed}
+                    canDirect={!!project.repo && team?.kind !== "report"} baseBranch={project.base_branch}
+                    error={approveError?.plan === p.id ? approveError.text : null}
+                    onApprove={(mode) => approve(p, mode)} />
                 ))}
               </div>
             ))

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { Background, Controls, MarkerType, ReactFlow, type Edge, type Node } from "@xyflow/react";
-import { api, type AgentDef, type AgentView, type FileRoot, type ProjectView, type RunEvent, type RunRow, type TeamView, type WorkspaceRow } from "./api";
+import { api, type AgentDef, type AgentView, type FileRoot, type ProjectView, type RunEvent, type RunRow, type TeamView, type WorkspaceView } from "./api";
 import { Chat, shortPath, type ChatHandle } from "./Chat";
 import { describe, eventKey, mergeEvents } from "./events";
 import { FileTree, rootKey, type RootRequest } from "./FileTree";
@@ -49,7 +49,7 @@ export function App() {
   // Team mà khung chat đang hiển thị; null khi chưa biết thì dùng team mặc định của project.
   const [activeTeam, setActiveTeam] = useState<string | null>(null);
   const [runs, setRuns] = useState<RunRow[]>([]);
-  const [workspaces, setWorkspaces] = useState<WorkspaceRow[]>([]);
+  const [workspaces, setWorkspaces] = useState<WorkspaceView[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
   const [prompt, setPrompt] = useState("");
   const [events, setEvents] = useState<RunEvent[]>([]);
@@ -123,6 +123,8 @@ export function App() {
         });
         if (ev.parent_run_id && family.current.has(ev.parent_run_id)) family.current.add(ev.run_id);
         setTimeout(refreshRuns, 300);
+        // `running` của việc suy ra từ các lượt chạy: làm mới khi lượt đổi trạng thái.
+        setTimeout(refreshWorkspaces, 300);
         return;
       }
       const run = ev as RunEvent;

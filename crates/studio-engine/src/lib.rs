@@ -9,7 +9,10 @@
 
 mod catalog;
 mod conversations;
+mod direct;
 mod files;
+mod gate;
+mod lifecycle;
 mod mcp;
 mod projects;
 mod tools;
@@ -19,7 +22,10 @@ pub use catalog::{AgentInput, SaveAgentResult, SaveTeamResult, TeamInput};
 pub use studio_core::{AgentView, TeamView};
 pub use conversations::{ConversationDetail, ConversationRow, PlanRow, TurnRow};
 pub use files::{FileRoot, FileRootRef, RootKind};
+pub use gate::{Gate, Verdict};
+pub use lifecycle::{ResumeStarted, SyncResult, WorkspaceView};
 pub use projects::{ProjectInput, ProjectView, RepoInspection};
+pub use studio_workspace::{DirectChanges, MergeCheck, MergeState};
 pub use studio_workspace::files::{DirListing, FileContent, FileDiff, FileStat, FileStatus, TreeStatus};
 pub use workspaces::{WorkspaceDiff, WorkspaceRow};
 
@@ -195,6 +201,51 @@ pub(crate) struct RunExtras {
     pub preamble: Option<String>,
     /// Team mẫu của hội thoại (nếu `StartRun.team_template` không chỉ định).
     pub team_template: Option<String>,
+    /// Việc mà lượt lead này được mở riêng cho (thực hiện kế hoạch, kiểm lại, gỡ xung đột, làm tiếp).
+    pub lead_workspace: Option<String>,
+}
+
+/// Cách commit sau lượt chạy: chỉ lượt của agent có quyền sửa mới commit.
+#[derive(Debug)]
+struct CommitPlan {
+    /// File chỉ để trên máy, không bao giờ vào commit.
+    keep_out: Vec<String>,
+    /// Việc của lượt chạy, để chốt trạng thái xung đột sau khi commit kết thúc lần merge.
+    workspace_id: Option<String>,
+}
+
+/// Kết quả bước commit sau lượt chạy, đưa vào kết quả cuối của lượt.
+#[derive(Debug, Default)]
+struct CommitReport {
+    sha: Option<String>,
+    /// Ghi chú nối vào kết quả của lượt (file rác đã bỏ qua).
+    note: Option<String>,
+    /// Commit lỗi: lượt kết thúc ở trạng thái error.
+    error: Option<String>,
+}
+
+/// Ghi chú các file mới bị bỏ qua khi commit, gộp theo thư mục rác để ngắn gọn.
+fn skipped_note(skipped: &[String]) -> Option<String> {
+    use std::collections::BTreeMap;
+    if skipped.is_empty() {
+        return None;
+    }
+    let mut groups: BTreeMap<String, usize> = BTreeMap::new();
+    for path in skipped {
+        let segments: Vec<&str> = path.split('/').collect();
+        let label = match segments.iter().position(|seg| studio_workspace::task::JUNK_SEGMENTS.contains(seg)) {
+            Some(i) if i + 1 < segments.len() => format!("{}/", segments[..=i].join("/")),
+            _ => path.clone(),
+        };
+        *groups.entry(label).or_default() += 1;
+    }
+    const SHOWN: usize = 10;
+    let mut parts: Vec<String> =
+        groups.iter().take(SHOWN).map(|(label, n)| if label.ends_with('/') { format!("{label} ({n} file)") } else { label.clone() }).collect();
+    if groups.len() > SHOWN {
+        parts.push(format!("và {} mục nữa", groups.len() - SHOWN));
+    }
+    Some(format!("đã bỏ qua khi commit: {}", parts.join(", ")))
 }
 
 const RUN_COLUMNS: &str = "id, team, team_template, agent, runtime, model, prompt, status, result, error, num_turns, \
@@ -230,6 +281,8 @@ pub struct Engine {
     cancelled: Mutex<HashSet<String>>,
     /// Số dòng của tệp chưa theo dõi (cây tệp hỏi lại trạng thái mỗi vài giây).
     line_cache: studio_workspace::files::LineCache,
+    /// Tuần tự hoá việc tạo, commit và bỏ việc sửa trực tiếp: chúng cùng đụng một repo của người dùng.
+    direct_lock: tokio::sync::Mutex<()>,
 }
 
 impl Engine {
@@ -267,10 +320,17 @@ impl Engine {
             aborts: Mutex::new(HashMap::new()),
             cancelled: Mutex::new(HashSet::new()),
             line_cache: Default::default(),
+            direct_lock: tokio::sync::Mutex::new(()),
         });
         // Dữ liệu cũ chưa có team mẫu: gán team mặc định của project. Project lỗi thì bỏ qua, không chặn mở app.
         if let Err(e) = engine.backfill_team_templates().await {
             tracing::warn!("không điền được team mẫu cho dữ liệu cũ: {e:#}");
+        }
+        // Việc đã merge/huỷ mà worktree còn đó (lần dọn trước bị ngắt): đánh dấu để dọn lại được từ app.
+        match engine.reconcile_workspaces().await {
+            Ok(0) => {}
+            Ok(n) => tracing::info!("{n} việc đã xong còn worktree chưa dọn: đã đánh dấu cần dọn"),
+            Err(e) => tracing::warn!("không đối chiếu được trạng thái dọn của các việc: {e:#}"),
         }
         let sdk_uses_key = engine.setting(SETTING_SDK_USES_KEY).await?.as_deref() == Some("true");
         engine.configure(api_key, sdk_uses_key).await?;
@@ -423,7 +483,8 @@ impl Engine {
             None => None,
         };
         let (cwd, commit) = match (&workspace, template.kind) {
-            (Some(ws), _) => (PathBuf::from(&ws.path), true),
+            // Việc sửa trực tiếp làm thẳng trong repo của người dùng: không bao giờ tự commit.
+            (Some(ws), _) => (PathBuf::from(&ws.path), ws.mode != "direct"),
             (None, TeamKind::Code) => {
                 if agent.can_modify() {
                     bail!(
@@ -466,7 +527,7 @@ impl Engine {
 
         sqlx::query(
             "INSERT INTO runs (id, team, team_template, agent, runtime, model, prompt, worktree, parent_run_id, depth, \
-             workspace_id, conversation_id, turn, user_message) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             workspace_id, conversation_id, turn, user_message, lead_workspace_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(&team)
@@ -482,6 +543,7 @@ impl Engine {
         .bind(&extras.conversation_id)
         .bind(extras.turn)
         .bind(&extras.user_message)
+        .bind(&extras.lead_workspace)
         .execute(&self.pool)
         .await?;
 
@@ -514,12 +576,24 @@ impl Engine {
             status: "running".into(),
         }));
 
-        let request =
-            RunRequest { run_id, agent, prompt, cwd: cwd.clone(), max_budget_usd: req.max_budget_usd, mcp, session: extras.session, read_dirs };
+        // Chỉ agent có quyền sửa mới commit: lượt chỉ đọc không đụng index, nên không tranh index.lock với lượt khác.
+        let writes = agent.can_modify();
+        let git_read_only = workspace.as_ref().is_some_and(|w| w.mode == "direct");
+        let request = RunRequest {
+            run_id,
+            agent,
+            prompt,
+            cwd: cwd.clone(),
+            max_budget_usd: req.max_budget_usd,
+            mcp,
+            session: extras.session,
+            read_dirs,
+            git_read_only,
+        };
         let engine = self.clone();
         // Commit sau lượt chạy, trừ file chỉ để trên máy (`copy_files` của project code, như `.env`).
         let keep_out = if template.kind == TeamKind::Code { project.copy_files.clone() } else { Vec::new() };
-        let commit = commit.then_some(keep_out);
+        let commit = (commit && writes).then_some(CommitPlan { keep_out, workspace_id: workspace.as_ref().map(|w| w.id.clone()) });
         tokio::spawn(async move { engine.drive(runtime, request, team, parent_run_id, commit, done_tx).await });
         Ok(StartedRun { id, worktree: cwd })
     }
@@ -530,8 +604,8 @@ impl Engine {
         req: RunRequest,
         team: String,
         parent_run_id: Option<String>,
-        // `Some(giữ_lại)`: commit worktree sau lượt chạy, trừ các đường dẫn `giữ_lại`.
-        commit: Option<Vec<String>>,
+        // `Some`: commit worktree sau lượt chạy.
+        commit: Option<CommitPlan>,
         done_tx: watch::Sender<Option<RunOutcome>>,
     ) {
         let id = req.run_id.to_string();
@@ -585,20 +659,28 @@ impl Engine {
             self.callers.lock().unwrap().remove(&t);
         }
 
-        // Không bao giờ commit vào repo của người dùng; chỉ commit trong worktree.
-        let commit = match &commit {
-            Some(keep_out) => {
-                match studio_workspace::commit_all(&cwd, &format!("{agent}: lượt chạy {id}"), keep_out).await {
-                    Ok(sha) => sha,
-                    Err(e) => {
-                        tracing::warn!(run_id = %id, "không commit được worktree: {e:#}");
-                        None
+        // Không bao giờ commit vào repo của người dùng; chỉ commit trong worktree. Commit lỗi không bị nuốt:
+        // lượt kết thúc ở trạng thái error để lead thấy qua wait_task.
+        let mut commit_report = CommitReport::default();
+        if let Some(plan) = &commit {
+            match studio_workspace::commit_checkpoint(&cwd, &format!("{agent}: lượt chạy {id}"), &plan.keep_out).await {
+                Ok(out) => {
+                    commit_report.note = skipped_note(&out.skipped);
+                    if out.sha.is_some()
+                        && let Some(ws_id) = &plan.workspace_id
+                        && let Err(e) = self.after_commit(ws_id).await
+                    {
+                        tracing::warn!(run_id = %id, "không chốt được trạng thái xung đột sau commit: {e:#}");
                     }
+                    commit_report.sha = out.sha;
+                }
+                Err(e) => {
+                    tracing::warn!(run_id = %id, "không commit được worktree: {e:#}");
+                    commit_report.error = Some(format!("không commit được thay đổi: {e:#}"));
                 }
             }
-            None => None,
-        };
-        let outcome = match self.finish(&id, &agent, terminal, summed, commit, cancelled).await {
+        }
+        let outcome = match self.finish(&id, &agent, terminal, summed, commit_report, cancelled).await {
             Ok(o) => o,
             Err(e) => {
                 tracing::error!(run_id = %id, "không chốt được lượt chạy: {e:#}");
@@ -621,18 +703,28 @@ impl Engine {
         agent: &str,
         terminal: Option<RunEvent>,
         summed: Usage,
-        commit: Option<String>,
+        commit: CommitReport,
         cancelled: bool,
     ) -> Result<RunOutcome> {
         match terminal {
             Some(RunEvent::Done { result, num_turns, cost_usd, usage, .. }) => {
+                let mut result = result;
+                if let Some(note) = &commit.note {
+                    result.push_str(&format!("\n\n({note})"));
+                }
+                let (status, error) = match &commit.error {
+                    Some(e) => ("error", Some(e.clone())),
+                    None => ("done", None),
+                };
                 // Runner TS báo tổng token; Managed Agents cộng dồn từ từng lần gọi model.
                 let u = if usage.input_tokens + usage.output_tokens > 0 { usage } else { summed };
                 sqlx::query(
-                    "UPDATE runs SET status = 'done', result = ?, num_turns = ?, cost_usd = ?, input_tokens = ?, \
+                    "UPDATE runs SET status = ?, error = ?, result = ?, num_turns = ?, cost_usd = ?, input_tokens = ?, \
                      output_tokens = ?, cache_read_input_tokens = ?, cache_creation_input_tokens = ?, commit_sha = ?, \
                      finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?",
                 )
+                .bind(status)
+                .bind(&error)
                 .bind(&result)
                 .bind(num_turns as i64)
                 .bind(cost_usd)
@@ -640,25 +732,28 @@ impl Engine {
                 .bind(u.output_tokens as i64)
                 .bind(u.cache_read_input_tokens as i64)
                 .bind(u.cache_creation_input_tokens as i64)
-                .bind(commit)
+                .bind(&commit.sha)
                 .bind(id)
                 .execute(&self.pool)
                 .await?;
-                Ok(RunOutcome { run_id: id.into(), agent: agent.into(), status: "done".into(), result: Some(result), error: None, cost_usd })
+                Ok(RunOutcome { run_id: id.into(), agent: agent.into(), status: status.into(), result: Some(result), error, cost_usd })
             }
             other => {
                 let status = if cancelled { "cancelled" } else { "error" };
-                let msg = match other {
+                let mut msg = match other {
                     Some(RunEvent::Error { message }) => message,
                     _ => "lượt chạy kết thúc không rõ lý do".into(),
                 };
+                if let Some(e) = &commit.error {
+                    msg.push_str(&format!("; {e}"));
+                }
                 sqlx::query(
                     "UPDATE runs SET status = ?, error = ?, commit_sha = ?, \
                      finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?",
                 )
                 .bind(status)
                 .bind(&msg)
-                .bind(commit)
+                .bind(&commit.sha)
                 .bind(id)
                 .execute(&self.pool)
                 .await?;

@@ -9,9 +9,9 @@ use std::sync::Arc;
 use serde::Serialize;
 use studio_core::ProjectDef;
 use studio_engine::{
-    AgentInput, AgentView, SaveAgentResult, SaveTeamResult, TeamInput, TeamView, ConversationDetail, ConversationRow, DirListing, Engine, EngineConfig, FileContent, FileDiff, FileRoot, FileRootRef, FileStat, FileStatus,
-    ProjectInput, ProjectView, RepoInspection, RunDetail, RunRow, RuntimeSettings, StartRun, StartedRun, TreeStatus,
-    WorkspaceDiff, WorkspaceRow,
+    AgentInput, AgentView, DirectChanges, SaveAgentResult, SaveTeamResult, TeamInput, TeamView, ConversationDetail, ConversationRow, DirListing, Engine, EngineConfig, FileContent, FileDiff, FileRoot, FileRootRef, FileStat, FileStatus,
+    MergeCheck, ProjectInput, ProjectView, RepoInspection, ResumeStarted, RunDetail, RunRow, RuntimeSettings, StartRun, StartedRun,
+    SyncResult, TreeStatus, WorkspaceDiff, WorkspaceView,
 };
 use tauri::{Emitter, Manager};
 
@@ -255,9 +255,10 @@ async fn reveal_file(state: tauri::State<'_, AppState>, root: FileRootRef, rel: 
     state.0.reveal_file(&root, &rel).await.map_err(anyhow_err)
 }
 
+/// Các việc kèm cổng merge (test và review đã áp dụng cho bản code hiện tại chưa), khả năng làm tiếp và trạng thái chạy.
 #[tauri::command]
-async fn list_workspaces(state: tauri::State<'_, AppState>, team: Option<String>) -> Result<Vec<WorkspaceRow>, String> {
-    state.0.list_workspaces(team.as_deref()).await.map_err(anyhow_err)
+async fn list_workspaces(state: tauri::State<'_, AppState>, team: Option<String>) -> Result<Vec<WorkspaceView>, String> {
+    state.0.list_workspace_views(team.as_deref()).await.map_err(anyhow_err)
 }
 
 #[tauri::command]
@@ -265,15 +266,71 @@ async fn workspace_diff(state: tauri::State<'_, AppState>, id: String) -> Result
     state.0.workspace_diff(&id).await.map_err(anyhow_err)
 }
 
-/// Chỉ người dùng gọi được (qua nút Merge): agent không có đường nào tới lệnh này.
+/// Thử merge trước, không đụng repo: có xung đột với nhánh gốc không.
 #[tauri::command]
-async fn merge_workspace(state: tauri::State<'_, AppState>, id: String) -> Result<WorkspaceRow, String> {
-    state.0.merge_workspace(&id).await.map_err(anyhow_err)
+async fn check_merge(state: tauri::State<'_, AppState>, id: String) -> Result<MergeCheck, String> {
+    state.0.check_merge(&id).await.map_err(anyhow_err)
+}
+
+/// Gộp nhánh gốc vào việc rồi mở lượt lead kiểm lại (gộp sạch) hoặc gỡ xung đột.
+#[tauri::command]
+async fn sync_workspace(state: tauri::State<'_, AppState>, id: String) -> Result<SyncResult, String> {
+    state.0.sync_workspace(&id).await.map_err(anyhow_err)
+}
+
+/// Huỷ lần cập nhật đang xung đột.
+#[tauri::command]
+async fn abort_sync(state: tauri::State<'_, AppState>, id: String) -> Result<WorkspaceView, String> {
+    let row = state.0.abort_sync(&id).await.map_err(anyhow_err)?;
+    state.0.workspace_view(row).await.map_err(anyhow_err)
+}
+
+/// Chỉ người dùng gọi được (qua nút Merge): agent không có đường nào tới lệnh này.
+/// `force` bỏ qua cổng (test/review) và cho merge việc còn đang mở.
+#[tauri::command]
+async fn merge_workspace(state: tauri::State<'_, AppState>, id: String, force: bool) -> Result<WorkspaceView, String> {
+    let row = state.0.merge_workspace(&id, force).await.map_err(anyhow_err)?;
+    state.0.workspace_view(row).await.map_err(anyhow_err)
 }
 
 #[tauri::command]
-async fn discard_workspace(state: tauri::State<'_, AppState>, id: String) -> Result<WorkspaceRow, String> {
-    state.0.discard_workspace(&id).await.map_err(anyhow_err)
+async fn discard_workspace(state: tauri::State<'_, AppState>, id: String) -> Result<WorkspaceView, String> {
+    let row = state.0.discard_workspace(&id).await.map_err(anyhow_err)?;
+    state.0.workspace_view(row).await.map_err(anyhow_err)
+}
+
+/// Thay đổi của việc sửa trực tiếp so với lúc bắt đầu: file sửa, file mới, file xoá.
+#[tauri::command]
+async fn direct_changes(state: tauri::State<'_, AppState>, id: String) -> Result<DirectChanges, String> {
+    state.0.direct_changes(&id).await.map_err(anyhow_err)
+}
+
+/// Chỉ người dùng gọi được (nút Commit): commit đúng các thay đổi của việc sửa trực tiếp lên nhánh gốc, chưa push.
+/// `force` bỏ qua cổng (test/review).
+#[tauri::command]
+async fn commit_direct(state: tauri::State<'_, AppState>, id: String, force: bool) -> Result<WorkspaceView, String> {
+    let row = state.0.commit_direct(&id, force).await.map_err(anyhow_err)?;
+    state.0.workspace_view(row).await.map_err(anyhow_err)
+}
+
+/// Chỉ người dùng gọi được (nút Bỏ thay đổi): trả file đã sửa về như cũ và xoá file việc tạo ra.
+#[tauri::command]
+async fn revert_direct(state: tauri::State<'_, AppState>, id: String) -> Result<WorkspaceView, String> {
+    let row = state.0.revert_direct(&id).await.map_err(anyhow_err)?;
+    state.0.workspace_view(row).await.map_err(anyhow_err)
+}
+
+/// Dọn lại worktree và nhánh của việc đã merge/huỷ mà lần dọn trước lỗi.
+#[tauri::command]
+async fn cleanup_workspace(state: tauri::State<'_, AppState>, id: String) -> Result<WorkspaceView, String> {
+    let row = state.0.cleanup_workspace(&id).await.map_err(anyhow_err)?;
+    state.0.workspace_view(row).await.map_err(anyhow_err)
+}
+
+/// Mở lượt lead làm tiếp một việc đang mở dở.
+#[tauri::command]
+async fn resume_workspace(state: tauri::State<'_, AppState>, id: String) -> Result<ResumeStarted, String> {
+    state.0.resume_workspace(&id).await.map_err(anyhow_err)
 }
 
 #[tauri::command]
@@ -303,8 +360,8 @@ async fn send_chat(state: tauri::State<'_, AppState>, conversation_id: String, t
 
 /// Chỉ người dùng gọi được (qua nút Duyệt): lead không có đường nào tự duyệt kế hoạch của mình.
 #[tauri::command]
-async fn approve_plan(state: tauri::State<'_, AppState>, plan_id: String) -> Result<StartedRun, String> {
-    state.0.approve_plan(&plan_id, "user").await.map_err(anyhow_err)
+async fn approve_plan(state: tauri::State<'_, AppState>, plan_id: String, mode: Option<String>) -> Result<StartedRun, String> {
+    state.0.approve_plan(&plan_id, "user", mode.as_deref()).await.map_err(anyhow_err)
 }
 
 /// Người dùng dừng một lượt chạy (và các lượt con của nó).
@@ -431,8 +488,16 @@ fn main() {
             create_repo,
             list_workspaces,
             workspace_diff,
+            check_merge,
+            sync_workspace,
+            abort_sync,
             merge_workspace,
             discard_workspace,
+            cleanup_workspace,
+            resume_workspace,
+            direct_changes,
+            commit_direct,
+            revert_direct,
             cancel_run,
             list_conversations,
             create_conversation,

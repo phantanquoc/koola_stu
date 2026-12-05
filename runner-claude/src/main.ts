@@ -70,7 +70,7 @@ async function main(): Promise<void> {
       persistSession: Boolean(req.session),
       // Bản đóng gói (runner .exe) không có node_modules: app chỉ đường tới claude.exe.
       pathToClaudeCodeExecutable: process.env.STUDIO_CLAUDE_EXE || undefined,
-      hooks: { PreToolUse: [{ hooks: [makeGuard(req.cwd)] }] },
+      hooks: { PreToolUse: [{ hooks: [makeGuard(req.cwd, { gitReadOnly: req.git_read_only === true })] }] },
       // Auto memory (~/.claude/projects/<dự án>/memory/) được đọc bất kể settingSources:
       // tắt để agent không mang theo trí nhớ ngầm từ các phiên Claude Code khác trên máy.
       env: { ...process.env, CLAUDE_AGENT_SDK_CLIENT_APP: "koola-studio/0.1", CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1" },

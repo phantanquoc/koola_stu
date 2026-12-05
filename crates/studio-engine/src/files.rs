@@ -51,6 +51,8 @@ struct ResolvedRoot {
     kind: RootKind,
     path: PathBuf,
     base: Option<String>,
+    /// Việc sửa trực tiếp: file chưa theo dõi có sẵn lúc duyệt là của người dùng, không hiện như thay đổi của việc.
+    own_untracked: Vec<String>,
 }
 
 fn name_and_parent(path: &Path) -> (String, String) {
@@ -94,7 +96,11 @@ impl Engine {
         for ws in tasks {
             let slug = ws.team_template.clone().unwrap_or_else(|| def.default_team().to_string());
             let team_name = templates.iter().find(|t| t.slug == slug).map_or(slug.as_str(), |t| t.name.as_str());
-            let label = format!("Việc · {} ({team_name})", ws.name);
+            let label = if ws.mode == "direct" {
+                format!("Việc · {} ({team_name}, sửa trực tiếp)", ws.name)
+            } else {
+                format!("Việc · {} ({team_name})", ws.name)
+            };
             roots.push(make_root(RootKind::Task, Some(ws.id.clone()), label, std::path::absolute(&ws.path)?));
         }
 
@@ -119,19 +125,20 @@ impl Engine {
         match r.kind {
             RootKind::Repo => {
                 let repo = def.repo.as_ref().with_context(|| format!("Project '{}' không có repo", def.slug))?;
-                Ok(ResolvedRoot { kind: r.kind, path: std::path::absolute(repo)?, base: None })
+                Ok(ResolvedRoot { kind: r.kind, path: std::path::absolute(repo)?, base: None, own_untracked: Vec::new() })
             }
             RootKind::Task => {
                 let id = r.task.as_deref().filter(|t| !t.is_empty()).context("Thiếu mã việc")?;
                 let ws = self.workspace(id).await?.filter(|w| w.team == def.slug && matches!(w.status.as_str(), "open" | "ready"));
                 let ws = ws.context("Việc không còn mở")?;
-                Ok(ResolvedRoot { kind: r.kind, path: std::path::absolute(&ws.path)?, base: Some(ws.base_commit) })
+                let own_untracked = if ws.mode == "direct" { self.direct_scope(&ws, Vec::new()).await?.snapshot } else { Vec::new() };
+                Ok(ResolvedRoot { kind: r.kind, path: std::path::absolute(&ws.path)?, base: Some(ws.base_commit), own_untracked })
             }
             RootKind::Report => {
                 if !self.has_report_team(&def, &self.team_templates()?) {
                     bail!("Project '{}' không có team báo cáo", def.slug);
                 }
-                Ok(ResolvedRoot { kind: r.kind, path: std::path::absolute(self.report_dir(&def.slug))?, base: None })
+                Ok(ResolvedRoot { kind: r.kind, path: std::path::absolute(self.report_dir(&def.slug))?, base: None, own_untracked: Vec::new() })
             }
         }
     }
@@ -147,7 +154,11 @@ impl Engine {
         if r.kind == RootKind::Report {
             return Ok(TreeStatus::default());
         }
-        files::tree_status(&r.path, r.base.as_deref(), &self.line_cache).await
+        let mut status = files::tree_status(&r.path, r.base.as_deref(), &self.line_cache).await?;
+        if !r.own_untracked.is_empty() {
+            status.changes.retain(|c| !(c.status == "added" && r.own_untracked.contains(&c.path)));
+        }
+        Ok(status)
     }
 
     /// Trạng thái của một đường dẫn (rẻ hơn `tree_status`). Gốc báo cáo không có git.
@@ -157,7 +168,11 @@ impl Engine {
             files::validate_rel(rel)?;
             return Ok(FileStatus::default());
         }
-        files::file_status(&r.path, rel, r.base.as_deref(), &self.line_cache).await
+        let mut status = files::file_status(&r.path, rel, r.base.as_deref(), &self.line_cache).await?;
+        if status.change.as_ref().is_some_and(|c| c.status == "added" && r.own_untracked.contains(&c.path)) {
+            status.change = None;
+        }
+        Ok(status)
     }
 
     pub async fn stat_file(&self, root: &FileRootRef, rel: &str) -> Result<FileStat> {

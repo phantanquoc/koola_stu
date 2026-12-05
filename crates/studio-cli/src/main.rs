@@ -108,7 +108,8 @@ enum WsCmd {
     Diff { id: String },
     /// Merge việc vào nhánh gốc (người dùng duyệt). Không push.
     Merge { id: String },
-    /// Huỷ việc: xoá worktree và nhánh việc.
+    /// Huỷ việc. Việc nhánh riêng: xoá worktree và nhánh việc. Việc sửa trực tiếp: dừng các lượt đang chạy rồi bỏ thay đổi của
+    /// việc trong repo của bạn (khôi phục file đã sửa/xoá, xoá file việc đã tạo).
     Discard { id: String },
 }
 
@@ -164,7 +165,7 @@ async fn main() -> Result<()> {
                     println!("{}\n\n{}", d.stat, d.patch);
                 }
                 WsCmd::Merge { id } => {
-                    let w = engine.merge_workspace(id).await?;
+                    let w = engine.merge_workspace(id, false).await?;
                     println!("đã merge '{}' vào {} (commit {})", w.name, w.base_branch, w.merge_commit.unwrap_or_default());
                 }
                 WsCmd::Discard { id } => {
@@ -328,7 +329,7 @@ async fn run_one(
 ) -> Result<()> {
     let run_id = uuid::Uuid::new_v4();
     eprintln!("\n=== {} · {} · {} · run {run_id}", def.name, rt.name(), def.model);
-    let req = RunRequest { run_id, agent: def.clone(), prompt: prompt.to_string(), cwd: cwd.clone(), max_budget_usd: budget, mcp: None, session: None, read_dirs: Vec::new() };
+    let req = RunRequest { run_id, agent: def.clone(), prompt: prompt.to_string(), cwd: cwd.clone(), max_budget_usd: budget, mcp: None, session: None, read_dirs: Vec::new(), git_read_only: false };
     let (tx, mut rx) = mpsc::channel(256);
     let rt2 = rt.clone();
     let task = tokio::spawn(async move { rt2.run(req, tx).await });

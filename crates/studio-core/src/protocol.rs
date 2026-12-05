@@ -30,6 +30,10 @@ pub struct RunRequest {
     /// Thư mục agent được đọc thêm (chỉ đọc), ví dụ repo code của project khi team báo cáo chạy ở thư mục riêng.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub read_dirs: Vec<PathBuf>,
+    /// Chế độ sửa trực tiếp: agent làm thẳng trong repo của người dùng nên guard chặn mọi lệnh git GHI
+    /// (chỉ cho status, diff, log...). Việc commit là của người dùng, trong app.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub git_read_only: bool,
 }
 
 /// Phiên Agent SDK: lượt đầu tạo phiên với `id` cho trước, các lượt sau `resume` đúng phiên đó.
@@ -95,6 +99,23 @@ impl RunEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Cờ git chỉ đọc: mặc định tắt và không xuất hiện trong JSON gửi runner; bật thì có `git_read_only: true`.
+    #[test]
+    fn git_read_only_flag_is_optional_on_the_wire() {
+        let agent = serde_json::json!({
+            "name": "a", "description": "d", "model": "m", "runtime": "claude-sdk", "tools": [], "prompt": "p"
+        });
+        let base = serde_json::json!({ "run_id": Uuid::nil(), "agent": agent, "prompt": "x", "cwd": "." });
+        let off: RunRequest = serde_json::from_value(base.clone()).unwrap();
+        assert!(!off.git_read_only);
+        assert!(serde_json::to_value(&off).unwrap().get("git_read_only").is_none());
+        let mut on = base;
+        on["git_read_only"] = true.into();
+        let on: RunRequest = serde_json::from_value(on).unwrap();
+        assert!(on.git_read_only);
+        assert_eq!(serde_json::to_value(&on).unwrap()["git_read_only"], true);
+    }
 
     /// Các dòng mẫu đúng như runner TS ghi ra: giữ hai bên khớp nhau.
     #[test]

@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
+use sqlx::types::Json;
 use studio_core::{AgentDef, ProjectDef, TeamKind, TeamTemplate};
 use studio_workspace::TeamRepo;
 
@@ -46,6 +47,12 @@ pub struct WorkspaceRow {
     pub merge_commit: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    /// worktree | direct
+    pub mode: String,
+    /// Các file đang xung đột sau khi cập nhật từ nhánh gốc; NULL khi không có xung đột.
+    pub conflict_files: Option<Json<Vec<String>>>,
+    /// Việc đã merge hoặc huỷ nhưng worktree/nhánh chưa dọn xong.
+    pub cleanup_pending: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -56,7 +63,7 @@ pub struct WorkspaceDiff {
 }
 
 const COLUMNS: &str = "id, team, team_template, name, branch, path, base_branch, base_commit, status, summary, \
-     created_by_run, merge_commit, created_at, updated_at";
+     created_by_run, merge_commit, created_at, updated_at, mode, conflict_files, cleanup_pending";
 
 /// Khối bối cảnh đặt trước việc được giao, để agent biết mình đang ở đâu và chạy test thế nào.
 pub(crate) fn context_block(
@@ -96,13 +103,24 @@ pub(crate) fn context_block(
     }
     match ws {
         Some(w) => {
-            s.push_str(&format!(
-                "- Việc '{}' trên nhánh {}, tách từ {} tại commit {}. Mọi thay đổi chỉ nằm trong thư mục làm việc này.\n",
-                w.name,
-                w.branch,
-                w.base_branch,
-                &w.base_commit[..w.base_commit.len().min(10)]
-            ));
+            if w.mode == "direct" {
+                s.push_str(&format!(
+                    "- Việc '{}' SỬA TRỰC TIẾP trong repo của người dùng (nhánh {}, commit gốc {}): không có nhánh hay worktree riêng, \
+                     file bạn sửa là file thật của họ. Chỉ sửa file thuộc phạm vi kế hoạch, không đụng file khác. \
+                     KHÔNG chạy lệnh git ghi (add, commit, checkout, stash, reset...): người dùng sẽ xem rồi Commit trong app.\n",
+                    w.name,
+                    w.base_branch,
+                    &w.base_commit[..w.base_commit.len().min(10)]
+                ));
+            } else {
+                s.push_str(&format!(
+                    "- Việc '{}' trên nhánh {}, tách từ {} tại commit {}. Mọi thay đổi chỉ nằm trong thư mục làm việc này.\n",
+                    w.name,
+                    w.branch,
+                    w.base_branch,
+                    &w.base_commit[..w.base_commit.len().min(10)]
+                ));
+            }
             if let Some(summary) = w.summary.as_deref().filter(|s| !s.trim().is_empty()) {
                 s.push_str(&format!("- Tóm tắt lần trước của việc này: {}\n", summary.trim().replace('\n', " ")));
             }
@@ -123,7 +141,9 @@ pub(crate) fn context_block(
         if let Some(cmd) = &project.test_command {
             s.push_str(&format!("- Lệnh chạy test: `{cmd}` (chạy trong thư mục làm việc)\n"));
         }
-        if let Some(cmd) = &project.setup_command {
+        if let Some(cmd) = &project.setup_command
+            && !ws.is_some_and(|w| w.mode == "direct")
+        {
             s.push_str(&format!(
                 "- Worktree của mỗi việc đã chạy sẵn `{cmd}` khi tạo; chỉ chạy lại khi bạn đổi danh sách thư viện.\n"
             ));
@@ -136,7 +156,11 @@ pub(crate) fn context_block(
         }
     }
     s.push_str(&format!("- Số vòng sửa tối đa cho một việc: {}\n", team.max_review_rounds));
-    s.push_str("- Không push, không merge, không đổi nhánh: người dùng sẽ duyệt và merge trong app.");
+    if ws.is_some_and(|w| w.mode == "direct") {
+        s.push_str("- Không push, không merge, không đổi nhánh, không commit: người dùng sẽ xem thay đổi rồi Commit hoặc Bỏ trong app.");
+    } else {
+        s.push_str("- Không push, không merge, không đổi nhánh: người dùng sẽ duyệt và merge trong app.");
+    }
     s
 }
 
@@ -165,7 +189,10 @@ pub(crate) async fn open_for_run(engine: &Engine, team: &str, name: &str, agent:
         }
     }
     if !Path::new(&ws.path).exists() {
-        bail!("worktree của việc '{name}' không còn ở {}", ws.path);
+        bail!("{} của việc '{name}' không còn ở {}", if ws.mode == "direct" { "repo" } else { "worktree" }, ws.path);
+    }
+    if ws.mode == "direct" {
+        engine.ensure_direct_on_base(&ws).await?;
     }
     if ws.status == "ready" {
         // Có người sửa tiếp sau khi đã xin merge: quay về trạng thái đang làm.
@@ -231,7 +258,7 @@ impl Engine {
     }
 
     /// Project và team mẫu của một việc (NULL → team mặc định của project).
-    async fn workspace_context(&self, ws: &WorkspaceRow) -> Result<(ProjectDef, TeamTemplate)> {
+    pub(crate) async fn workspace_context(&self, ws: &WorkspaceRow) -> Result<(ProjectDef, TeamTemplate)> {
         let project = self.project(&ws.team)?.with_context(|| format!("không có project '{}'", ws.team))?;
         let slug = ws.team_template.clone().unwrap_or_else(|| project.default_team().to_string());
         let template = self.team_template(&slug)?.with_context(|| format!("không có teams/{slug}.toml"))?;
@@ -256,7 +283,7 @@ impl Engine {
         self.cfg.work_dir.join(".tasks").join(project)
     }
 
-    async fn set_status(&self, id: &str, status: &str, summary: Option<&str>) -> Result<()> {
+    pub(crate) async fn set_status(&self, id: &str, status: &str, summary: Option<&str>) -> Result<()> {
         sqlx::query(
             "UPDATE workspaces SET status = ?, summary = COALESCE(?, summary), \
              updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?",
@@ -363,60 +390,32 @@ impl Engine {
         if !Path::new(&ws.path).exists() {
             bail!("worktree của việc '{}' không còn (việc đã {})", ws.name, ws.status);
         }
-        let (stat, patch) = studio_workspace::diff_since(Path::new(&ws.path), &ws.base_commit).await?;
+        let (stat, patch) = if ws.mode == "direct" {
+            // Phần của việc trong repo của người dùng: file đã theo dõi khác điểm bắt đầu cộng file mới (trừ file có sẵn của họ).
+            let scope = self.direct_scope(&ws, self.workspace_keep_out(&ws).await?).await?;
+            studio_workspace::direct_diff(Path::new(&ws.path), &ws.base_commit, &scope).await?
+        } else {
+            studio_workspace::diff_since(Path::new(&ws.path), &ws.base_commit).await?
+        };
         let (patch, truncated) = studio_workspace::files::truncate_patch(patch);
         Ok(WorkspaceDiff { stat, patch, truncated })
     }
 
-    pub(crate) async fn mark_ready(&self, team: &str, name: &str, summary: &str) -> Result<WorkspaceRow> {
+    /// Tool `request_merge`: chỉ nhận khi cổng (gate) qua, tức test và review áp dụng đúng bản code hiện tại.
+    /// `caller_run` là lượt của lead đang gọi: không tính nó là lượt đang chạy.
+    pub(crate) async fn mark_ready(&self, team: &str, name: &str, summary: &str, caller_run: &str) -> Result<WorkspaceRow> {
         let ws = self.workspace_by_name(team, name).await?.with_context(|| format!("không có việc '{name}'"))?;
         if ws.status != "open" && ws.status != "ready" {
             bail!("việc '{name}' đã {}", ws.status);
         }
+        let gate = self.gate(&ws, Some(caller_run)).await?;
+        if !gate.ok {
+            bail!(
+                "chưa xin merge được việc '{name}', còn thiếu:\n- {}\nLàm đủ các mục trên rồi gọi lại request_merge.",
+                gate.missing.join("\n- ")
+            );
+        }
         self.set_status(&ws.id, "ready", Some(summary)).await?;
         Ok(self.workspace(&ws.id).await?.unwrap_or(ws))
-    }
-
-    async fn ensure_idle(&self, ws: &WorkspaceRow) -> Result<()> {
-        let running: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM runs WHERE workspace_id = ? AND status = 'running'")
-            .bind(&ws.id)
-            .fetch_one(&self.pool)
-            .await?;
-        if running > 0 {
-            bail!("việc '{}' còn agent đang chạy; chờ xong rồi thử lại", ws.name);
-        }
-        if ws.status == "merged" || ws.status == "discarded" {
-            bail!("việc '{}' đã {}", ws.name, ws.status);
-        }
-        Ok(())
-    }
-
-    /// Người dùng duyệt: merge nhánh việc vào nhánh gốc, rồi xoá worktree và nhánh việc.
-    pub async fn merge_workspace(&self, id: &str) -> Result<WorkspaceRow> {
-        let ws = self.workspace(id).await?.context("không có việc này")?;
-        self.ensure_idle(&ws).await?;
-        let (project, template) = self.workspace_context(&ws).await?;
-        let repo = self.repo_for(&project, template.kind).await?;
-        let mut message = format!("Merge việc '{}' từ KOOLA_Studio", ws.name);
-        if let Some(summary) = ws.summary.as_deref().filter(|s| !s.trim().is_empty()) {
-            message.push_str("\n\n");
-            message.push_str(summary.trim());
-        }
-        let merge_commit = repo.merge_task(&ws.branch, &ws.base_branch, &message).await?;
-        repo.remove_task(Path::new(&ws.path), &ws.branch, true).await?;
-        sqlx::query("UPDATE workspaces SET merge_commit = ? WHERE id = ?").bind(&merge_commit).bind(id).execute(&self.pool).await?;
-        self.set_status(id, "merged", None).await?;
-        self.workspace(id).await?.context("không đọc lại được việc")
-    }
-
-    /// Người dùng huỷ việc: xoá worktree và nhánh việc, nhánh gốc không đổi.
-    pub async fn discard_workspace(&self, id: &str) -> Result<WorkspaceRow> {
-        let ws = self.workspace(id).await?.context("không có việc này")?;
-        self.ensure_idle(&ws).await?;
-        let (project, template) = self.workspace_context(&ws).await?;
-        let repo = self.repo_for(&project, template.kind).await?;
-        repo.remove_task(Path::new(&ws.path), &ws.branch, true).await?;
-        self.set_status(id, "discarded", None).await?;
-        self.workspace(id).await?.context("không đọc lại được việc")
     }
 }

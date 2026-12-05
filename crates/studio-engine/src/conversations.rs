@@ -23,6 +23,7 @@ const DEFAULT_TITLE: &str = "Hội thoại mới";
 /// Tool studio của lượt chat: chỉ đọc và đề xuất kế hoạch.
 const CHAT_TOOLS: &[&str] = &["list_team", "list_workspaces", "workspace_diff", "propose_plan"];
 /// Tool studio của lượt thực hiện. Không có `create_workspace`: engine đã tạo việc theo kế hoạch.
+/// Team không có vai review thì lead tự báo review: xem `execute_tools`.
 const EXECUTE_TOOLS: &[&str] = &["list_team", "list_workspaces", "assign_task", "wait_task", "workspace_diff", "request_merge"];
 
 /// Trần chi phí của một lượt chat: lead chỉ đọc code và trò chuyện.
@@ -59,6 +60,9 @@ pub struct PlanBody {
     pub risks: Vec<String>,
     /// low | medium | high
     pub risk_level: String,
+    /// worktree (mặc định) | direct (sửa trực tiếp trong repo chính, cho thay đổi nhỏ rủi ro thấp).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
 }
 
 impl PlanBody {
@@ -75,6 +79,9 @@ impl PlanBody {
         }
         if !matches!(self.risk_level.as_str(), "low" | "medium" | "high") {
             bail!("'risk_level' chỉ nhận low, medium hoặc high");
+        }
+        if !self.mode.as_deref().is_none_or(|m| matches!(m, "worktree" | "direct")) {
+            bail!("'mode' chỉ nhận worktree hoặc direct");
         }
         Ok(())
     }
@@ -141,6 +148,22 @@ fn title_from(text: &str) -> String {
         title.push('…');
     }
     title
+}
+
+/// Hướng dẫn thêm cho lead khi việc sửa trực tiếp: team làm thẳng trong repo của người dùng và không được commit.
+fn direct_instructions(ws: &WorkspaceRow) -> String {
+    if ws.mode != "direct" {
+        return String::new();
+    }
+    format!(
+        "- CHẾ ĐỘ SỬA TRỰC TIẾP: việc '{name}' sửa thẳng trong repo của người dùng ({path}) trên nhánh {base}; không có nhánh hay worktree riêng. \
+         Khi giao việc cho coder và tester, nói rõ họ sửa trực tiếp trong repo của người dùng, KHÔNG chạy lệnh git ghi (add, commit, checkout, stash...) \
+         và chỉ đụng file thuộc phạm vi kế hoạch. request_merge dùng như thường (test + review phải qua trên bản code hiện tại); \
+         sau đó người dùng xem thay đổi rồi Commit hoặc Bỏ thay đổi trong app.\n",
+        name = ws.name,
+        path = ws.path,
+        base = ws.base_branch,
+    )
 }
 
 fn prep_note(prep: &WorktreePrep) -> String {
@@ -358,6 +381,7 @@ impl Engine {
                 user_message: Some(text.into()),
                 preamble: Some(preamble.trim_end().to_string()),
                 team_template: Some(team.slug.clone()),
+                lead_workspace: None,
             },
         )
         .await
@@ -409,7 +433,7 @@ impl Engine {
                     if outcome.status == "done" {
                         match engine.plan(&plan_id).await {
                             Ok(Some(p)) if p.status == "proposed" => {
-                                if let Err(e) = engine.approve_plan(&plan_id, "auto").await {
+                                if let Err(e) = engine.approve_plan(&plan_id, "auto", None).await {
                                     tracing::warn!(plan = %plan_id, "không tự duyệt được kế hoạch: {e:#}");
                                 }
                             }
@@ -424,7 +448,9 @@ impl Engine {
 
     /// Duyệt kế hoạch (người dùng bấm, hoặc `by = "auto"` ở nấc 2): tạo hoặc mở lại việc theo
     /// kế hoạch, rồi giao lead thực hiện trong cùng phiên hội thoại.
-    pub async fn approve_plan(self: &Arc<Self>, plan_id: &str, by: &str) -> Result<StartedRun> {
+    ///
+    /// `mode` bỏ trống thì theo `mode` trong kế hoạch (mặc định worktree).
+    pub async fn approve_plan(self: &Arc<Self>, plan_id: &str, by: &str, mode: Option<&str>) -> Result<StartedRun> {
         let plan = self.plan(plan_id).await?.context("không có kế hoạch này")?;
         if plan.status != "proposed" {
             bail!(
@@ -433,6 +459,12 @@ impl Engine {
                 if plan.status == "approved" { "đã được duyệt rồi" } else { "đã bị thay bằng bản mới hơn" }
             );
         }
+        // Bỏ trống thì theo `mode` của kế hoạch, thiếu nữa thì worktree.
+        let want = match mode.or(plan.body.mode.as_deref()).unwrap_or("worktree") {
+            "worktree" => "worktree",
+            "direct" => "direct",
+            other => bail!("chế độ '{other}' không hợp lệ; chỉ nhận worktree hoặc direct"),
+        };
         let conv = self.conversation_row(&plan.conversation_id).await?.context("không có hội thoại của kế hoạch")?;
         let (project, team) = self.conversation_context(&conv)?;
         let lead = self.lead_of(&team)?;
@@ -447,14 +479,45 @@ impl Engine {
                 if ws_team != team.slug {
                     bail!("việc '{}' thuộc team '{ws_team}'; cần kế hoạch với tên việc khác", ws.name);
                 }
-                (ws, "- Đây là việc có sẵn: làm tiếp trên nhánh này.\n".into())
+                // Người dùng chọn rõ một chế độ khác với việc có sẵn thì không đổi chế độ giữa chừng được.
+                if mode.is_some() && ws.mode != want {
+                    bail!(
+                        "việc '{}' đang làm ở chế độ {}; không đổi chế độ giữa chừng, hãy chọn đúng chế độ đó hoặc dùng tên việc khác",
+                        ws.name,
+                        if ws.mode == "direct" { "sửa trực tiếp" } else { "nhánh riêng" }
+                    );
+                }
+                let note = if ws.mode == "direct" { "- Đây là việc sửa trực tiếp có sẵn: làm tiếp trên repo.\n" } else { "- Đây là việc có sẵn: làm tiếp trên nhánh này.\n" };
+                (ws, note.into())
             }
             Some(ws) => bail!("việc '{}' đã {}; cần kế hoạch với tên việc khác", ws.name, ws.status),
             None => {
-                let (ws, prep) = self
-                    .create_workspace(&conv.team, &body.workspace, None, plan.created_by_run.as_deref(), Some(&team.slug))
-                    .await?;
-                (ws, prep_note(&prep))
+                let direct = if want == "direct" {
+                    match self.create_direct_workspace(&project, &team, &body.workspace, plan.created_by_run.as_deref()).await {
+                        Ok(ws) => Some(Ok(ws)),
+                        // Tự duyệt (nấc 2) không có người để hỏi: không sửa trực tiếp được thì làm trong nhánh riêng, và nói cho lead biết.
+                        Err(e) if by == "auto" => Some(Err(format!("{e:#}"))),
+                        Err(e) => return Err(e),
+                    }
+                } else {
+                    None
+                };
+                match direct {
+                    Some(Ok(ws)) => (ws, "- Việc sửa trực tiếp: repo của người dùng đã được kiểm sạch và ghi lại các file có sẵn của họ.\n".into()),
+                    fallback => {
+                        let (ws, prep) = self
+                            .create_workspace(&conv.team, &body.workspace, None, plan.created_by_run.as_deref(), Some(&team.slug))
+                            .await?;
+                        let mut note = String::new();
+                        if let Some(Err(why)) = fallback {
+                            note.push_str(&format!(
+                                "- Kế hoạch gợi ý sửa trực tiếp nhưng không dùng được lúc này ({why}); việc được làm trong nhánh riêng như thường.\n"
+                            ));
+                        }
+                        note.push_str(&prep_note(&prep));
+                        (ws, note)
+                    }
+                }
             }
         };
 
@@ -487,9 +550,11 @@ impl Engine {
         let preamble = format!(
             "Chế độ: THỰC HIỆN KẾ HOẠCH v{v} ({who}).\n\
              - Việc '{name}' trên nhánh {branch} đã được tạo sẵn; KHÔNG tạo việc mới. Giao mọi việc kèm workspace '{name}'.\n\
-             {note}\
+             {note}{direct}\
              - {assign}; \
              sửa tối đa {rounds} vòng.\n\
+             - request_merge chỉ được nhận khi kết quả test và review áp dụng đúng bản code hiện tại \
+             (vai kiểm thử báo bằng report_test_result, vai review báo bằng report_review); sửa code sau đó thì phải kiểm lại.\n\
              - Đạt mọi tiêu chí nghiệm thu thì gọi request_merge, tóm tắt gồm: {summary}, \
              và đối chiếu từng tiêu chí nghiệm thu.\n\
              - Phải đổi phạm vi đáng kể so với kế hoạch thì dừng, không request_merge, và giải thích để người dùng quyết.\n\
@@ -497,6 +562,7 @@ impl Engine {
             v = plan.version,
             name = ws.name,
             branch = ws.branch,
+            direct = direct_instructions(&ws),
             rounds = team.max_review_rounds,
         );
         let label = if by == "auto" {
@@ -519,13 +585,14 @@ impl Engine {
                 },
                 None,
                 RunExtras {
-                    tools: Some(turn_tools(&lead, EXECUTE_TOOLS)),
+                    tools: Some(turn_tools(&lead, &self.execute_tools(&team)?)),
                     session: Some(session),
                     conversation_id: Some(conv.id.clone()),
                     turn: Some("execute"),
                     user_message: Some(label),
                     preamble: Some(preamble),
                     team_template: Some(team.slug.clone()),
+                    lead_workspace: Some(ws.id.clone()),
                 },
             )
             .await;
@@ -544,6 +611,116 @@ impl Engine {
         self.touch(&conv.id).await?;
         if let Some(p) = self.plan(plan_id).await? {
             (self.sink)(StudioEvent::Plan(p));
+        }
+        Ok(started)
+    }
+}
+
+/// Lượt lead mở riêng cho một việc, đã kiểm xong các điều kiện để mở (lead có, hội thoại rảnh).
+pub(crate) struct LeadTurn {
+    team: TeamTemplate,
+    lead: AgentDef,
+    /// Hội thoại đã duyệt kế hoạch của việc; `None` với việc tạo ngoài hội thoại (dòng lệnh).
+    conv: Option<ConversationRow>,
+    /// Kế hoạch đã duyệt gần nhất của việc.
+    pub plan: Option<PlanRow>,
+}
+
+impl Engine {
+    /// Tool studio của lượt thực hiện. Team không có vai chỉ đọc nào khác lead thì lead tự báo review.
+    pub(crate) fn execute_tools(&self, team: &TeamTemplate) -> Result<Vec<&'static str>> {
+        let mut tools = EXECUTE_TOOLS.to_vec();
+        if self.review_reporters(team)?.is_empty() {
+            tools.push("report_review");
+        }
+        Ok(tools)
+    }
+
+    /// Kiểm trước khi mở lượt lead cho việc: lead còn trong team, hội thoại của việc không có lượt nào đang chạy.
+    pub(crate) async fn prepare_lead_turn(&self, ws: &WorkspaceRow) -> Result<LeadTurn> {
+        let (_, team) = self.workspace_context(ws).await?;
+        let lead = self.lead_of(&team)?;
+        let plan = sqlx::query_as::<_, PlanRow>(&format!(
+            "SELECT {PLAN_COLUMNS} FROM plans WHERE workspace_id = ? AND status = 'approved' ORDER BY approved_at DESC, version DESC LIMIT 1"
+        ))
+        .bind(&ws.id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let conv = match &plan {
+            Some(p) => self.conversation_row(&p.conversation_id).await?,
+            None => None,
+        };
+        if let Some(conv) = &conv {
+            self.ensure_turn_idle(&conv.id).await?;
+        }
+        Ok(LeadTurn { team, lead, conv, plan })
+    }
+
+    /// Mở một lượt lead (chế độ `mode`) cho việc, dùng lại bộ máy của lượt thực hiện: cùng tool, cùng trần chi phí,
+    /// nối tiếp phiên SDK của hội thoại khi có thể. `detail` là phần hướng dẫn riêng của chế độ.
+    pub(crate) async fn start_lead_turn(
+        self: &Arc<Self>,
+        ws: &WorkspaceRow,
+        turn: LeadTurn,
+        mode: &str,
+        label: &str,
+        detail: &str,
+    ) -> Result<StartedRun> {
+        let LeadTurn { team, lead, conv, plan } = turn;
+        let mut preamble = format!(
+            "Chế độ: {mode}.\n\
+             - Việc '{name}' trên nhánh {branch} (gốc {base}) đã có sẵn; KHÔNG tạo việc mới. Giao mọi việc kèm workspace '{name}'.\n\
+             {direct}{detail}\n\
+             - request_merge chỉ được nhận khi kết quả test và review áp dụng đúng bản code hiện tại \
+             (vai kiểm thử báo bằng report_test_result, vai review báo bằng report_review); sửa code sau đó thì phải kiểm lại.\n\
+             - Sửa tối đa {rounds} vòng trong lượt này; hết vòng mà chưa đạt thì dừng và báo người dùng còn vướng gì.\n\
+             - Phải đổi phạm vi đáng kể so với kế hoạch thì dừng, không request_merge, và giải thích để người dùng quyết.",
+            name = ws.name,
+            branch = ws.branch,
+            base = ws.base_branch,
+            direct = direct_instructions(ws),
+            rounds = team.max_review_rounds,
+        );
+        if let Some(plan) = &plan {
+            preamble.push_str(&format!(
+                "\nKế hoạch đã duyệt (v{}):\n{}",
+                plan.version,
+                serde_json::to_string_pretty(&plan.body.0).unwrap_or_default()
+            ));
+        }
+        let session = match &conv {
+            Some(c) => Some(self.next_session(c).await?),
+            None => None,
+        };
+        let started = self
+            .spawn_run_with(
+                StartRun {
+                    agent: team.lead.clone(),
+                    prompt: format!("Bắt đầu chế độ {mode}."),
+                    team: Some(ws.team.clone()),
+                    team_template: None,
+                    runtime: None,
+                    max_budget_usd: Some(EXECUTE_BUDGET_USD),
+                    workspace: None,
+                },
+                None,
+                RunExtras {
+                    tools: Some(turn_tools(&lead, &self.execute_tools(&team)?)),
+                    session,
+                    conversation_id: conv.as_ref().map(|c| c.id.clone()),
+                    turn: conv.as_ref().map(|_| "execute"),
+                    user_message: conv.as_ref().map(|_| label.to_string()),
+                    preamble: Some(preamble),
+                    team_template: Some(team.slug.clone()),
+                    lead_workspace: Some(ws.id.clone()),
+                },
+            )
+            .await?;
+        if let Some(c) = &conv {
+            self.touch(&c.id).await?;
+            if let Some(row) = self.conversation_row(&c.id).await? {
+                (self.sink)(StudioEvent::Conversation(row));
+            }
         }
         Ok(started)
     }
@@ -571,6 +748,14 @@ mod tests {
         let mut bad = ok.clone();
         bad["risk_level"] = "thấp".into();
         assert!(serde_json::from_value::<PlanBody>(bad).unwrap().validate().is_err());
+        for good in ["worktree", "direct"] {
+            let mut with_mode = ok.clone();
+            with_mode["mode"] = good.into();
+            serde_json::from_value::<PlanBody>(with_mode).unwrap().validate().unwrap();
+        }
+        let mut bad = ok.clone();
+        bad["mode"] = "tuỳ ý".into();
+        assert!(serde_json::from_value::<PlanBody>(bad).unwrap().validate().is_err(), "mode lạ phải bị từ chối");
         let mut bad = ok;
         bad["la"] = "trường lạ".into();
         assert!(serde_json::from_value::<PlanBody>(bad).is_err(), "trường lạ phải bị từ chối");

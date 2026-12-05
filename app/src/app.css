@@ -300,3 +300,23 @@ header select { flex: none; min-width: 150px; }
 .ss-remove { padding: 0 8px; line-height: 1.4; font: inherit; cursor: pointer; }
 .ss-reload-error { padding: 8px 24px 0; display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 .ss-reload-error p { margin: 0; }
+
+/* Đợt 1: cổng kiểm tra, cách làm, trạng thái việc */
+.tag.running { background: #e0e7ff; color: #3730a3; }
+.tag.conflict { background: #fee2e2; color: #991b1b; }
+.tag.gate-ok, .badge.gate-ok { background: #dcfce7; color: #166534; }
+.tag.gate-warn { background: #fef3c7; color: #92400e; }
+.badge.gate-bad { background: #fee2e2; color: #991b1b; }
+.ws-detail .gate { margin: 8px 0; padding: 8px; border: 1px solid #e5e7eb; border-radius: 6px; font-size: 13px; }
+.ws-detail .gate h4 { margin: 0 0 4px; }
+.ws-detail .gate ul { margin: 0; padding-left: 18px; }
+.ws-detail .gate .verdict-summary { white-space: pre-wrap; }
+.ws-detail .gate .missing { color: #92400e; }
+.merge-check { font-size: 13px; margin: 6px 0; }
+.merge-check.clean { color: #166534; }
+.merge-check.conflict { color: #991b1b; }
+.merge-check.unknown { color: #92400e; }
+.ws-msg:focus { outline: 2px solid #94a3b8; outline-offset: 2px; }
+.plan-mode { border: 1px solid #e5e7eb; border-radius: 6px; margin: 8px 0; padding: 6px 10px; }
+.plan-mode label { display: flex; gap: 6px; align-items: baseline; font-size: 13px; padding: 2px 0; }
+.plan-mode p { margin: 4px 0 0 22px; font-size: 12px; }

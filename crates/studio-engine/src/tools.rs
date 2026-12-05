@@ -147,11 +147,42 @@ fn all_definitions() -> Vec<Value> {
                     "acceptance_criteria": { "type": "array", "items": { "type": "string" }, "minItems": 1,
                                              "description": "Tiêu chí nghiệm thu kiểm được: test nào phải qua, hành vi nào phải đúng." },
                     "risks": { "type": "array", "items": { "type": "string" } },
+                    "mode": { "type": "string", "enum": ["worktree", "direct"],
+                              "description": "worktree (mặc định): làm trong nhánh và worktree riêng. direct: sửa thẳng trong repo chính,                                               chỉ đề xuất cho thay đổi nhỏ rủi ro thấp (tối đa 3 file, không migration, không auth)." },
                     "risk_level": { "type": "string", "enum": ["low", "medium", "high"],
                                     "description": "high nếu đụng auth, secret, thanh toán, migration dữ liệu, API công khai hoặc nhiều module; \
                                                     low nếu thay đổi nhỏ, cục bộ và có test bao." }
                 },
                 "required": ["title", "goal", "workspace", "steps", "acceptance_criteria", "risk_level"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "report_test_result",
+            "description": "Báo kết quả chạy test của một việc, áp dụng cho bản code hiện tại trong worktree. Vai kiểm thử (hoặc vai viết code khi                             team không có vai kiểm thử) gọi sau khi chạy lệnh test thật. Sửa code sau đó thì kết quả này hết hiệu lực.                             request_merge chỉ được nhận khi test gần nhất QUA trên đúng bản code hiện tại.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": { "type": "string" },
+                    "passed": { "type": "boolean", "description": "true nếu toàn bộ test qua." },
+                    "command": { "type": "string", "description": "Lệnh test đã chạy." },
+                    "summary": { "type": "string", "description": "Số test qua/hỏng; mỗi lỗi: tên test, thông báo, file liên quan." }
+                },
+                "required": ["workspace", "passed", "command", "summary"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "report_review",
+            "description": "Báo kết luận review của một việc, áp dụng cho bản code hiện tại trong worktree. Vai review (chỉ đọc) gọi sau khi                             đọc diff; lead chỉ được gọi khi team không có vai review. Sửa code sau đó thì kết luận này hết hiệu lực.                             request_merge chỉ được nhận khi review gần nhất DUYỆT trên đúng bản code hiện tại.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": { "type": "string" },
+                    "approved": { "type": "boolean", "description": "true nếu duyệt, false nếu cần sửa." },
+                    "summary": { "type": "string", "description": "Kết luận; nếu cần sửa thì từng vấn đề dạng file:dòng — vấn đề — cách sửa." }
+                },
+                "required": ["workspace", "approved", "summary"],
                 "additionalProperties": false
             }
         }),
@@ -230,10 +261,18 @@ pub(crate) async fn call(engine: &Arc<Engine>, caller: &Caller, name: &str, args
         }
         "list_workspaces" => {
             let list = engine.list_workspaces(Some(&caller.team)).await.map_err(|e| format!("{e:#}"))?;
-            let rows: Vec<Value> = list
-                .iter()
-                .map(|w| json!({ "workspace": w.name, "status": w.status, "branch": w.branch, "summary": w.summary }))
-                .collect();
+            let mut rows: Vec<Value> = Vec::with_capacity(list.len());
+            for w in &list {
+                let mut row = json!({ "workspace": w.name, "status": w.status, "mode": w.mode, "branch": w.branch, "summary": w.summary });
+                // Việc còn làm: cho lead biết cổng xin merge còn thiếu gì (lượt của chính lead không tính là đang chạy).
+                if w.status == "open" || w.status == "ready" {
+                    match engine.gate(w, Some(&caller.run_id)).await {
+                        Ok(g) => row["gate"] = json!({ "ok": g.ok, "missing": g.missing }),
+                        Err(e) => row["gate"] = json!({ "ok": false, "missing": [format!("{e:#}")] }),
+                    }
+                }
+                rows.push(row);
+            }
             Ok(serde_json::to_string_pretty(&rows).unwrap_or_default())
         }
         "workspace_diff" => {
@@ -265,12 +304,20 @@ pub(crate) async fn call(engine: &Arc<Engine>, caller: &Caller, name: &str, args
         "request_merge" => {
             let name = str_arg(args, "workspace")?;
             let summary = str_arg(args, "summary")?;
-            let ws = engine.mark_ready(&caller.team, name, summary).await.map_err(|e| format!("{e:#}"))?;
+            let ws = engine.mark_ready(&caller.team, name, summary, &caller.run_id).await.map_err(|e| format!("{e:#}"))?;
+            if ws.mode == "direct" {
+                return Ok(format!(
+                    "việc '{}' (sửa trực tiếp trong repo) đang chờ người dùng xem thay đổi rồi Commit lên {} hoặc Bỏ thay đổi",
+                    ws.name, ws.base_branch
+                ));
+            }
             Ok(format!(
                 "việc '{}' (nhánh {}) đang chờ người dùng duyệt merge vào {}",
                 ws.name, ws.branch, ws.base_branch
             ))
         }
+        "report_test_result" => engine.record_verdict(caller, "test", args).await.map_err(|e| format!("{e:#}")),
+        "report_review" => engine.record_verdict(caller, "review", args).await.map_err(|e| format!("{e:#}")),
         "assign_task" => {
             if caller.depth >= MAX_DELEGATION_DEPTH {
                 return Err("chỉ lượt chạy gốc mới được giao việc; hãy tự làm hoặc trả kết quả cho người giao".into());
@@ -296,6 +343,9 @@ pub(crate) async fn call(engine: &Arc<Engine>, caller: &Caller, name: &str, args
                         "agent '{agent}' đang bận với lượt {run_id}; chờ lượt đó (wait_task) hoặc gửi tin bằng send_message"
                     ));
                 }
+            }
+            if let Some(ws) = workspace {
+                engine.check_review_rounds(caller, agent, ws).await.map_err(|e| format!("{e:#}"))?;
             }
             let started = engine
                 .spawn_run(

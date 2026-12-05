@@ -127,6 +127,8 @@ export interface PlanBody {
   acceptance_criteria: string[];
   risks: string[];
   risk_level: "low" | "medium" | "high";
+  /** Cách làm lead gợi ý; mặc định "worktree". */
+  mode?: WorkspaceMode;
 }
 
 export interface PlanRow {
@@ -193,9 +195,22 @@ export interface WorkspaceRow {
   status: "open" | "ready" | "merged" | "discarded";
   summary: string | null;
   merge_commit: string | null;
+  mode: WorkspaceMode;
+  /** Có giá trị khi việc đang ở giữa một lần cập nhật bị xung đột. */
+  conflict_files: string[] | null;
+  /** Đã merge/huỷ nhưng chưa dọn được thư mục việc. */
+  cleanup_pending: boolean;
   created_at: string;
   updated_at: string;
 }
+
+export type WorkspaceMode = "worktree" | "direct";
+export interface Verdict { passed: boolean; summary: string; agent: string; command: string | null; at: string; current: boolean }
+export interface Gate { ok: boolean; missing: string[]; test: Verdict | null; review: Verdict | null; test_required: boolean }
+export type WorkspaceView = WorkspaceRow & { gate: Gate; can_resume: boolean; running: boolean };
+export interface MergeCheck { state: "clean" | "conflict" | "unknown" | "not_applicable"; files: string[]; error: string | null }
+export interface SyncResult { state: "up_to_date" | "merged" | "conflict"; files: string[]; run_id: string | null }
+export interface DirectChanges { modified: string[]; created: string[]; deleted: string[] }
 
 export interface WorkspaceDiff {
   stat: string;
@@ -295,10 +310,18 @@ export const api = {
     workspace?: string;
   }) =>
     invoke<{ id: string; worktree: string }>("start_run", { req }),
-  workspaces: (team?: string) => invoke<WorkspaceRow[]>("list_workspaces", { team: team ?? null }),
+  workspaces: (team?: string) => invoke<WorkspaceView[]>("list_workspaces", { team: team ?? null }),
   workspaceDiff: (id: string) => invoke<WorkspaceDiff>("workspace_diff", { id }),
-  mergeWorkspace: (id: string) => invoke<WorkspaceRow>("merge_workspace", { id }),
-  discardWorkspace: (id: string) => invoke<WorkspaceRow>("discard_workspace", { id }),
+  checkMerge: (id: string) => invoke<MergeCheck>("check_merge", { id }),
+  syncWorkspace: (id: string) => invoke<SyncResult>("sync_workspace", { id }),
+  abortSync: (id: string) => invoke<WorkspaceView>("abort_sync", { id }),
+  mergeWorkspace: (id: string, force: boolean) => invoke<WorkspaceView>("merge_workspace", { id, force }),
+  discardWorkspace: (id: string) => invoke<WorkspaceView>("discard_workspace", { id }),
+  cleanupWorkspace: (id: string) => invoke<WorkspaceView>("cleanup_workspace", { id }),
+  resumeWorkspace: (id: string) => invoke<{ run_id: string }>("resume_workspace", { id }),
+  directChanges: (id: string) => invoke<DirectChanges>("direct_changes", { id }),
+  commitDirect: (id: string, force: boolean) => invoke<WorkspaceView>("commit_direct", { id, force }),
+  revertDirect: (id: string) => invoke<WorkspaceView>("revert_direct", { id }),
   cancelRun: (id: string) => invoke<number>("cancel_run", { id }),
   conversations: (team: string) => invoke<ConversationRow[]>("list_conversations", { team }),
   createConversation: (project: string, teamTemplate?: string | null) =>
@@ -306,7 +329,8 @@ export const api = {
   conversation: (id: string) => invoke<ConversationDetail | null>("get_conversation", { id }),
   sendChat: (conversationId: string, text: string) =>
     invoke<{ id: string; worktree: string }>("send_chat", { conversationId, text }),
-  approvePlan: (planId: string) => invoke<{ id: string; worktree: string }>("approve_plan", { planId }),
+  approvePlan: (planId: string, mode?: WorkspaceMode) =>
+    invoke<{ id: string; worktree: string }>("approve_plan", { planId, mode: mode ?? null }),
   settings: () => invoke<Settings>("get_settings"),
   saveSettings: (apiKey: string | null, sdkUsesApiKey: boolean) =>
     invoke<Settings>("save_settings", { apiKey, sdkUsesApiKey }),

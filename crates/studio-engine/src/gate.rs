@@ -197,6 +197,19 @@ impl Engine {
             .collect())
     }
 
+    /// Vai kiểm thử của team: chạy được lệnh nhưng không sửa file (lead không tính). Có vai như vậy thì chỉ vai đó
+    /// báo kết quả test; không có thì vai viết code báo như trước.
+    pub(crate) fn test_reporters(&self, template: &TeamTemplate) -> Result<Vec<String>> {
+        let defs = self.agents()?;
+        Ok(template
+            .members
+            .iter()
+            .filter(|m| **m != template.lead)
+            .filter(|m| defs.iter().any(|d| &d.name == *m && d.can_modify() && !d.can_write_files()))
+            .cloned()
+            .collect())
+    }
+
     /// Giới hạn số vòng sửa: trong một lượt của lead, mỗi việc chỉ được giao cho vai viết code tối đa
     /// 1 (lần làm đầu) + `max_review_rounds` (các vòng sửa theo phản hồi).
     pub(crate) async fn check_review_rounds(&self, caller: &Caller, agent: &str, workspace: &str) -> Result<()> {
@@ -250,6 +263,10 @@ impl Engine {
             if !me.can_modify() {
                 bail!("vai '{}' không chạy được lệnh nên không báo kết quả test; việc này của vai kiểm thử hoặc vai viết code", me.name);
             }
+            let testers = self.test_reporters(&template)?;
+            if !testers.is_empty() && me.can_write_files() {
+                bail!("team có vai kiểm thử ({}): chỉ vai đó báo kết quả test; vai viết code không tự báo", testers.join(", "));
+            }
         } else {
             let reviewers = self.review_reporters(&template)?;
             if template.lead == me.name {
@@ -258,6 +275,17 @@ impl Engine {
                 }
             } else if me.can_modify() {
                 bail!("vai '{}' có quyền sửa hoặc chạy lệnh nên không tự báo review; review do vai chỉ đọc làm", me.name);
+            }
+            // Review áp dụng cho đúng bản code lúc báo: đang có vai VIẾT CODE (Write/Edit) thì bản code sắp đổi, kết luận sẽ hết hiệu lực
+            // ngay. Tester (chỉ chạy lệnh) chạy song song với reviewer là luồng bình thường nên không cản.
+            let running: Vec<String> =
+                sqlx::query_scalar("SELECT agent FROM runs WHERE status = 'running' AND workspace_id = ? AND id <> ?")
+                    .bind(&ws.id)
+                    .bind(&caller.run_id)
+                    .fetch_all(&self.pool)
+                    .await?;
+            if let Some(writer) = running.iter().find(|a| defs.iter().any(|d| &d.name == *a && d.can_write_files())) {
+                bail!("đang có {writer} sửa việc '{name}'; review lại sau khi lượt đó xong");
             }
         }
 

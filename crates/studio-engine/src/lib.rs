@@ -281,7 +281,9 @@ pub struct Engine {
     cancelled: Mutex<HashSet<String>>,
     /// Số dòng của tệp chưa theo dõi (cây tệp hỏi lại trạng thái mỗi vài giây).
     line_cache: studio_workspace::files::LineCache,
-    /// Tuần tự hoá việc tạo, commit và bỏ việc sửa trực tiếp: chúng cùng đụng một repo của người dùng.
+    /// Một khoá chung (mọi project) tuần tự hoá những thao tác cùng đụng repo của người dùng hoặc trạng thái "có lượt chạy hay không"
+    /// của một việc: tạo/Commit/Bỏ việc sửa trực tiếp, Merge, và bắt đầu lượt chạy. Khoá được giữ: khi Commit của việc sửa trực tiếp chạy (kể cả hook của repo, có thể lâu); khi Merge kiểm điều kiện rồi merge; khi Huỷ việc đang dừng các lượt chạy và bỏ thay đổi (việc sửa trực tiếp); khi duyệt kế hoạch làm tiếp, Làm tiếp và Cập nhật từ nhánh gốc kiểm rồi mở lượt lead; và ở đoạn ngắn của mọi lần bắt đầu lượt chạy trong một việc (từ lúc kiểm tới khi ghi dòng lượt chạy).
+    /// Không bao giờ giữ trong lúc một lượt chạy.
     direct_lock: tokio::sync::Mutex<()>,
 }
 
@@ -471,9 +473,12 @@ impl Engine {
         // - team code: vai chỉ đọc chạy ngay trong repo của project và KHÔNG commit; vai có
         //   quyền sửa hoặc chạy lệnh bị từ chối, vì phải làm trong worktree của một việc;
         // - team báo cáo: mỗi agent một worktree trong thư mục work/<project>, commit sau lượt chạy.
+        // Việc sửa trực tiếp: khoá `direct_lock` giữ từ lúc kiểm tới khi dòng `runs` được ghi (xem `open_for_run`).
+        let mut direct_guard = None;
         let workspace = match &req.workspace {
             Some(name) => {
-                let ws = workspaces::open_for_run(self, &team, name, &agent).await?;
+                let (ws, guard) = workspaces::open_for_run(self, &team, name, &agent).await?;
+                direct_guard = guard;
                 let ws_template = ws.team_template.clone().unwrap_or_else(|| project.default_team().to_string());
                 if ws_template != template.slug {
                     bail!("việc '{name}' thuộc team '{ws_template}', không giao cho team '{}' được", template.slug);
@@ -546,6 +551,8 @@ impl Engine {
         .bind(&extras.lead_workspace)
         .execute(&self.pool)
         .await?;
+        // Từ đây lượt đã được ghi là đang chạy: Commit/Bỏ thay đổi sẽ thấy và từ chối, không cần giữ khoá nữa.
+        drop(direct_guard);
 
         let allowed: Vec<String> = agent.studio_tools().into_iter().map(String::from).collect();
         let mcp = if allowed.is_empty() {
@@ -663,20 +670,51 @@ impl Engine {
         // lượt kết thúc ở trạng thái error để lead thấy qua wait_task.
         let mut commit_report = CommitReport::default();
         if let Some(plan) = &commit {
-            match studio_workspace::commit_checkpoint(&cwd, &format!("{agent}: lượt chạy {id}"), &plan.keep_out).await {
-                Ok(out) => {
-                    commit_report.note = skipped_note(&out.skipped);
-                    if out.sha.is_some()
-                        && let Some(ws_id) = &plan.workspace_id
-                        && let Err(e) = self.after_commit(ws_id).await
-                    {
-                        tracing::warn!(run_id = %id, "không chốt được trạng thái xung đột sau commit: {e:#}");
+            // Việc đang xung đột sau khi cập nhật từ nhánh gốc: commit kết thúc lần merge mang tiêu đề riêng, và mọi file
+            // từng xung đột đều được quét dấu (kể cả file agent đã `git add`). Đọc việc lỗi thì KHÔNG commit: không được
+            // quét ít file hơn rồi kết thúc merge.
+            let ws = match &plan.workspace_id {
+                Some(ws_id) => match self.workspace(ws_id).await {
+                    Ok(ws) => ws,
+                    Err(e) => {
+                        tracing::warn!(run_id = %id, "không đọc được việc để commit: {e:#}");
+                        commit_report.error = Some(format!("không commit được thay đổi: không đọc được việc (danh sách file xung đột): {e:#}"));
+                        None
                     }
-                    commit_report.sha = out.sha;
+                },
+                None => None,
+            };
+            if commit_report.error.is_none() {
+                let conflict_files: Vec<String> = ws.as_ref().and_then(|w| w.conflict_files.as_ref()).map(|f| f.0.clone()).unwrap_or_default();
+                let merge_subject = ws.as_ref().map(|w| format!("Gộp {} vào việc '{}', gỡ xung đột", w.base_branch, w.name));
+                let merge_body = format!("Lượt chạy {id} của {agent}");
+                let conclusion = studio_workspace::MergeConclusion {
+                    conflict_files: &conflict_files,
+                    message: merge_subject.as_deref().map(|s| (s, merge_body.as_str())),
+                };
+                match studio_workspace::commit_checkpoint_concluding(&cwd, &format!("{agent}: lượt chạy {id}"), &plan.keep_out, &conclusion).await {
+                    Ok(out) => {
+                        commit_report.note = skipped_note(&out.skipped);
+                        commit_report.sha = out.sha;
+                    }
+                    Err(e) => {
+                        tracing::warn!(run_id = %id, "không commit được worktree: {e:#}");
+                        commit_report.error = Some(format!("không commit được thay đổi: {e:#}"));
+                    }
                 }
-                Err(e) => {
-                    tracing::warn!(run_id = %id, "không commit được worktree: {e:#}");
-                    commit_report.error = Some(format!("không commit được thay đổi: {e:#}"));
+                // Sau MỌI lượt có quyền sửa trong việc (kể cả khi không có gì để commit, ví dụ agent tự commit kết thúc merge):
+                // chỉ bỏ danh sách xung đột khi mọi file trong đó đã hết dấu.
+                if commit_report.error.is_none()
+                    && let Some(ws_id) = &plan.workspace_id
+                {
+                    match self.after_commit(ws_id).await {
+                        Ok(None) => {}
+                        Ok(Some(problem)) => commit_report.error = Some(problem),
+                        Err(e) => {
+                            tracing::warn!(run_id = %id, "không chốt được trạng thái xung đột sau commit: {e:#}");
+                            commit_report.error = Some(format!("không chốt được trạng thái xung đột sau commit: {e:#}"));
+                        }
+                    }
                 }
             }
         }

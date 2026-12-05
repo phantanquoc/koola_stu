@@ -148,7 +148,7 @@ fn all_definitions() -> Vec<Value> {
                                              "description": "Tiêu chí nghiệm thu kiểm được: test nào phải qua, hành vi nào phải đúng." },
                     "risks": { "type": "array", "items": { "type": "string" } },
                     "mode": { "type": "string", "enum": ["worktree", "direct"],
-                              "description": "worktree (mặc định): làm trong nhánh và worktree riêng. direct: sửa thẳng trong repo chính,                                               chỉ đề xuất cho thay đổi nhỏ rủi ro thấp (tối đa 3 file, không migration, không auth)." },
+                              "description": "worktree (mặc định): làm trong nhánh và worktree riêng. direct: sửa thẳng trong repo chính, chỉ đề xuất cho thay đổi nhỏ rủi ro thấp (tối đa 3 file, không migration, không auth)." },
                     "risk_level": { "type": "string", "enum": ["low", "medium", "high"],
                                     "description": "high nếu đụng auth, secret, thanh toán, migration dữ liệu, API công khai hoặc nhiều module; \
                                                     low nếu thay đổi nhỏ, cục bộ và có test bao." }
@@ -159,7 +159,10 @@ fn all_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "report_test_result",
-            "description": "Báo kết quả chạy test của một việc, áp dụng cho bản code hiện tại trong worktree. Vai kiểm thử (hoặc vai viết code khi                             team không có vai kiểm thử) gọi sau khi chạy lệnh test thật. Sửa code sau đó thì kết quả này hết hiệu lực.                             request_merge chỉ được nhận khi test gần nhất QUA trên đúng bản code hiện tại.",
+            "description": "Báo kết quả chạy test của một việc, áp dụng cho bản code hiện tại trong worktree. Vai kiểm thử (hoặc vai viết code khi \
+                            team không có vai kiểm thử) gọi sau khi chạy lệnh test thật; team đã có vai kiểm thử thì chỉ vai đó báo. \
+                            Sửa code sau đó thì kết quả này hết hiệu lực. \
+                            request_merge chỉ được nhận khi test gần nhất QUA trên đúng bản code hiện tại.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -174,7 +177,10 @@ fn all_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "report_review",
-            "description": "Báo kết luận review của một việc, áp dụng cho bản code hiện tại trong worktree. Vai review (chỉ đọc) gọi sau khi                             đọc diff; lead chỉ được gọi khi team không có vai review. Sửa code sau đó thì kết luận này hết hiệu lực.                             request_merge chỉ được nhận khi review gần nhất DUYỆT trên đúng bản code hiện tại.",
+            "description": "Báo kết luận review của một việc, áp dụng cho bản code hiện tại trong worktree. Vai review (chỉ đọc) gọi sau khi \
+                            đọc diff; lead chỉ được gọi khi team không có vai review. Đang có vai viết code (Write/Edit) làm trong việc thì chưa review được. \
+                            Sửa code sau đó thì kết luận này hết hiệu lực. \
+                            request_merge chỉ được nhận khi review gần nhất DUYỆT trên đúng bản code hiện tại.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

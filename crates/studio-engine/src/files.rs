@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use studio_core::TeamKind;
+use studio_workspace::SnapshotSet;
 use studio_workspace::files::{self, DirListing, FileContent, FileDiff, FileStat, FileStatus, TreeStatus};
 
 use crate::Engine;
@@ -52,7 +53,7 @@ struct ResolvedRoot {
     path: PathBuf,
     base: Option<String>,
     /// Việc sửa trực tiếp: file chưa theo dõi có sẵn lúc duyệt là của người dùng, không hiện như thay đổi của việc.
-    own_untracked: Vec<String>,
+    own_untracked: SnapshotSet,
 }
 
 fn name_and_parent(path: &Path) -> (String, String) {
@@ -125,20 +126,20 @@ impl Engine {
         match r.kind {
             RootKind::Repo => {
                 let repo = def.repo.as_ref().with_context(|| format!("Project '{}' không có repo", def.slug))?;
-                Ok(ResolvedRoot { kind: r.kind, path: std::path::absolute(repo)?, base: None, own_untracked: Vec::new() })
+                Ok(ResolvedRoot { kind: r.kind, path: std::path::absolute(repo)?, base: None, own_untracked: SnapshotSet::default() })
             }
             RootKind::Task => {
                 let id = r.task.as_deref().filter(|t| !t.is_empty()).context("Thiếu mã việc")?;
                 let ws = self.workspace(id).await?.filter(|w| w.team == def.slug && matches!(w.status.as_str(), "open" | "ready"));
                 let ws = ws.context("Việc không còn mở")?;
-                let own_untracked = if ws.mode == "direct" { self.direct_scope(&ws, Vec::new()).await?.snapshot } else { Vec::new() };
+                let own_untracked = if ws.mode == "direct" { SnapshotSet::new(&self.direct_scope(&ws, Vec::new()).await?.snapshot) } else { SnapshotSet::default() };
                 Ok(ResolvedRoot { kind: r.kind, path: std::path::absolute(&ws.path)?, base: Some(ws.base_commit), own_untracked })
             }
             RootKind::Report => {
                 if !self.has_report_team(&def, &self.team_templates()?) {
                     bail!("Project '{}' không có team báo cáo", def.slug);
                 }
-                Ok(ResolvedRoot { kind: r.kind, path: std::path::absolute(self.report_dir(&def.slug))?, base: None, own_untracked: Vec::new() })
+                Ok(ResolvedRoot { kind: r.kind, path: std::path::absolute(self.report_dir(&def.slug))?, base: None, own_untracked: SnapshotSet::default() })
             }
         }
     }
@@ -155,9 +156,8 @@ impl Engine {
             return Ok(TreeStatus::default());
         }
         let mut status = files::tree_status(&r.path, r.base.as_deref(), &self.line_cache).await?;
-        if !r.own_untracked.is_empty() {
-            status.changes.retain(|c| !(c.status == "added" && r.own_untracked.contains(&c.path)));
-        }
+        // Cùng luật snapshot với tập thay đổi của việc: mục là file, hoặc thư mục (kết thúc '/') thì cả cây dưới nó.
+        status.changes.retain(|c| !(c.status == "added" && r.own_untracked.contains(&c.path)));
         Ok(status)
     }
 

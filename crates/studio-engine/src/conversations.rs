@@ -473,8 +473,17 @@ impl Engine {
 
         // Tên việc trùng một việc đang mở: làm tiếp trên việc đó (sửa thêm). Không thì tạo việc mới
         // (team báo cáo: việc nằm trong thư mục work/<project>).
+        // Việc sửa trực tiếp có sẵn: giữ `direct_lock` từ lúc kiểm tới khi lượt lead đã được tạo, để Commit/Bỏ thay đổi
+        // không chen vào giữa (lượt lead không tự lấy khoá này nên không khoá chết).
+        let mut direct_guard = None;
         let (ws, note): (WorkspaceRow, String) = match self.workspace_by_name(&conv.team, &body.workspace).await? {
             Some(ws) if ws.status == "open" || ws.status == "ready" => {
+                // Mọi chế độ: Merge/Commit đang chạy thì chờ xong rồi kiểm lại trạng thái.
+                direct_guard = Some(self.direct_lock.lock().await);
+                let ws = self.workspace(&ws.id).await?.with_context(|| format!("việc '{}' không còn", ws.name))?;
+                if ws.status != "open" && ws.status != "ready" {
+                    bail!("việc '{}' đã {}; cần kế hoạch với tên việc khác", ws.name, ws.status);
+                }
                 let ws_team = ws.team_template.clone().unwrap_or_else(|| project.default_team().to_string());
                 if ws_team != team.slug {
                     bail!("việc '{}' thuộc team '{ws_team}'; cần kế hoạch với tên việc khác", ws.name);
@@ -482,9 +491,10 @@ impl Engine {
                 // Người dùng chọn rõ một chế độ khác với việc có sẵn thì không đổi chế độ giữa chừng được.
                 if mode.is_some() && ws.mode != want {
                     bail!(
-                        "việc '{}' đang làm ở chế độ {}; không đổi chế độ giữa chừng, hãy chọn đúng chế độ đó hoặc dùng tên việc khác",
+                        "việc '{}' đang làm ở chế độ {}; không đổi chế độ giữa chừng, hãy chọn đúng chế độ đó hoặc dùng tên việc khác{}",
                         ws.name,
-                        if ws.mode == "direct" { "sửa trực tiếp" } else { "nhánh riêng" }
+                        if ws.mode == "direct" { "sửa trực tiếp" } else { "nhánh riêng" },
+                        if want == "direct" { crate::direct::WORKTREE_HINT } else { "" }
                     );
                 }
                 let note = if ws.mode == "direct" { "- Đây là việc sửa trực tiếp có sẵn: làm tiếp trên repo.\n" } else { "- Đây là việc có sẵn: làm tiếp trên nhánh này.\n" };
@@ -496,7 +506,8 @@ impl Engine {
                     match self.create_direct_workspace(&project, &team, &body.workspace, plan.created_by_run.as_deref()).await {
                         Ok(ws) => Some(Ok(ws)),
                         // Tự duyệt (nấc 2) không có người để hỏi: không sửa trực tiếp được thì làm trong nhánh riêng, và nói cho lead biết.
-                        Err(e) if by == "auto" => Some(Err(format!("{e:#}"))),
+                        // Lý do đưa cho lead không kèm gợi ý "duyệt lại với Nhánh riêng": đã rơi về nhánh riêng rồi.
+                        Err(e) if by == "auto" => Some(Err(format!("{e:#}").trim_end_matches(crate::direct::WORKTREE_HINT).to_string())),
                         Err(e) => return Err(e),
                     }
                 } else {
@@ -596,6 +607,7 @@ impl Engine {
                 },
             )
             .await;
+        drop(direct_guard);
         let started = match started {
             Ok(s) => s,
             Err(e) => {

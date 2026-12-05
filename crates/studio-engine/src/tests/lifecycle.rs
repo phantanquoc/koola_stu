@@ -69,11 +69,12 @@ pub(super) async fn commit_file(dir: &Path, file: &str, content: &str) {
     git(dir, &["-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-m", &format!("sửa {file}")]).await;
 }
 
-/// Việc đã được coder làm, tester (coder tự báo test), reviewer duyệt và lead xin merge: trạng thái `ready`.
+/// Việc đã được coder làm, tester báo test (team có vai kiểm thử thì coder không tự báo), reviewer duyệt và lead xin merge: trạng thái `ready`.
 pub(super) async fn ready_ws(f: &Fixture, name: &str) -> WorkspaceRow {
     let ws = new_ws(f, name).await;
     let out = run_in_ws(f, "coder", name, "thêm b").await;
     assert_eq!(out.status, "done", "{:?}", out.error);
+    tool(f, "tester", "report_test_result", json!({ "workspace": name, "passed": true, "command": "node --test", "summary": "qua hết" })).await.unwrap();
     tool(f, "reviewer", "report_review", json!({ "workspace": name, "approved": true, "summary": "ổn" })).await.unwrap();
     tool(f, "lead", "request_merge", json!({ "workspace": name, "summary": "xong" })).await.unwrap();
     let ws = reload(f, &ws.id).await;
@@ -166,11 +167,13 @@ async fn verdict_eligibility_rules() {
     let test = |ok: bool| json!({ "workspace": "viec-1", "passed": ok, "command": "node --test", "summary": "3 qua" });
     let review = |ok: bool| json!({ "workspace": "viec-1", "approved": ok, "summary": "đọc kỹ" });
 
-    // Kết quả test: chỉ vai chạy được lệnh (tester, vai viết code).
+    // Kết quả test: vai chạy được lệnh; team có vai kiểm thử (chạy lệnh, không sửa file) thì chỉ vai đó báo.
     assert!(tool(&f, "reviewer", "report_test_result", test(true)).await.unwrap_err().contains("không chạy được lệnh"));
     assert!(tool(&f, "lead", "report_test_result", test(true)).await.is_err());
+    let err = tool(&f, "coder", "report_test_result", test(true)).await.unwrap_err();
+    assert!(err.contains("team có vai kiểm thử (tester): chỉ vai đó báo kết quả test; vai viết code không tự báo"), "{err}");
     tool(&f, "tester", "report_test_result", test(true)).await.unwrap();
-    tool(&f, "coder", "report_test_result", test(false)).await.unwrap();
+    tool(&f, "tester", "report_test_result", test(false)).await.unwrap();
 
     // Review: vai chỉ đọc trong team; lead không tự duyệt khi team có vai review.
     assert!(tool(&f, "coder", "report_review", review(true)).await.unwrap_err().contains("có quyền sửa"));
@@ -193,11 +196,16 @@ async fn verdict_eligibility_rules() {
     tool(&f, "lead", "report_review", review(true)).await.unwrap();
     assert!(tool(&f, "coder", "report_review", review(true)).await.is_err());
 
+    // Team không có vai kiểm thử: vai viết code được tự báo kết quả test như trước.
+    write_template(&f.root, "coding", "lead", &["coder", "reviewer"], "code");
+    tool(&f, "coder", "report_test_result", test(false)).await.unwrap();
+    write_template(&f.root, "coding", "lead", &["coder", "tester"], "code");
+
     // Việc đã merge hay huỷ không nhận thêm kết luận.
     sqlx::query("UPDATE workspaces SET status = 'discarded'").execute(f.engine.pool()).await.unwrap();
     assert!(tool(&f, "tester", "report_test_result", test(true)).await.unwrap_err().contains("đã discarded"));
     let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM verdicts").fetch_one(f.engine.pool()).await.unwrap();
-    assert_eq!(n, 4, "chỉ các kết luận hợp lệ được lưu");
+    assert_eq!(n, 5, "chỉ các kết luận hợp lệ được lưu");
 }
 
 #[tokio::test]
@@ -306,7 +314,13 @@ async fn request_merge_is_refused_until_the_gate_passes() {
     assert!(err.contains("diff trống") && err.contains("chưa có kết quả test"), "{err}");
     assert_eq!(reload(&f, &ws.id).await.status, "open");
 
-    assert_eq!(run_in_ws(&f, "coder", "viec-1", "x").await.status, "done"); // coder tự báo test qua
+    assert_eq!(run_in_ws(&f, "coder", "viec-1", "x").await.status, "done");
+    // Team có vai kiểm thử: lời gọi report_test_result của coder bị từ chối nên chưa có kết quả test nào.
+    let err = ask().await.unwrap_err();
+    assert!(err.contains("chưa có kết quả test cho bản code hiện tại"), "{err}");
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM verdicts").fetch_one(f.engine.pool()).await.unwrap();
+    assert_eq!(n, 0, "coder không tự ghi được kết quả test");
+    tool(&f, "tester", "report_test_result", json!({ "workspace": "viec-1", "passed": true, "command": "node --test", "summary": "qua hết" })).await.unwrap();
     let err = ask().await.unwrap_err();
     assert!(err.contains("chưa có review duyệt bản code hiện tại") && !err.contains("test"), "{err}");
 
@@ -617,6 +631,9 @@ async fn sync_conflict_keeps_markers_and_commit_waits_until_resolved() {
     let parents = git(&wt, &["rev-list", "--parents", "-n", "1", "HEAD"]).await;
     assert_eq!(parents.split_whitespace().count(), 3, "commit kết thúc merge có hai cha: {parents}");
     assert!(git(&wt, &["show", "HEAD:a.txt"]).await.contains("của việc và của gốc"));
+    // Commit kết thúc lần merge có tiêu đề và thân riêng (không phải "<agent>: lượt chạy <id>").
+    assert_eq!(git(&wt, &["log", "-1", "--format=%s"]).await, "Gộp main vào việc 'viec-1', gỡ xung đột");
+    assert_eq!(git(&wt, &["log", "-1", "--format=%b"]).await, format!("Lượt chạy {} của coder", out.run_id));
     let g = f.engine.gate(&after, None).await.unwrap();
     assert!(!g.missing.contains(&"đang có xung đột chưa gỡ".to_string()) && !g.missing.contains(&"diff trống".to_string()), "{:?}", g.missing);
 }
@@ -798,4 +815,273 @@ fn plan_mode_values() {
     // Công cụ báo kết luận nằm trong danh sách gán được cho vai.
     let assignable = tools::assignable_tool_names();
     assert!(assignable.contains(&"report_test_result".to_string()) && assignable.contains(&"report_review".to_string()));
+}
+
+/// Nút Dừng: dừng mọi lượt đang chạy của việc (lead và lượt con) nhưng việc, worktree và thay đổi giữ nguyên.
+#[tokio::test]
+async fn stop_workspace_stops_runs_but_keeps_the_task() {
+    let f = fixture("stop-running").await;
+    let repo = full_team(&f, "").await;
+    let ws = new_ws(&f, "viec-1").await;
+    let wt = PathBuf::from(&ws.path);
+    assert!(f.engine.stop_workspace(&ws.id).await.unwrap_err().to_string().contains("việc 'viec-1' không có lượt nào đang chạy"));
+
+    let slow = f
+        .engine
+        .start_run(StartRun { agent: "slow".into(), prompt: "x".into(), team: Some("coding".into()), team_template: None, runtime: None, max_budget_usd: None, workspace: Some("viec-1".into()) })
+        .await
+        .unwrap();
+    let lead = f
+        .engine
+        .spawn_run_with(
+            StartRun { agent: "waiter".into(), prompt: "x".into(), team: Some("coding".into()), team_template: None, runtime: None, max_budget_usd: None, workspace: None },
+            None,
+            RunExtras { lead_workspace: Some(ws.id.clone()), ..Default::default() },
+        )
+        .await
+        .unwrap();
+    let (pid_in_task, pid_in_repo) = (wt.join("grandchild.pid"), repo.join("grandchild.pid"));
+    wait_until(|| pid_in_task.exists() && pid_in_repo.exists(), "hai lượt chạy lâu đã khởi động").await;
+    let pids: Vec<u32> = [&pid_in_task, &pid_in_repo].iter().map(|p| std::fs::read_to_string(p).unwrap().trim().parse().unwrap()).collect();
+    assert!(f.engine.workspace_running(&ws.id, None).await.unwrap() >= 2);
+
+    let view = f.engine.stop_workspace(&ws.id).await.unwrap();
+    assert!(!view.running, "{view:?}");
+    assert_eq!(f.engine.workspace_running(&ws.id, None).await.unwrap(), 0);
+    assert_eq!(view.row.status, "open", "dừng không đổi trạng thái việc");
+    assert!(wt.exists() && git(&repo, &["branch", "--list", &ws.branch]).await.contains(&ws.branch), "worktree và nhánh còn nguyên");
+    let st: String = sqlx::query_scalar("SELECT status FROM runs WHERE id = ?").bind(&slow.id).fetch_one(f.engine.pool()).await.unwrap();
+    let lead_st: String = sqlx::query_scalar("SELECT status FROM runs WHERE id = ?").bind(&lead.id).fetch_one(f.engine.pool()).await.unwrap();
+    assert_eq!((st.as_str(), lead_st.as_str()), ("cancelled", "cancelled"));
+    for pid in pids {
+        wait_until(|| !process_alive(pid), "tiến trình cháu bị tắt").await;
+    }
+    // Không còn lượt nào: bấm lại là lỗi; việc vẫn làm tiếp được bình thường.
+    assert!(f.engine.stop_workspace(&ws.id).await.unwrap_err().to_string().contains("không có lượt nào đang chạy"));
+    assert_eq!(reload(&f, &ws.id).await.status, "open");
+    assert_eq!(run_in_ws(&f, "coder", "viec-1", "KHONG_BAO").await.status, "done");
+    // Việc đã huỷ thì không có gì để dừng.
+    f.engine.discard_workspace(&ws.id).await.unwrap();
+    assert!(f.engine.stop_workspace(&ws.id).await.is_err());
+}
+
+/// Commit điểm kiểm thường mang tiêu đề `<agent>: lượt chạy <id>`; commit kết thúc lần cập nhật từ nhánh gốc mang tiêu đề riêng.
+#[tokio::test]
+async fn ordinary_checkpoint_commit_keeps_the_agent_title() {
+    let f = fixture("commit-title").await;
+    full_team(&f, "").await;
+    let ws = new_ws(&f, "viec-1").await;
+    let out = run_in_ws(&f, "coder", "viec-1", "KHONG_BAO").await;
+    assert_eq!(out.status, "done", "{:?}", out.error);
+    let wt = PathBuf::from(&ws.path);
+    assert_eq!(git(&wt, &["log", "-1", "--format=%s"]).await, format!("coder: lượt chạy {}", out.run_id));
+}
+
+/// Agent `git add` file còn dấu xung đột: index không còn báo chưa gộp, nhưng mọi file trong `conflict_files` vẫn bị quét.
+#[tokio::test]
+async fn staged_conflict_file_with_markers_does_not_conclude_the_merge() {
+    let f = fixture("sync-staged-markers").await;
+    let repo = full_team(&f, "").await;
+    let ws = new_ws(&f, "viec-1").await;
+    let wt = PathBuf::from(&ws.path);
+    commit_file(&wt, "a.txt", "của việc\n").await;
+    commit_file(&repo, "a.txt", "của gốc\n").await;
+    let synced = f.engine.sync_workspace(&ws.id).await.unwrap();
+    assert_eq!(synced.state, "conflict");
+    f.engine.wait_for(synced.run_id.as_deref().unwrap(), Duration::from_secs(60)).await.unwrap().unwrap();
+    let head = git(&wt, &["rev-parse", "HEAD"]).await;
+
+    let out = run_in_ws(&f, "coder", "viec-1", "GIT_ADD KHONG_BAO").await;
+    assert_eq!(git(&wt, &["diff", "--name-only", "--diff-filter=U"]).await, "", "agent đã stage file xung đột: index coi là đã gộp");
+    assert!(std::fs::read_to_string(wt.join("a.txt")).unwrap().contains("<<<<<<<"));
+    assert_eq!(out.status, "error", "{:?}", out.result);
+    assert!(out.error.as_deref().unwrap().contains("còn dấu xung đột trong: a.txt"), "{:?}", out.error);
+    assert_eq!(git(&wt, &["rev-parse", "HEAD"]).await, head, "không commit");
+    assert!(studio_workspace::merge_in_progress(&wt).await.unwrap(), "lần merge vẫn đang dở");
+    assert_eq!(reload(&f, &ws.id).await.conflict_files.unwrap().0, vec!["a.txt"], "danh sách xung đột giữ nguyên");
+
+    // Gỡ dấu xong thì commit kết thúc lần merge như bình thường.
+    std::fs::write(wt.join("a.txt"), "gộp cả hai\n").unwrap();
+    let out = run_in_ws(&f, "coder", "viec-1", "GIT_ADD KHONG_BAO").await;
+    assert_eq!(out.status, "done", "{:?}", out.error);
+    assert!(reload(&f, &ws.id).await.conflict_files.is_none());
+    assert!(!studio_workspace::merge_in_progress(&wt).await.unwrap());
+}
+
+/// Review áp dụng cho đúng bản code lúc báo: đang có vai viết code (Write/Edit) trong việc thì từ chối; tester chạy song song thì không.
+#[tokio::test]
+async fn review_is_refused_only_while_a_code_writer_runs_in_the_task() {
+    let f = fixture("review-while-writing").await;
+    full_team(&f, "").await;
+    let ws = new_ws(&f, "viec-1").await;
+    let review = json!({ "workspace": "viec-1", "approved": true, "summary": "ổn" });
+    let add_run = |id: &'static str, agent: &'static str| {
+        let (engine, ws) = (f.engine.clone(), ws.clone());
+        async move {
+            sqlx::query(
+                "INSERT INTO runs (id, team, agent, runtime, model, prompt, worktree, workspace_id, status) \
+                 VALUES (?, 'coding', ?, 'claude-sdk', 'm', 'p', ?, ?, 'running')",
+            )
+            .bind(id)
+            .bind(agent)
+            .bind(&ws.path)
+            .bind(&ws.id)
+            .execute(engine.pool())
+            .await
+            .unwrap();
+        }
+    };
+
+    // Vai chỉ đọc đang chạy (chính reviewer, vai khác) không cản.
+    add_run("chay-doc", "scribe").await;
+    tool(&f, "reviewer", "report_review", review.clone()).await.unwrap();
+    set_run_done(&f.engine, "chay-doc").await;
+
+    // Vai viết code đang chạy: từ chối.
+    add_run("chay-coder", "coder").await;
+    let err = tool(&f, "reviewer", "report_review", review.clone()).await.unwrap_err();
+    assert_eq!(err, "đang có coder sửa việc 'viec-1'; review lại sau khi lượt đó xong");
+    set_run_done(&f.engine, "chay-coder").await;
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM verdicts WHERE kind = 'review'").fetch_one(f.engine.pool()).await.unwrap();
+    assert_eq!(n, 1, "chỉ lần báo hợp lệ được lưu");
+    // Tester (chỉ chạy lệnh) chạy song song với reviewer là luồng bình thường: không cản.
+    add_run("chay-tester", "tester").await;
+    tool(&f, "reviewer", "report_review", review.clone()).await.unwrap();
+    set_run_done(&f.engine, "chay-tester").await;
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM verdicts WHERE kind = 'review'").fetch_one(f.engine.pool()).await.unwrap();
+    assert_eq!(n, 2);
+    tool(&f, "reviewer", "report_review", review).await.unwrap();
+}
+
+/// Không mô tả tool nào chứa hai dấu cách liền nhau (dấu vết của chuỗi dài bị nối sai khi viết trong mã nguồn).
+#[test]
+fn tool_descriptions_have_no_runs_of_spaces() {
+    fn walk(v: &Value, path: &str, bad: &mut Vec<String>) {
+        match v {
+            Value::Object(m) => {
+                for (k, child) in m {
+                    walk(child, &format!("{path}.{k}"), bad);
+                }
+            }
+            Value::Array(a) => a.iter().enumerate().for_each(|(i, child)| walk(child, &format!("{path}[{i}]"), bad)),
+            Value::String(s) if s.contains("  ") => bad.push(format!("{path}: {s}")),
+            _ => {}
+        }
+    }
+    let all: Vec<String> = tools::assignable_tool_names().into_iter().chain(["propose_plan".to_string()]).collect();
+    let defs = tools::definitions(&all);
+    assert!(defs.len() >= 10, "phải duyệt đủ mọi tool, chỉ có {}", defs.len());
+    let mut bad = Vec::new();
+    for d in &defs {
+        walk(d, d["name"].as_str().unwrap(), &mut bad);
+    }
+    assert!(bad.is_empty(), "mô tả có ≥2 dấu cách liền nhau:\n{}", bad.join("\n"));
+}
+
+/// Agent tự `git commit` kết thúc lần merge khi file còn dấu xung đột: checkpoint không còn gì để commit, nhưng `conflict_files`
+/// chỉ được xoá khi mọi file trong đó sạch dấu, bất kể ai commit.
+#[tokio::test]
+async fn agent_self_commit_with_markers_keeps_conflict_files_until_clean() {
+    let f = fixture("sync-self-commit").await;
+    let repo = full_team(&f, "").await;
+    let ws = new_ws(&f, "viec-1").await;
+    let wt = PathBuf::from(&ws.path);
+    commit_file(&wt, "a.txt", "của việc\n").await;
+    commit_file(&repo, "a.txt", "của gốc\n").await;
+    let synced = f.engine.sync_workspace(&ws.id).await.unwrap();
+    assert_eq!(synced.state, "conflict");
+    f.engine.wait_for(synced.run_id.as_deref().unwrap(), Duration::from_secs(60)).await.unwrap().unwrap();
+
+    let out = run_in_ws(&f, "coder", "viec-1", "SELF_COMMIT KHONG_BAO").await;
+    assert!(!studio_workspace::merge_in_progress(&wt).await.unwrap(), "agent đã kết thúc lần merge");
+    assert!(git(&wt, &["show", "HEAD:a.txt"]).await.contains("<<<<<<<"), "commit mang theo dấu xung đột");
+    assert_eq!(out.status, "error", "{:?}", out.result);
+    let err = out.error.as_deref().unwrap();
+    assert!(err.contains("lần gộp đã được kết thúc nhưng còn dấu xung đột trong: a.txt; cần gỡ tiếp"), "{err}");
+    assert_eq!(reload(&f, &ws.id).await.conflict_files.unwrap().0, vec!["a.txt"], "danh sách xung đột giữ nguyên");
+
+    // Lượt kế tiếp gỡ dấu: danh sách được xoá và điểm tách đặt lại.
+    std::fs::write(wt.join("a.txt"), "gộp cả hai\n").unwrap();
+    let out = run_in_ws(&f, "coder", "viec-1", "KHONG_BAO").await;
+    assert_eq!(out.status, "done", "{:?}", out.error);
+    let after = reload(&f, &ws.id).await;
+    assert!(after.conflict_files.is_none());
+    assert_eq!(after.base_commit, git(&repo, &["rev-parse", "main"]).await);
+}
+
+/// Agent đã tự kết thúc lần merge: "Huỷ cập nhật" không được lặng lẽ bỏ danh sách xung đột khi dấu còn ở HEAD; sạch dấu thì chốt như sau một lượt.
+#[tokio::test]
+async fn abort_sync_after_the_agent_concluded_the_merge_checks_the_markers() {
+    let f = fixture("abort-after-self-commit").await;
+    let repo = full_team(&f, "").await;
+    let ws = new_ws(&f, "viec-1").await;
+    let wt = PathBuf::from(&ws.path);
+    commit_file(&wt, "a.txt", "của việc").await;
+    commit_file(&repo, "a.txt", "của gốc").await;
+    let synced = f.engine.sync_workspace(&ws.id).await.unwrap();
+    assert_eq!(synced.state, "conflict");
+    f.engine.wait_for(synced.run_id.as_deref().unwrap(), Duration::from_secs(60)).await.unwrap().unwrap();
+    let view = f.engine.workspace_view(reload(&f, &ws.id).await).await.unwrap();
+    assert!(view.merge_in_progress, "đang giữa lần merge: được huỷ");
+
+    let out = run_in_ws(&f, "coder", "viec-1", "SELF_COMMIT KHONG_BAO").await;
+    assert_eq!(out.status, "error");
+    let view = f.engine.workspace_view(reload(&f, &ws.id).await).await.unwrap();
+    assert!(!view.merge_in_progress && view.row.conflict_files.is_some());
+
+    // Còn dấu ở HEAD: từ chối, danh sách xung đột giữ nguyên, cổng vẫn báo xung đột.
+    let err = f.engine.abort_sync(&ws.id).await.unwrap_err().to_string();
+    assert_eq!(err, "lần gộp đã được kết thúc, không huỷ được; còn dấu xung đột trong: a.txt; giao team gỡ tiếp (Làm tiếp)");
+    let still = reload(&f, &ws.id).await;
+    assert_eq!(still.conflict_files.as_ref().unwrap().0, vec!["a.txt"]);
+    assert!(f.engine.gate(&still, None).await.unwrap().missing.contains(&"đang có xung đột chưa gỡ".to_string()));
+
+    // Dấu đã được gỡ (người dùng tự commit): huỷ cập nhật chốt, xoá danh sách và đặt lại điểm tách.
+    commit_file(&wt, "a.txt", "gộp cả hai").await;
+    let row = f.engine.abort_sync(&ws.id).await.unwrap();
+    assert!(row.conflict_files.is_none());
+    assert_eq!(row.base_commit, git(&repo, &["rev-parse", "main"]).await);
+}
+
+/// Merge giữ khoá `direct_lock` từ đầu: chờ khoá (Commit của việc trực tiếp đang chạy hook chậm) rồi kiểm lại mọi điều kiện, nên một lượt
+/// chạy bắt đầu trong việc worktree lúc Merge đang chờ làm Merge thất bại; worktree còn nguyên.
+#[tokio::test]
+async fn merge_waits_for_the_lock_and_rechecks_running_runs() {
+    let f = fixture("merge-race").await;
+    let repo = full_team(&f, "").await;
+    let wt = new_ws(&f, "viec-wt").await;
+    let direct = {
+        let project = f.engine.project("coding").unwrap().unwrap();
+        let template = f.engine.team_template("coding").unwrap().unwrap();
+        f.engine.create_direct_workspace(&project, &template, "truc-tiep", None).await.unwrap()
+    };
+    assert_eq!(run_in_ws(&f, "coder", "truc-tiep", "WS=truc-tiep KHONG_BAO SUA_A").await.status, "done");
+    std::fs::write(repo.join(".git/hooks/pre-commit"), "#!/bin/sh\necho 1 > hook-bat-dau.marker\nsleep 2\nexit 0\n").unwrap();
+
+    let engine = f.engine.clone();
+    let id = direct.id.clone();
+    let commit = tokio::spawn(async move { engine.commit_direct(&id, true).await.map(|w| w.status) });
+    wait_until(|| repo.join("hook-bat-dau.marker").exists(), "commit đang chạy hook").await;
+
+    // Lượt chạy chậm bắt đầu trong việc worktree (xếp hàng chờ khoá), rồi Merge bấm sau đó (cũng chờ khoá, đứng sau).
+    let engine = f.engine.clone();
+    let start = tokio::spawn(async move {
+        engine
+            .start_run(StartRun { agent: "slow".into(), prompt: "x".into(), team: Some("coding".into()), team_template: None, runtime: None, max_budget_usd: None, workspace: Some("viec-wt".into()) })
+            .await
+            .map(|r| r.id)
+    });
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let engine = f.engine.clone();
+    let wt_id = wt.id.clone();
+    let merge = tokio::spawn(async move { engine.merge_workspace(&wt_id, true).await.map(|w| w.status) });
+
+    assert_eq!(commit.await.unwrap().unwrap(), "merged");
+    let run_id = start.await.unwrap().expect("lượt chạy bắt đầu được (việc vẫn mở)");
+    let err = merge.await.unwrap().unwrap_err().to_string();
+    assert!(err.contains("đang chạy"), "{err}");
+    assert!(Path::new(&wt.path).exists(), "worktree còn nguyên dưới lượt đang chạy");
+    assert_eq!(reload(&f, &wt.id).await.status, "open");
+    let _ = run_id;
+    f.engine.stop_workspace(&wt.id).await.unwrap();
 }

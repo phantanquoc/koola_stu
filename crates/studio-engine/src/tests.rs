@@ -48,6 +48,10 @@ let s = ""; process.stdin.on("data", d => s += d); process.stdin.on("end", async
     // Việc sửa trực tiếp: cwd là repo của người dùng nên tên việc đi kèm trong lời giao (WS=<tên>).
     if (r.prompt.includes("SUA_A")) fs.writeFileSync(path.join(r.cwd, "a.txt"), "đã sửa\n");
     if (r.prompt.includes("XOA_A")) fs.unlinkSync(path.join(r.cwd, "a.txt"));
+    // Agent tự `git add` mọi thứ (kể cả file đang xung đột mà còn dấu): index không còn báo file đó chưa gộp.
+    if (r.prompt.includes("GIT_ADD")) require("child_process").execSync("git add -A", { cwd: r.cwd });
+    // Agent tự commit (kết thúc luôn lần merge đang dở, kể cả khi file còn dấu xung đột): checkpoint của app không còn gì để commit.
+    if (r.prompt.includes("SELF_COMMIT")) require("child_process").execSync("git add -A && git -c user.name=T -c user.email=t@example.com commit -q -m tu-commit", { cwd: r.cwd });
     if (r.prompt.includes("TAO_THU_MUC")) {
       fs.mkdirSync(path.join(r.cwd, "moi/sau"), { recursive: true });
       fs.writeFileSync(path.join(r.cwd, "moi/sau/c.txt"), "c\n");

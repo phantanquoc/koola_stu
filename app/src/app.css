@@ -38,7 +38,10 @@ header select { font: inherit; font-size: 13px; padding: 3px 6px; }
 .tabs button { margin: 0; border: none; background: none; padding: 6px 10px; font-size: 13px; border-bottom: 2px solid transparent; }
 .tabs button.on { border-bottom-color: #2563eb; font-weight: 600; }
 .ws-list { list-style: none; padding: 0; margin: 0 0 12px; }
-.ws-list li { padding: 6px 8px; border-radius: 6px; cursor: pointer; font-size: 13px; display: flex; gap: 8px; align-items: baseline; }
+.ws-list li { padding: 6px 8px; border-radius: 6px; cursor: pointer; font-size: 13px; display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.ws-list .ws-top { display: flex; gap: 8px; align-items: baseline; min-width: 0; }
+.ws-list .ws-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ws-list .ws-tags { display: flex; flex-wrap: wrap; gap: 4px 6px; }
 .ws-list li:hover, .ws-list li.active { background: #f1f5f9; }
 .badge { font-size: 11px; padding: 1px 6px; border-radius: 4px; background: #eee; white-space: nowrap; }
 .badge.ready { background: #fef3c7; color: #92400e; }
@@ -52,6 +55,10 @@ pre.patch .add { color: #166534; background: #f0fdf4; }
 pre.patch .del { color: #991b1b; background: #fef2f2; }
 pre.patch .meta { color: #6b7280; }
 button.stop { color: #b42318; border-color: #f1b5ae; }
+.ws-detail { min-width: 0; overflow-wrap: anywhere; }
+.ws-detail .row { flex-wrap: wrap; }
+.ws-detail .row button { white-space: nowrap; }
+.ws-detail .ws-branch { margin: 4px 0; font-size: 13px; user-select: text; }
 .followup { margin: 10px 0; }
 .followup textarea { width: 100%; box-sizing: border-box; font: inherit; padding: 6px 8px; }
 .followup button { margin-top: 6px; }
@@ -149,7 +156,7 @@ header select { flex: none; min-width: 150px; }
 .conv-list li { display: flex; align-items: center; gap: 6px; }
 .conv-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .conv-team { flex: none; max-width: 80px; overflow: hidden; text-overflow: ellipsis; }
-.ws-list .tag { margin-left: 6px; }
+.ws-list .tag { margin-left: 0; }
 .team-head { margin-bottom: 6px; }
 .team-head p { margin: 4px 0 0; }
 .selectable { user-select: text; word-break: break-all; }

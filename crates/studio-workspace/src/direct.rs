@@ -3,7 +3,7 @@
 //! Tập thay đổi của một việc là phần repo khác `base_commit` (HEAD lúc duyệt kế hoạch), TRỪ những gì thuộc về người dùng:
 //! các file chưa theo dõi đã có sẵn lúc duyệt (`DirectScope::snapshot`), file chỉ để trên máy (`keep_out`), và rác mới
 //! (thư mục build, file quá lớn) theo cùng luật với chế độ worktree. Mọi hàm ở đây đều chỉ đụng đúng tập đó:
-//! không `git add -A`, không `git checkout .`, không `git clean`.
+//! chỉ stage đúng danh sách file của việc, không `git checkout .`, không `git clean`.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -28,14 +28,43 @@ fn under(path: &str, entry: &str) -> bool {
     path == entry || path.strip_prefix(entry).is_some_and(|rest| rest.starts_with('/'))
 }
 
+/// Tập mục snapshot đã bỏ dấu '/' cuối, tra cứu O(độ sâu đường dẫn) thay vì quét cả snapshot cho mỗi đường dẫn.
+/// Mục "a" khớp đúng "a" và mọi thứ dưới "a/", không khớp "ab.txt"; mục thư mục "vendor/lib/" khớp "vendor/lib" và mọi thứ dưới nó.
+#[derive(Debug, Clone, Default)]
+pub struct SnapshotSet(HashSet<String>);
+
+impl SnapshotSet {
+    pub fn new(entries: &[String]) -> Self {
+        Self(entries.iter().map(|e| e.trim_end_matches('/').to_string()).collect())
+    }
+
+    /// `path` hoặc một thư mục cha của nó nằm trong snapshot.
+    pub fn contains(&self, path: &str) -> bool {
+        if self.0.is_empty() {
+            return false;
+        }
+        let mut cur = path.trim_end_matches('/');
+        loop {
+            if self.0.contains(cur) {
+                return true;
+            }
+            match cur.rfind('/') {
+                Some(i) => cur = &cur[..i],
+                None => return false,
+            }
+        }
+    }
+}
+
 impl DirectScope {
     fn kept_out(&self, path: &str) -> bool {
         self.keep_out.iter().any(|k| under(path, k))
     }
 
-    /// File của người dùng có sẵn lúc duyệt: không bao giờ thuộc tập thay đổi dù sau đó đã `git add` hay sửa tiếp.
-    fn in_snapshot(&self, path: &str) -> bool {
-        self.snapshot.iter().any(|s| under(path, s))
+    /// Tập tra cứu snapshot dựng một lần cho mỗi lần tính (xem `SnapshotSet`): file của người dùng có sẵn lúc duyệt không
+    /// bao giờ thuộc tập thay đổi dù sau đó đã `git add` hay sửa tiếp.
+    pub fn snapshot_set(&self) -> SnapshotSet {
+        SnapshotSet::new(&self.snapshot)
     }
 
     /// Phần `keep_out` dạng pathspec loại trừ cho `git diff`. Snapshot có thể rất dài (hàng nghìn file) nên KHÔNG đưa vào
@@ -102,11 +131,11 @@ fn too_big(repo: &Path, rel: &str) -> bool {
 }
 
 /// File mới do việc tạo ra mà còn chưa theo dõi: chưa theo dõi, không ignore, ngoài snapshot, không rác, không `keep_out`.
-async fn created_untracked(repo: &Path, scope: &DirectScope) -> Result<Vec<String>> {
+async fn created_untracked(repo: &Path, scope: &DirectScope, snapshot: &SnapshotSet) -> Result<Vec<String>> {
     Ok(untracked_files(repo)
         .await?
         .into_iter()
-        .filter(|p| !scope.in_snapshot(p) &&!is_junk_path(p) && !scope.kept_out(p) && !too_big(repo, p))
+        .filter(|p| !is_junk_path(p) && !snapshot.contains(p) && !scope.kept_out(p) && !too_big(repo, p))
         .collect())
 }
 
@@ -117,9 +146,10 @@ pub async fn direct_changes(repo: &Path, base_commit: &str, scope: &DirectScope)
     }
     let raw = git_ok(repo, &["diff", "--name-status", "--no-renames", "-z", base_commit], None, None).await?;
     let mut changes = DirectChanges::default();
+    let snapshot = scope.snapshot_set();
     let mut parts = raw.split('\0').filter(|p| !p.is_empty());
     while let (Some(status), Some(path)) = (parts.next(), parts.next()) {
-        if scope.kept_out(path) || scope.in_snapshot(path) {
+        if scope.kept_out(path) || snapshot.contains(path) {
             continue;
         }
         match status.chars().next() {
@@ -128,7 +158,7 @@ pub async fn direct_changes(repo: &Path, base_commit: &str, scope: &DirectScope)
             _ => changes.modified.push(path.to_string()),
         }
     }
-    changes.created.extend(created_untracked(repo, scope).await?);
+    changes.created.extend(created_untracked(repo, scope, &snapshot).await?);
     for list in [&mut changes.modified, &mut changes.created, &mut changes.deleted] {
         list.sort();
         list.dedup();
@@ -148,7 +178,7 @@ pub async fn direct_diff(repo: &Path, base_commit: &str, scope: &DirectScope) ->
         bail!("mã commit gốc không hợp lệ: {base_commit:?}");
     }
     // Repo lồng nhau (mục kết thúc bằng '/') không có nội dung để diff: bỏ qua.
-    let created: Vec<String> = created_untracked(repo, scope).await?.into_iter().filter(|p| !p.ends_with('/')).collect();
+    let created: Vec<String> = created_untracked(repo, scope, &scope.snapshot_set()).await?.into_iter().filter(|p| !p.ends_with('/')).collect();
     let tmp = TempIndex::create(repo).await?;
     let result = async {
         if !scope.snapshot.is_empty() {
@@ -196,8 +226,8 @@ pub async fn direct_diff(repo: &Path, base_commit: &str, scope: &DirectScope) ->
     result
 }
 
-/// Commit đúng tập thay đổi `changes` (không `git add -A`; file chưa theo dõi có sẵn của người dùng, `keep_out` và rác
-/// không có trong tập) lên nhánh hiện tại. KHÔNG `--no-verify`: đây là commit thật của người dùng nên hook của repo chạy.
+/// Commit đúng tập thay đổi `changes` (chỉ stage đúng danh sách file của việc; file chưa theo dõi có sẵn của người dùng,
+/// `keep_out` và rác không có trong tập) lên nhánh hiện tại. KHÔNG `--no-verify`: đây là commit thật của người dùng nên hook của repo chạy.
 /// Hook hay git từ chối thì trả lỗi kèm đầu ra và bỏ phần đã đưa vào index; file trong thư mục làm việc giữ nguyên.
 /// Danh tính: cấu hình git của người dùng, thiếu thì danh tính dự phòng. Trả về mã commit ngắn.
 pub async fn commit_changes(repo: &Path, changes: &DirectChanges, title: &str, body: Option<&str>) -> Result<String> {
@@ -266,8 +296,9 @@ pub async fn revert_changes(repo: &Path, scope: &DirectScope, changes: &DirectCh
     let dirty: HashSet<String> =
         nul_list(&git_ok(repo, &["diff", "--name-only", "--no-renames", "--diff-filter=MDTU", "-z", "HEAD"], None, None).await?).into_iter().collect();
     let head = head_commit(repo).await?;
+    let snapshot = scope.snapshot_set();
     let to_restore: Vec<String> =
-        changes.modified.iter().chain(&changes.deleted).filter(|p| dirty.contains(*p) && !scope.in_snapshot(p)).cloned().collect();
+        changes.modified.iter().chain(&changes.deleted).filter(|p| dirty.contains(*p) && !snapshot.contains(p)).cloned().collect();
     if !to_restore.is_empty() {
         let source = format!("--source={head}");
         let args = ["--literal-pathspecs", "restore", source.as_str(), "--worktree", "--staged", "--pathspec-from-file=-", "--pathspec-file-nul"];
@@ -279,8 +310,8 @@ pub async fn revert_changes(repo: &Path, scope: &DirectScope, changes: &DirectCh
     }
 
     // Xoá file mới. Danh sách "chưa theo dõi" lấy lại lúc này để không xoá nhầm file người dùng đã commit hay thêm vào snapshot.
-    let untracked: HashSet<String> = created_untracked(repo, scope).await?.into_iter().collect();
-    for rel in changes.created.iter().filter(|p| !scope.in_snapshot(p)) {
+    let untracked: HashSet<String> = created_untracked(repo, scope, &snapshot).await?.into_iter().collect();
+    for rel in changes.created.iter().filter(|p| !snapshot.contains(p)) {
         let target = repo.join(rel);
         if !untracked.contains(rel) {
             // Đã `git add` mà chưa commit (không có trong HEAD): bỏ khỏi index rồi xoá. Đã có trong HEAD: của người dùng, giữ nguyên.
@@ -602,7 +633,7 @@ mod tests {
         std::fs::write(r.join("notes.md"), "v1\n").unwrap();
         let base_commit = head_commit(r).await.unwrap();
         let scope = scope_of(r, &[]).await;
-        // Sau khi duyệt, người dùng commit notes.md rồi sửa tiếp: so với HEAD là `M`, nên chỉ guard `in_snapshot` giữ nó lại.
+        // Sau khi duyệt, người dùng commit notes.md rồi sửa tiếp: so với HEAD là `M`, nên chỉ guard snapshot giữ nó lại.
         git(r, &["add", "notes.md"]).await.unwrap();
         git(r, &["commit", "-m", "notes"]).await.unwrap();
         std::fs::write(r.join("notes.md"), "v2\n").unwrap();
@@ -686,6 +717,48 @@ mod tests {
         assert_eq!(ch.created, vec!["c.txt"]);
         let (stat, _) = direct_diff(r, &base_commit, &scope).await.unwrap();
         assert!(stat.contains("c.txt") && !stat.contains("vendor"), "{stat}");
+
+        // Người dùng `git add` thư mục vừa hết là repo lồng nhau: index tạm phải gỡ cả cây (cờ `-r`), diff vẫn chạy và không nhắc tới nó.
+        git(r, &["add", "vendor/lib"]).await.unwrap();
+        let (stat, patch) = direct_diff(r, &base_commit, &scope).await.unwrap();
+        assert!(stat.contains("c.txt") && !stat.contains("vendor") && !patch.contains("vendor"), "{stat}\n{patch}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn snapshot_set_matches_exact_entries_and_everything_below_directories() {
+        let set = SnapshotSet::new(&["a".to_string(), "vendor/lib/".to_string(), "x/y.txt".to_string()]);
+        assert!(set.contains("a") && set.contains("a/b/c.txt"));
+        assert!(!set.contains("ab.txt") && !set.contains("b/a"));
+        assert!(set.contains("vendor/lib") && set.contains("vendor/lib/") && set.contains("vendor/lib/src/a.js"));
+        assert!(!set.contains("vendor") && !set.contains("vendor/lib2/a.js"));
+        assert!(set.contains("x/y.txt") && !set.contains("x/y.txt2") && !set.contains("x"));
+        assert!(!SnapshotSet::default().contains("a"));
+    }
+
+    /// 20.000 file chưa theo dõi đều có trong snapshot: lọc phải gần tuyến tính (trước đây bình phương, ~1,5 giây mỗi lần gọi).
+    #[tokio::test]
+    async fn created_untracked_scales_with_a_huge_snapshot() {
+        let base = tmp("snapshot-scale");
+        let repo = user_repo(&base.join("repo")).await;
+        let r = &repo.root;
+        for d in 0..200 {
+            let dir = r.join(format!("du-lieu/nhom-{d:03}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            for i in 0..100 {
+                std::fs::write(dir.join(format!("f{i:03}.txt")), "x").unwrap();
+            }
+        }
+        let base_commit = head_commit(r).await.unwrap();
+        let scope = scope_of(r, &[]).await;
+        assert_eq!(scope.snapshot.len(), 20_000);
+        std::fs::write(r.join("moi.txt"), "m\n").unwrap();
+        let started = std::time::Instant::now();
+        let ch = direct_changes(r, &base_commit, &scope).await.unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(ch.created, vec!["moi.txt"]);
+        // Phần lớn thời gian là `git ls-files` chạy trên 20.000 file; phần lọc snapshot chỉ còn vài chục mili giây.
+        assert!(elapsed < std::time::Duration::from_secs(1), "direct_changes mất {elapsed:?} với snapshot 20.000 mục");
         let _ = std::fs::remove_dir_all(&base);
     }
 

@@ -373,7 +373,7 @@ export function App() {
       </header>
       {project ? (
         <>
-          <Chat ref={chat} project={project} templates={templates} sidebarTop={menu} sidebarBottom={settingsButton} onActiveTeam={setActiveTeam} centerTop={current ? null : tabBar} hidden={current !== null} panelLabelledBy={openTabs.length > 0 ? "ctab-chat" : undefined} />
+          <Chat ref={chat} project={project} templates={templates} workspaces={workspaces} sidebarTop={menu} sidebarBottom={settingsButton} onActiveTeam={setActiveTeam} centerTop={current ? null : tabBar} hidden={current !== null} panelLabelledBy={openTabs.length > 0 ? "ctab-chat" : undefined} />
           {current && <FileView key={current.key} file={current} tabs={tabBar} labelledBy={`ctab-${openTabs.indexOf(current) + 1}`} />}
         </>
       ) : (

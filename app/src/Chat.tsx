@@ -1,7 +1,7 @@
 // Chat với leader bot: trao đổi → lead đề xuất kế hoạch → bạn duyệt → team chạy.
 
 import { useEffect, useImperativeHandle, useRef, useState, type KeyboardEvent, type ReactNode, type Ref } from "react";
-import { api, type ConversationDetail, type ConversationRow, type PlanRow, type ProjectView, type RunEvent, type TeamTemplate, type TurnRow, type WorkspaceMode } from "./api";
+import { api, type ConversationDetail, type ConversationRow, type PlanRow, type ProjectView, type RunEvent, type TeamTemplate, type TurnRow, type WorkspaceMode, type WorkspaceView } from "./api";
 import { describe, eventKey, mergeEvents } from "./events";
 
 export interface ChatHandle {
@@ -27,6 +27,8 @@ export interface ChatProps {
   hidden?: boolean;
   /** Mã tab Chat (khi có thanh tab): phần thân chat trở thành tabpanel do tab đó điều khiển. */
   panelLabelledBy?: string;
+  /** Các việc của project (App đã tải): để thẻ kế hoạch biết kế hoạch làm tiếp trên việc có sẵn. */
+  workspaces?: WorkspaceView[];
   ref?: Ref<ChatHandle>;
 }
 
@@ -65,15 +67,18 @@ function EventList({ events, lead }: { events: RunEvent[]; lead: string }) {
   );
 }
 
-function PlanCard({ plan, canApprove, canDirect, baseBranch, error, onApprove }: {
+function PlanCard({ plan, canApprove, canDirect, baseBranch, existing, error, onApprove }: {
   plan: PlanRow;
   canApprove: boolean;
   /** Sửa trực tiếp cần repo và team viết code (không phải team báo cáo). */
   canDirect: boolean;
   baseBranch: string;
+  /** Việc đang mở/chờ merge trùng tên việc của kế hoạch: duyệt là làm tiếp trên việc đó, giữ nguyên chế độ của nó. */
+  existing: WorkspaceView | null;
   /** Lỗi khi duyệt thẻ này; thẻ vẫn giữ nguyên để thử lại. */
   error: string | null;
-  onApprove: (mode: WorkspaceMode) => void;
+  /** `null`: không chọn chế độ (làm tiếp trên việc có sẵn, engine dùng chế độ của việc). */
+  onApprove: (mode: WorkspaceMode | null) => void;
 }) {
   const [open, setOpen] = useState(plan.status !== "superseded");
   useEffect(() => setOpen(plan.status !== "superseded"), [plan.status]);
@@ -111,7 +116,19 @@ function PlanCard({ plan, canApprove, canDirect, baseBranch, error, onApprove }:
               <ul>{b.risks.map((r, i) => <li key={i}>{r}</li>)}</ul>
             </>
           )}
-          {plan.status === "proposed" && (
+          {plan.status === "proposed" && existing && (
+            <>
+              <p className="plan-existing">
+                Làm tiếp trên việc có sẵn '{existing.name}' ({existing.mode === "direct" ? "Sửa trực tiếp" : "Nhánh riêng"})
+              </p>
+              <div className="row">
+                <button className="primary" disabled={!canApprove} onClick={() => onApprove(null)}>Duyệt & chạy</button>
+                <span className="muted">Muốn sửa thì gõ góp ý bên dưới, lead sẽ đề xuất bản mới.</span>
+              </div>
+              {error && <p className="error" role="alert">{error}</p>}
+            </>
+          )}
+          {plan.status === "proposed" && !existing && (
             <>
               <fieldset className="plan-mode">
                 <legend>Cách làm</legend>
@@ -179,7 +196,7 @@ function Turn({ turn, lead, live, running }: { turn: TurnRow; lead: string; live
   );
 }
 
-export function Chat({ project, templates, sidebarTop, sidebarBottom, onActiveTeam, centerTop, hidden, panelLabelledBy, ref }: ChatProps) {
+export function Chat({ project, templates, sidebarTop, sidebarBottom, onActiveTeam, centerTop, hidden, panelLabelledBy, workspaces = [], ref }: ChatProps) {
   const [convs, setConvs] = useState<ConversationRow[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [newTeam, setNewTeam] = useState<string>(project.teams[0] ?? "");
@@ -332,12 +349,12 @@ export function Chat({ project, templates, sidebarTop, sidebarBottom, onActiveTe
     setPicking(project.teams.length > 1);
   }
 
-  async function approve(plan: PlanRow, mode: WorkspaceMode) {
+  async function approve(plan: PlanRow, mode: WorkspaceMode | null) {
     setError(null);
     setApproveError(null);
     setPending(true);
     try {
-      await api.approvePlan(plan.id, mode);
+      await (mode === null ? api.approvePlan(plan.id) : api.approvePlan(plan.id, mode));
       if (activeRef.current) await loadDetail(activeRef.current);
     } catch (e) {
       setApproveError({ plan: plan.id, text: String(e) });
@@ -420,6 +437,7 @@ export function Chat({ project, templates, sidebarTop, sidebarBottom, onActiveTe
                 {(plansByTurn.get(t.id) ?? []).map((p) => (
                   <PlanCard key={p.id} plan={p} canApprove={!busy && !removed}
                     canDirect={!!project.repo && team?.kind !== "report"} baseBranch={project.base_branch}
+                    existing={workspaces.find((w) => w.name === p.body.workspace && (w.status === "open" || w.status === "ready") && (w.team_template ?? defaultTeam) === teamSlug) ?? null}
                     error={approveError?.plan === p.id ? approveError.text : null}
                     onApprove={(mode) => approve(p, mode)} />
                 ))}

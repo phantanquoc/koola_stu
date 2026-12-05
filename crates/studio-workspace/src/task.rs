@@ -95,10 +95,16 @@ pub async fn unmerged_files(worktree: &Path) -> Result<Vec<String>> {
     Ok(files)
 }
 
-/// File xung đột còn dấu `<<<<<<<` hoặc `>>>>>>>` ở đầu dòng.
-async fn conflict_marker_files(worktree: &Path) -> Result<Vec<String>> {
+/// File xung đột còn dấu `<<<<<<<` hoặc `>>>>>>>` ở đầu dòng. Quét cả file còn chưa gộp trong index LẪN mọi file trong
+/// `conflict_files` (danh sách lúc cập nhật bị xung đột): agent có thể `git add` file còn dấu, khi đó index không còn
+/// báo file đó chưa gộp. Giới hạn: file nhị phân không kiểm được dấu.
+pub async fn conflict_marker_files(worktree: &Path, conflict_files: &[String]) -> Result<Vec<String>> {
+    let mut candidates = unmerged_files(worktree).await?;
+    candidates.extend(conflict_files.iter().cloned());
+    candidates.sort();
+    candidates.dedup();
     let mut marked = Vec::new();
-    for rel in unmerged_files(worktree).await? {
+    for rel in candidates {
         let Ok(bytes) = tokio::fs::read(worktree.join(&rel)).await else {
             continue; // file đã xoá: xung đột kiểu sửa/xoá được giải bằng việc xoá
         };
@@ -164,9 +170,29 @@ pub struct CommitOutcome {
 /// - Đang giữa lần merge (sau khi cập nhật từ nhánh gốc): commit kết thúc lần merge. Còn dấu xung đột
 ///   trong file xung đột thì từ chối, không commit gì.
 pub async fn commit_checkpoint(worktree: &Path, message: &str, keep_out: &[String]) -> Result<CommitOutcome> {
+    commit_checkpoint_concluding(worktree, message, keep_out, &MergeConclusion::default()).await
+}
+
+/// Thông tin cho commit điểm kiểm khi nó có thể kết thúc lần cập nhật từ nhánh gốc.
+#[derive(Debug, Clone, Default)]
+pub struct MergeConclusion<'a> {
+    /// File từng xung đột (từ DB): đều được quét dấu xung đột, kể cả khi đã `git add`.
+    pub conflict_files: &'a [String],
+    /// (tiêu đề, nội dung) thay cho `message` khi commit này kết thúc một lần merge.
+    pub message: Option<(&'a str, &'a str)>,
+}
+
+/// Như `commit_checkpoint`; đang giữa lần merge thì quét thêm `conclusion.conflict_files` và dùng `conclusion.message`
+/// (nếu có) làm tiêu đề và nội dung commit.
+pub async fn commit_checkpoint_concluding(
+    worktree: &Path,
+    message: &str,
+    keep_out: &[String],
+    conclusion: &MergeConclusion<'_>,
+) -> Result<CommitOutcome> {
     let merging = merge_in_progress(worktree).await?;
     if merging {
-        let marked = conflict_marker_files(worktree).await?;
+        let marked = conflict_marker_files(worktree, conclusion.conflict_files).await?;
         if !marked.is_empty() {
             bail!("còn dấu xung đột trong: {}", marked.join(", "));
         }
@@ -176,7 +202,12 @@ pub async fn commit_checkpoint(worktree: &Path, message: &str, keep_out: &[Strin
         return Ok(CommitOutcome { sha: None, skipped });
     }
     let [c1, n, c2, e] = fallback_identity_args();
-    git_ok(worktree, &[&c1, &n, &c2, &e, "commit", "--no-verify", "-m", message], None, None).await?;
+    let mut args: Vec<&str> = vec![&c1, &n, &c2, &e, "commit", "--no-verify", "-m"];
+    match conclusion.message.filter(|_| merging) {
+        Some((subject, body)) => args.extend([subject, "-m", body]),
+        None => args.push(message),
+    }
+    git_ok(worktree, &args, None, None).await?;
     Ok(CommitOutcome { sha: Some(git(worktree, &["rev-parse", "--short", "HEAD"]).await?), skipped })
 }
 

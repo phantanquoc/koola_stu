@@ -30,8 +30,9 @@ pub struct RunRequest {
     /// Thư mục agent được đọc thêm (chỉ đọc), ví dụ repo code của project khi team báo cáo chạy ở thư mục riêng.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub read_dirs: Vec<PathBuf>,
-    /// Chế độ sửa trực tiếp: agent làm thẳng trong repo của người dùng nên guard chặn mọi lệnh git GHI
-    /// (chỉ cho status, diff, log...). Việc commit là của người dùng, trong app.
+    /// Chế độ sửa trực tiếp: agent làm thẳng trong repo của người dùng nên guard chặn các dạng lệnh git ghi thường
+    /// gặp (chỉ cho status, diff, log...). Đây là hàng rào chống nhầm, không phải ranh giới an ninh: bảo đảm thật là app kiểm
+    /// HEAD/nhánh trước khi Commit. Việc commit là của người dùng, trong app.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub git_read_only: bool,
 }

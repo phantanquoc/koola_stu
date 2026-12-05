@@ -7,11 +7,12 @@ pub mod files;
 pub mod task;
 
 pub use direct::{
-    DirectChanges, DirectScope, RevertOutcome, commit_changes as commit_direct_changes, current_branch, direct_changes, direct_diff,
+    DirectChanges, DirectScope, RevertOutcome, SnapshotSet, commit_changes as commit_direct_changes, current_branch, direct_changes, direct_diff,
     direct_fingerprint, head_commit, revert_changes as revert_direct_changes, tracked_changes, untracked_files,
 };
 pub use task::{
-    CommitOutcome, MergeCheck, MergeState, SyncOutcome, abort_merge, check_merge, commit_checkpoint, committed_changes, fingerprint,
+    CommitOutcome, MergeCheck, MergeConclusion, MergeState, SyncOutcome, abort_merge, check_merge, commit_checkpoint,
+    commit_checkpoint_concluding, committed_changes, conflict_marker_files, fingerprint,
     fingerprint_excluding, head_tree, is_ancestor, is_junk_path, merge_base, merge_in_progress, sync_from_base, unmerged_files,
 };
 

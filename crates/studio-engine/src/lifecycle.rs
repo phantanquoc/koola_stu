@@ -29,6 +29,8 @@ pub struct WorkspaceView {
     pub gate: Gate,
     pub can_resume: bool,
     pub running: bool,
+    /// Worktree đang giữa một lần merge chưa kết thúc (có `MERGE_HEAD`): chỉ khi đó "Huỷ cập nhật" mới huỷ được.
+    pub merge_in_progress: bool,
 }
 
 /// Kết quả cập nhật việc từ nhánh gốc.
@@ -97,7 +99,11 @@ impl Engine {
         };
         let running = self.workspace_running(&ws.id, None).await? > 0;
         let can_resume = self.can_resume(&ws, running).await?;
-        Ok(WorkspaceView { row: ws, gate, can_resume, running })
+        let merge_in_progress = ws.mode == "worktree"
+            && (ws.status == "open" || ws.status == "ready")
+            && Path::new(&ws.path).exists()
+            && sw::merge_in_progress(Path::new(&ws.path)).await.unwrap_or(false);
+        Ok(WorkspaceView { row: ws, gate, can_resume, running, merge_in_progress })
     }
 
     pub async fn list_workspace_views(&self, team: Option<&str>) -> Result<Vec<WorkspaceView>> {
@@ -137,6 +143,10 @@ impl Engine {
     /// không làm mất việc đã merge, chỉ để lại `cleanup_pending`. Nhánh việc đã nằm sẵn trong nhánh gốc
     /// (merge từ trước mà chưa ghi) thì chỉ ghi trạng thái, không tạo commit merge.
     pub async fn merge_workspace(&self, id: &str, force: bool) -> Result<WorkspaceRow> {
+        // Khoá TRƯỚC mọi điều kiện: chờ khoá xong mới kiểm (trạng thái, lượt đang chạy, xung đột, cổng, việc sửa trực tiếp), nên không
+        // điều kiện nào cũ đi trong lúc chờ. Mọi đường bắt đầu lượt chạy (xem `open_for_run`) cũng lấy khoá này, nên không lượt nào chen
+        // vào giữa lúc kiểm và lúc ghi `merged`. Nhả khoá trước khi dọn worktree.
+        let _guard = self.direct_lock.lock().await;
         let ws = self.active_workspace(id).await?;
         ensure_worktree_mode(&ws)?;
         self.ensure_not_running(&ws).await?;
@@ -153,13 +163,13 @@ impl Engine {
 
         let (project, template) = self.workspace_context(&ws).await?;
         let repo = self.repo_for(&project, template.kind).await?;
-        // Repo của người dùng đang giữ thay đổi chưa commit của một việc sửa trực tiếp: merge sẽ bị git từ chối, nên nói rõ nguyên nhân.
+        // Project đang có việc sửa trực tiếp chưa Commit/Bỏ: repo của người dùng đang là của việc đó (HEAD, nhánh và file
+        // của nó đang được theo dõi), nên không merge thêm gì vào nhánh gốc lúc này, kể cả khi chưa có thay đổi nào.
         if template.kind == TeamKind::Code
             && let Some(direct) = self.open_direct_workspace(&ws.team).await?
-            && !sw::tracked_changes(&repo.root).await?.is_empty()
         {
             bail!(
-                "chưa merge được việc '{}': repo đang có thay đổi chưa commit của việc sửa trực tiếp '{}'; Commit hoặc Bỏ thay đổi của việc đó trước",
+                "chưa merge được việc '{}': project đang có việc sửa trực tiếp '{}' chưa Commit/Bỏ thay đổi; xử lý việc đó trước",
                 ws.name,
                 direct.name
             );
@@ -186,6 +196,7 @@ impl Engine {
         .execute(&self.pool)
         .await?;
         self.emit_workspace(id).await;
+        drop(_guard); // dọn worktree không đụng repo của người dùng: không giữ khoá
         self.cleanup_best_effort(&ws).await
     }
 
@@ -196,8 +207,13 @@ impl Engine {
     pub async fn discard_workspace(&self, id: &str) -> Result<WorkspaceRow> {
         let ws = self.active_workspace(id).await?;
         if ws.mode == "direct" {
+            // Khoá giữ suốt từ lúc dừng lượt chạy tới lúc bỏ xong: không lượt mới nào chen vào giữa, và Commit/Bỏ khác phải chờ.
+            let _guard = self.direct_lock.lock().await;
+            let ws = self.direct_workspace(id).await?;
+            // Kiểm nhánh TRƯỚC khi dừng lượt chạy: repo sai nhánh thì không làm gì cả, các lượt vẫn chạy.
+            self.ensure_direct_on_base_for_revert(&ws).await?;
             self.stop_workspace_runs(&ws.id).await?;
-            return self.revert_direct(id).await;
+            return self.revert_direct_locked(id).await;
         }
         ensure_worktree_mode(&ws)?;
         self.stop_workspace_runs(&ws.id).await?;
@@ -210,6 +226,19 @@ impl Engine {
         .await?;
         self.emit_workspace(id).await;
         self.cleanup_best_effort(&ws).await
+    }
+
+    /// Người dùng bấm Dừng: dừng mọi lượt đang chạy của việc (lead và lượt con) và chờ chúng dừng hẳn. Trạng thái việc,
+    /// worktree và thay đổi giữ nguyên; làm tiếp được bằng "Làm tiếp". Không có lượt nào đang chạy thì báo lỗi.
+    pub async fn stop_workspace(&self, id: &str) -> Result<WorkspaceView> {
+        let ws = self.active_workspace(id).await?;
+        if self.workspace_running(&ws.id, None).await? == 0 {
+            bail!("việc '{}' không có lượt nào đang chạy", ws.name);
+        }
+        self.stop_workspace_runs(&ws.id).await?;
+        self.emit_workspace(&ws.id).await;
+        let ws = self.workspace(&ws.id).await?.context("không đọc lại được việc")?;
+        self.workspace_view(ws).await
     }
 
     /// Dừng mọi lượt đang chạy gắn với việc (lead và lượt con) rồi chờ chúng thật sự dừng, để không còn
@@ -271,6 +300,8 @@ impl Engine {
     /// Cập nhật việc từ nhánh gốc (gộp nhánh gốc vào nhánh việc trong worktree), rồi mở lượt lead:
     /// gộp sạch thì kiểm lại (test + review), xung đột thì gỡ xung đột. Đã cập nhật sẵn thì không làm gì.
     pub async fn sync_workspace(self: &Arc<Self>, id: &str) -> Result<SyncResult> {
+        // Giữ khoá từ lúc kiểm tới lúc lượt lead mở xong (như Làm tiếp): Merge không chen vào giữa lúc gộp và lúc có lượt chạy.
+        let _guard = self.direct_lock.lock().await;
         let ws = self.active_workspace(id).await?;
         ensure_worktree_mode(&ws)?;
         self.ensure_not_running(&ws).await?;
@@ -346,7 +377,17 @@ impl Engine {
         let worktree = Path::new(&ws.path);
         if sw::merge_in_progress(worktree).await? {
             sw::abort_merge(worktree).await?;
-        } else if ws.conflict_files.is_none() {
+        } else if let Some(files) = ws.conflict_files.as_ref().map(|f| f.0.clone()) {
+            // Không còn lần merge nào để huỷ: agent đã tự kết thúc nó (có thể mang theo dấu xung đột). Không được lặng lẽ bỏ
+            // danh sách xung đột, nếu không cổng ngừng báo trong khi dấu còn nằm ở HEAD.
+            let marked = sw::conflict_marker_files(worktree, &files).await?;
+            if !marked.is_empty() {
+                bail!("lần gộp đã được kết thúc, không huỷ được; còn dấu xung đột trong: {}; giao team gỡ tiếp (Làm tiếp)", marked.join(", "));
+            }
+            // Sạch dấu: chốt như sau một lượt (bỏ danh sách, đặt lại điểm tách).
+            self.after_commit(id).await?;
+            return self.workspace(id).await?.context("không đọc lại được việc");
+        } else {
             bail!("việc '{}' không có lần cập nhật nào đang dở", ws.name);
         }
         sqlx::query("UPDATE workspaces SET conflict_files = NULL, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?")
@@ -357,15 +398,25 @@ impl Engine {
         self.workspace(id).await?.context("không đọc lại được việc")
     }
 
-    /// Sau commit của một lượt: nếu việc đang xung đột mà lần merge đã kết thúc (mọi dấu đã gỡ) thì bỏ danh sách
-    /// file xung đột và đặt lại điểm tách ở commit gốc chung mới, để diff chỉ còn phần của việc.
-    pub(crate) async fn after_commit(&self, workspace_id: &str) -> Result<()> {
+    /// Sau mỗi lượt có quyền sửa trong việc (kể cả khi không có gì để commit, ví dụ agent tự commit kết thúc lần merge):
+    /// nếu việc đang xung đột mà lần merge đã kết thúc thì quét MỌI file trong `conflict_files`. Hết dấu thì bỏ danh sách
+    /// và đặt lại điểm tách ở commit gốc chung mới, để diff chỉ còn phần của việc; còn dấu thì giữ danh sách và trả
+    /// `Some(lỗi)` để lượt báo lỗi, lead giao coder gỡ tiếp. Bất biến: `conflict_files` chỉ được xoá khi mọi file trong đó sạch dấu,
+    /// bất kể ai đã commit.
+    pub(crate) async fn after_commit(&self, workspace_id: &str) -> Result<Option<String>> {
         let Some(ws) = self.workspace(workspace_id).await? else {
-            return Ok(());
+            return Ok(None);
         };
         let worktree = Path::new(&ws.path);
-        if ws.conflict_files.is_none() || sw::merge_in_progress(worktree).await? {
-            return Ok(());
+        let Some(files) = ws.conflict_files.as_ref().map(|f| f.0.clone()) else {
+            return Ok(None);
+        };
+        if sw::merge_in_progress(worktree).await? {
+            return Ok(None);
+        }
+        let marked = sw::conflict_marker_files(worktree, &files).await?;
+        if !marked.is_empty() {
+            return Ok(Some(format!("lần gộp đã được kết thúc nhưng còn dấu xung đột trong: {}; cần gỡ tiếp", marked.join(", "))));
         }
         let base = sw::merge_base(worktree, &ws.base_branch).await?;
         sqlx::query(
@@ -376,11 +427,14 @@ impl Engine {
         .execute(&self.pool)
         .await?;
         self.emit_workspace(workspace_id).await;
-        Ok(())
+        Ok(None)
     }
 
     /// Làm tiếp một việc đang mở: mở lượt lead mới kèm kế hoạch đã duyệt và những gì cổng còn thiếu.
     pub async fn resume_workspace(self: &Arc<Self>, id: &str) -> Result<ResumeStarted> {
+        // Giữ khoá từ lúc kiểm tới lúc lượt lead được tạo, để Commit/Bỏ thay đổi (việc sửa trực tiếp) hay Merge (việc worktree)
+        // không chen vào giữa (và ngược lại). Lượt lead không tự lấy khoá này, nên không khoá chết.
+        let _guard = self.direct_lock.lock().await;
         let ws = self.active_workspace(id).await?;
         if ws.status != "open" {
             bail!("việc '{}' đang {}: chỉ làm tiếp được việc đang mở", ws.name, if ws.status == "ready" { "chờ merge" } else { &ws.status });

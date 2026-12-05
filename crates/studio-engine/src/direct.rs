@@ -14,6 +14,9 @@ use studio_workspace as sw;
 
 use crate::{Engine, WorkspaceRow};
 
+/// Gợi ý ở cuối mọi lỗi khi duyệt kế hoạch ở chế độ sửa trực tiếp.
+pub(crate) const WORKTREE_HINT: &str = " (có thể duyệt lại với Nhánh riêng)";
+
 /// Số file tối đa liệt kê trong một thông báo lỗi.
 const LIST_LIMIT: usize = 10;
 
@@ -35,7 +38,7 @@ fn where_is(branch: Option<String>) -> String {
 
 impl Engine {
     /// Việc sửa trực tiếp còn hoạt động (chưa commit, chưa bỏ).
-    async fn direct_workspace(&self, id: &str) -> Result<WorkspaceRow> {
+    pub(crate) async fn direct_workspace(&self, id: &str) -> Result<WorkspaceRow> {
         let ws = self.active_workspace(id).await?;
         if ws.mode != "direct" {
             bail!("việc '{}' làm trong nhánh riêng, không phải việc sửa trực tiếp; dùng Merge hoặc Huỷ việc", ws.name);
@@ -89,8 +92,21 @@ impl Engine {
     }
 
     /// Tạo việc sửa trực tiếp cho kế hoạch được duyệt. Kiểm điều kiện và ghi dòng việc trong cùng một khoá, nên hai lần duyệt
-    /// đồng thời không cùng lọt qua (chỉ mục duy nhất trong DB là chốt chặn cuối). Mọi lỗi đều gợi ý dùng Nhánh riêng.
+    /// đồng thời không cùng lọt qua (chỉ mục duy nhất trong DB là chốt chặn cuối). MỌI lỗi (kể cả lỗi git hay lỗi đọc repo,
+    /// không riêng điều kiện tiên quyết) đều kết thúc bằng gợi ý duyệt lại với Nhánh riêng.
     pub(crate) async fn create_direct_workspace(
+        &self,
+        project: &ProjectDef,
+        template: &TeamTemplate,
+        name: &str,
+        created_by_run: Option<&str>,
+    ) -> Result<WorkspaceRow> {
+        self.create_direct_workspace_inner(project, template, name, created_by_run)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:#}{WORKTREE_HINT}"))
+    }
+
+    async fn create_direct_workspace_inner(
         &self,
         project: &ProjectDef,
         template: &TeamTemplate,
@@ -99,10 +115,10 @@ impl Engine {
     ) -> Result<WorkspaceRow> {
         let _guard = self.direct_lock.lock().await;
         if template.kind != TeamKind::Code {
-            bail!("team báo cáo làm trong thư mục báo cáo riêng nên không có chế độ sửa trực tiếp; dùng Nhánh riêng");
+            bail!("team báo cáo làm trong thư mục báo cáo riêng nên không có chế độ sửa trực tiếp");
         }
         if project.repo.is_none() {
-            bail!("project '{}' không có repo nên không sửa trực tiếp được; dùng Nhánh riêng", project.slug);
+            bail!("project '{}' không có repo nên không sửa trực tiếp được", project.slug);
         }
         let repo = self.repo_for(project, TeamKind::Code).await?;
         let root = repo.root.as_path();
@@ -110,7 +126,7 @@ impl Engine {
         let branch = sw::current_branch(root).await?;
         if branch.as_deref() != Some(project.base_branch.as_str()) {
             bail!(
-                "repo đang ở {}, không phải nhánh gốc {}; checkout {} hoặc dùng Nhánh riêng",
+                "repo đang ở {}, không phải nhánh gốc {}; checkout {} trước",
                 where_is(branch),
                 project.base_branch,
                 project.base_branch
@@ -119,13 +135,13 @@ impl Engine {
         let dirty = sw::tracked_changes(root).await?;
         if !dirty.is_empty() {
             let files: Vec<String> = dirty.iter().map(|l| l.get(3..).unwrap_or(l).trim().to_string()).collect();
-            bail!("repo có thay đổi chưa commit ở file đã theo dõi ({}); commit hoặc stash chúng trước, hoặc dùng Nhánh riêng", listed(&files));
+            bail!("repo có thay đổi chưa commit ở file đã theo dõi ({}); commit hoặc stash chúng trước", listed(&files));
         }
         if sw::merge_in_progress(root).await.unwrap_or(false) {
-            bail!("repo đang giữa một lần merge chưa kết thúc; xử lý xong hoặc dùng Nhánh riêng");
+            bail!("repo đang giữa một lần merge chưa kết thúc; xử lý xong trước");
         }
         if let Some(other) = self.open_direct_workspace(&project.slug).await? {
-            bail!("đang có việc sửa trực tiếp '{}' chưa Commit/Bỏ; xong việc đó trước hoặc dùng Nhánh riêng", other.name);
+            bail!("đang có việc sửa trực tiếp '{}' chưa Commit/Bỏ; xong việc đó trước", other.name);
         }
 
         let base_commit = sw::head_commit(root).await?;
@@ -204,13 +220,28 @@ impl Engine {
         self.workspace(id).await?.context("không đọc lại được việc")
     }
 
-    /// Người dùng bấm Bỏ thay đổi: đưa file đã theo dõi về bản trước khi làm, xoá file việc tạo ra (và thư mục rỗng sinh ra).
+    /// Người dùng bấm Bỏ thay đổi: đưa file đã theo dõi về bản ở commit hiện tại (HEAD) của repo, xoá file việc tạo ra (và thư mục rỗng sinh ra).
     /// File chưa theo dõi có sẵn của người dùng và file bị ignore không bao giờ bị đụng. Phần nào không làm được thì báo lỗi
     /// kể rõ và việc vẫn mở để thử lại.
     pub async fn revert_direct(&self, id: &str) -> Result<WorkspaceRow> {
         let _guard = self.direct_lock.lock().await;
+        self.revert_direct_locked(id).await
+    }
+
+    /// Repo đang ở đúng nhánh gốc của việc: Bỏ thay đổi khôi phục file về HEAD, nên HEAD phải là của nhánh đã duyệt.
+    pub(crate) async fn ensure_direct_on_base_for_revert(&self, ws: &WorkspaceRow) -> Result<()> {
+        let branch = sw::current_branch(Path::new(&ws.path)).await?;
+        if branch.as_deref() != Some(ws.base_branch.as_str()) {
+            bail!("repo đang ở {}, không phải {}; chuyển về {} rồi bấm lại", where_is(branch), ws.base_branch, ws.base_branch);
+        }
+        Ok(())
+    }
+
+    /// Thân của `revert_direct`; người gọi PHẢI đang giữ `direct_lock` (tokio Mutex không vào lại được: gọi `revert_direct` từ đây sẽ tự khoá chết).
+    pub(crate) async fn revert_direct_locked(&self, id: &str) -> Result<WorkspaceRow> {
         let ws = self.direct_workspace(id).await?;
         self.ensure_not_running(&ws).await?;
+        self.ensure_direct_on_base_for_revert(&ws).await?;
         let repo = Path::new(&ws.path);
         let scope = self.direct_scope_of(&ws).await?;
         let changes = sw::direct_changes(repo, &ws.base_commit, &scope).await?;

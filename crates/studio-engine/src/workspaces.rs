@@ -166,10 +166,25 @@ pub(crate) fn context_block(
 
 /// Mở việc cho một lượt chạy mới. Việc phải còn mở. Mỗi lúc chỉ MỘT agent có quyền sửa
 /// (sửa file hoặc chạy lệnh) làm trong một việc; agent chỉ đọc (như reviewer) chạy song song được.
-pub(crate) async fn open_for_run(engine: &Engine, team: &str, name: &str, agent: &AgentDef) -> Result<WorkspaceRow> {
+///
+/// Trả kèm khoá `direct_lock` đang giữ. Người gọi PHẢI giữ nó tới khi dòng `runs` của lượt mới đã được ghi, để Commit/Bỏ thay đổi
+/// của việc sửa trực tiếp và Merge của việc worktree (cũng lấy khoá này) không chen vào giữa lúc kiểm và lúc lượt chạy bắt đầu;
+/// lượt đang chạy thì không bao giờ giữ khoá.
+pub(crate) async fn open_for_run<'a>(
+    engine: &'a Engine,
+    team: &str,
+    name: &str,
+    agent: &AgentDef,
+) -> Result<(WorkspaceRow, Option<tokio::sync::MutexGuard<'a, ()>>)> {
     let ws = engine.workspace_by_name(team, name).await?.with_context(|| {
         format!("team '{team}' không có việc '{name}'; tạo bằng create_workspace trước")
     })?;
+    // Chờ khoá rồi đọc lại: trong lúc chờ, Commit/Bỏ thay đổi có thể đã chốt việc.
+    // Mọi chế độ đều lấy khoá: Merge (việc worktree) kiểm "không còn lượt chạy" rồi ghi `merged` dưới cùng khoá này, nên không lượt
+    // nào chen vào giữa; việc đã merge thì lượt đến sau bị từ chối ngay dưới đây.
+    let guard = engine.direct_lock.lock().await;
+    let ws = engine.workspace(&ws.id).await?.with_context(|| format!("việc '{name}' không còn"))?;
+    let guard = Some(guard);
     if ws.status == "merged" || ws.status == "discarded" {
         bail!("việc '{name}' đã {}; tạo việc mới", if ws.status == "merged" { "được merge" } else { "bị huỷ" });
     }
@@ -198,7 +213,7 @@ pub(crate) async fn open_for_run(engine: &Engine, team: &str, name: &str, agent:
         // Có người sửa tiếp sau khi đã xin merge: quay về trạng thái đang làm.
         engine.set_status(&ws.id, "open", None).await?;
     }
-    Ok(ws)
+    Ok((ws, guard))
 }
 
 impl Engine {

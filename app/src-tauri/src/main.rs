@@ -327,6 +327,12 @@ async fn cleanup_workspace(state: tauri::State<'_, AppState>, id: String) -> Res
     state.0.workspace_view(row).await.map_err(anyhow_err)
 }
 
+/// Chỉ người dùng gọi được (nút Dừng): dừng mọi lượt đang chạy của việc, giữ nguyên việc và thay đổi của nó.
+#[tauri::command]
+async fn stop_workspace(state: tauri::State<'_, AppState>, id: String) -> Result<WorkspaceView, String> {
+    state.0.stop_workspace(&id).await.map_err(anyhow_err)
+}
+
 /// Mở lượt lead làm tiếp một việc đang mở dở.
 #[tauri::command]
 async fn resume_workspace(state: tauri::State<'_, AppState>, id: String) -> Result<ResumeStarted, String> {
@@ -494,6 +500,7 @@ fn main() {
             merge_workspace,
             discard_workspace,
             cleanup_workspace,
+            stop_workspace,
             resume_workspace,
             direct_changes,
             commit_direct,

@@ -227,6 +227,7 @@ async fn autonomy_two_follows_the_plan_mode_and_falls_back_to_worktree() {
     let prompt: String = sqlx::query_scalar("SELECT prompt FROM runs WHERE id = ?").bind(plan2.execution_run.as_deref().unwrap()).fetch_one(f.engine.pool()).await.unwrap();
     assert!(prompt.contains("gợi ý sửa trực tiếp nhưng không dùng được lúc này"), "{prompt}");
     assert!(prompt.contains("đang có việc sửa trực tiếp 'them-b'"), "{prompt}");
+    assert!(!prompt.contains("duyệt lại với Nhánh riêng"), "đã rơi về nhánh riêng nên không gợi ý nữa: {prompt}");
     assert!(!prompt.contains("CHẾ ĐỘ SỬA TRỰC TIẾP"));
 }
 
@@ -244,7 +245,8 @@ async fn existing_workspace_keeps_its_mode() {
     f.engine.wait_for(&started.id, Duration::from_secs(60)).await.unwrap().unwrap();
     let prompt: String = sqlx::query_scalar("SELECT prompt FROM runs WHERE id = ?").bind(&started.id).fetch_one(f.engine.pool()).await.unwrap();
     assert!(prompt.contains("việc sửa trực tiếp có sẵn") && prompt.contains("CHẾ ĐỘ SỬA TRỰC TIẾP"), "{prompt}");
-    assert_eq!(f.engine.list_workspaces(Some("coding")).await.unwrap().len(), 1);
+    let all = f.engine.list_workspaces(Some("coding")).await.unwrap();
+    assert_eq!((all.len(), all[0].mode.as_str()), (1, "direct"), "duyệt kế hoạch làm tiếp (mode = None) không đổi chế độ của việc");
 }
 
 /// Lượt chạy trong việc sửa trực tiếp: một người viết mỗi lúc, không đổi nhánh giữa chừng, không commit.
@@ -625,7 +627,7 @@ async fn resume_works_for_direct_tasks() {
     assert!(prompt.contains("chưa có review duyệt bản code hiện tại"), "{prompt}");
 }
 
-/// Merge việc worktree khi repo đang giữ thay đổi chưa commit của việc sửa trực tiếp: lỗi nêu tên việc đó.
+/// Merge việc worktree khi project có việc sửa trực tiếp chưa Commit/Bỏ (dù có thay đổi hay chưa): lỗi nêu tên việc đó.
 #[tokio::test]
 async fn merge_error_names_the_direct_task_that_dirties_the_repo() {
     let f = fixture("direct-merge-dirty").await;
@@ -635,12 +637,36 @@ async fn merge_error_names_the_direct_task_that_dirties_the_repo() {
     coder_in(&f, "truc-tiep", "KHONG_BAO SUA_A").await;
 
     let err = f.engine.merge_workspace(&wt.id, false).await.unwrap_err().to_string();
-    assert!(err.contains("'truc-tiep'") && err.contains("Commit hoặc Bỏ thay đổi"), "{err}");
+    assert!(err.contains("'truc-tiep'") && err.contains("chưa Commit/Bỏ thay đổi; xử lý việc đó trước"), "{err}");
     assert_eq!(reload(&f, &wt.id).await.status, "ready");
 
     f.engine.revert_direct(&direct.id).await.unwrap();
     assert_eq!(f.engine.merge_workspace(&wt.id, false).await.unwrap().status, "merged");
     assert!(repo.join("b.txt").exists());
+}
+
+/// Việc sửa trực tiếp còn mở nhưng chưa có thay đổi nào nào: merge việc worktree vẫn bị từ chối, HEAD không đổi.
+#[tokio::test]
+async fn merge_is_refused_while_a_direct_task_is_open_even_without_changes() {
+    let f = fixture("direct-merge-open").await;
+    let repo = full_team(&f, "").await;
+    let wt = ready_ws(&f, "viec-wt").await;
+    let direct = direct_ws(&f, "truc-tiep").await;
+    assert!(f.engine.direct_changes(&direct.id).await.unwrap().is_empty());
+    let head = git(&repo, &["rev-parse", "HEAD"]).await;
+
+    for force in [false, true] {
+        let err = f.engine.merge_workspace(&wt.id, force).await.unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "chưa merge được việc 'viec-wt': project đang có việc sửa trực tiếp 'truc-tiep' chưa Commit/Bỏ thay đổi; xử lý việc đó trước"
+        );
+    }
+    assert_eq!(git(&repo, &["rev-parse", "HEAD"]).await, head, "HEAD không đổi");
+    assert_eq!(reload(&f, &wt.id).await.status, "ready");
+    // Xong việc trực tiếp thì merge được.
+    f.engine.revert_direct(&direct.id).await.unwrap();
+    assert_eq!(f.engine.merge_workspace(&wt.id, false).await.unwrap().status, "merged");
 }
 
 /// Cây tệp: gốc của việc sửa trực tiếp là repo, mốc là commit gốc; file có sẵn của người dùng không hiện như thay đổi.
@@ -674,4 +700,149 @@ async fn file_tree_for_direct_tasks() {
     f.engine.commit_direct(&ws.id, true).await.unwrap();
     assert!(f.engine.tree_status(&r).await.is_err());
     assert!(f.engine.list_file_roots("coding").await.unwrap().iter().all(|r| r.kind != RootKind::Task));
+}
+
+/// Bỏ thay đổi khôi phục file về HEAD của repo, nên repo phải đang ở nhánh gốc của việc; Huỷ việc kiểm TRƯỚC khi dừng lượt chạy.
+#[tokio::test]
+async fn revert_and_discard_need_the_repo_on_the_base_branch() {
+    let f = fixture("direct-revert-branch").await;
+    let repo = full_team(&f, "").await;
+    let ws = direct_ws(&f, "viec-1").await;
+    coder_in(&f, "viec-1", "KHONG_BAO SUA_A").await;
+
+    git(&repo, &["checkout", "-b", "khac"]).await;
+    let err = f.engine.revert_direct(&ws.id).await.unwrap_err().to_string();
+    assert_eq!(err, "repo đang ở nhánh khac, không phải main; chuyển về main rồi bấm lại");
+
+    // Huỷ việc: từ chối ngay, các lượt đang chạy KHÔNG bị dừng (nếu dừng trước thì phải chờ hết 30 giây rồi mới lỗi).
+    insert_running(&f.engine, "chay-1", &ws, false).await;
+    let started = std::time::Instant::now();
+    let err = f.engine.discard_workspace(&ws.id).await.unwrap_err().to_string();
+    assert_eq!(err, "repo đang ở nhánh khac, không phải main; chuyển về main rồi bấm lại");
+    assert!(started.elapsed() < Duration::from_secs(10), "phải kiểm nhánh trước khi dừng lượt chạy");
+    let st: String = sqlx::query_scalar("SELECT status FROM runs WHERE id = 'chay-1'").fetch_one(f.engine.pool()).await.unwrap();
+    assert_eq!(st, "running", "lượt chạy chưa bị đụng tới");
+    set_run_done(&f.engine, "chay-1").await;
+
+    // HEAD tách rời: nói rõ.
+    git(&repo, &["checkout", "--detach"]).await;
+    let err = f.engine.revert_direct(&ws.id).await.unwrap_err().to_string();
+    assert_eq!(err, "repo đang ở trạng thái HEAD tách rời, không phải main; chuyển về main rồi bấm lại");
+    assert!(f.engine.discard_workspace(&ws.id).await.unwrap_err().to_string().contains("HEAD tách rời"));
+    assert_eq!(reload(&f, &ws.id).await.status, "open");
+    assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap().replace("\r\n", "\n"), "đã sửa\n", "chưa đụng tới file");
+
+    // Về nhánh gốc rồi bấm lại: bỏ được.
+    git(&repo, &["checkout", "main"]).await;
+    assert_eq!(f.engine.discard_workspace(&ws.id).await.unwrap().status, "discarded");
+    assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap().replace("\r\n", "\n"), "một\n");
+}
+
+/// Mọi lỗi khi duyệt kế hoạch ở chế độ sửa trực tiếp, kể cả lỗi đọc repo (không phải điều kiện tiên quyết), kết thúc bằng gợi ý Nhánh riêng.
+#[tokio::test]
+async fn every_direct_approval_error_ends_with_the_worktree_hint() {
+    let f = fixture("direct-hint").await;
+    full_team(&f, "").await;
+    let template = f.engine.team_template("coding").unwrap().unwrap();
+    let hint = "(có thể duyệt lại với Nhánh riêng)";
+
+    // Repo không mở được: lỗi của `repo_for`, không thuộc điều kiện nào được kiểm riêng.
+    let mut project = f.engine.project("coding").unwrap().unwrap();
+    project.repo = Some(f.root.join("khong-phai-repo"));
+    std::fs::create_dir_all(f.root.join("khong-phai-repo")).unwrap();
+    let err = f.engine.create_direct_workspace(&project, &template, "x", None).await.unwrap_err().to_string();
+    assert!(err.ends_with(hint), "{err}");
+
+    // Điều kiện tiên quyết: cũng đúng một gợi ý ở cuối.
+    project.repo = None;
+    let err = f.engine.create_direct_workspace(&project, &template, "x", None).await.unwrap_err().to_string();
+    assert!(err.ends_with(hint) && err.matches("Nhánh riêng").count() == 1, "{err}");
+
+    // Qua đường duyệt kế hoạch thật: repo đang ở nhánh khác.
+    let repo = f.root.join("repo");
+    let plan = proposed_plan(&f, "thêm b.txt").await;
+    git(&repo, &["checkout", "-b", "khac"]).await;
+    let err = f.engine.approve_plan(&plan.id, "user", Some("direct")).await.unwrap_err().to_string();
+    assert!(err.ends_with(hint), "{err}");
+}
+
+/// Việc sửa trực tiếp được khoá chống chạy chồng: Commit đang xử lý (hook chậm) thì lượt chạy mới trong việc phải chờ rồi bị từ chối
+/// vì việc đã commit; không lượt nào sửa repo sau commit.
+#[tokio::test]
+async fn a_run_cannot_start_on_a_direct_task_while_commit_is_in_progress() {
+    let f = fixture("direct-lock").await;
+    let repo = full_team(&f, "").await;
+    let ws = direct_ws(&f, "viec-1").await;
+    coder_in(&f, "viec-1", "KHONG_BAO SUA_A").await;
+    let runs_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM runs").fetch_one(f.engine.pool()).await.unwrap();
+    std::fs::write(repo.join(".git/hooks/pre-commit"), "#!/bin/sh\necho 1 > hook-bat-dau.marker\nsleep 2\nexit 0\n").unwrap();
+
+    let engine = f.engine.clone();
+    let id = ws.id.clone();
+    let commit = tokio::spawn(async move { engine.commit_direct(&id, true).await.map(|w| w.status) });
+    wait_until(|| repo.join("hook-bat-dau.marker").exists(), "commit đang chạy hook").await;
+
+    let engine = f.engine.clone();
+    let begun = std::time::Instant::now();
+    let start = tokio::spawn(async move {
+        engine
+            .start_run(StartRun { agent: "coder".into(), prompt: "WS=viec-1 SUA_A".into(), team: Some("coding".into()), team_template: None, runtime: None, max_budget_usd: None, workspace: Some("viec-1".into()) })
+            .await
+            .map(|r| r.id)
+    });
+    let err = format!("{:#}", start.await.unwrap().unwrap_err());
+    assert!(begun.elapsed() >= Duration::from_millis(500), "lượt mới phải chờ khoá của commit, chỉ chờ {:?}", begun.elapsed());
+    assert!(err.contains("đã được merge"), "{err}");
+    assert_eq!(commit.await.unwrap().unwrap(), "merged");
+
+    let runs_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM runs").fetch_one(f.engine.pool()).await.unwrap();
+    assert_eq!(runs_after, runs_before, "không có lượt nào được tạo sau commit");
+    assert_eq!(git(&repo, &["show", "--name-status", "--format=", "HEAD"]).await, "M\ta.txt\nA\tb.txt");
+    assert_eq!(git(&repo, &["status", "--porcelain"]).await, "?? hook-bat-dau.marker", "không ai sửa repo sau commit");
+}
+
+/// Cây tệp của việc dùng cùng luật snapshot: mục thư mục (repo lồng nhau, kết thúc '/') che cả cây dưới nó, không hiện là "added".
+#[tokio::test]
+async fn file_tree_hides_snapshot_directory_entries() {
+    let f = fixture("direct-tree-nested").await;
+    let repo = full_team(&f, "").await;
+    let nested = repo.join("vendor/lib");
+    std::fs::create_dir_all(nested.join("src")).unwrap();
+    git(&nested, &["init", "-b", "main"]).await;
+    std::fs::write(nested.join("src/a.js"), "x\n").unwrap();
+    std::fs::write(repo.join("ghi-chu.txt"), "của tôi\n").unwrap();
+    let ws = direct_ws(&f, "truc-tiep").await;
+    let scope = f.engine.direct_scope(&ws, Vec::new()).await.unwrap();
+    assert_eq!(scope.snapshot, vec!["ghi-chu.txt", "vendor/lib/"]);
+    coder_in(&f, "truc-tiep", "KHONG_BAO").await;
+
+    let r = root_ref("coding", RootKind::Task, Some(&ws.id));
+    let paths = |s: &studio_workspace::files::TreeStatus| {
+        let mut p: Vec<String> = s.changes.iter().map(|c| c.path.clone()).collect();
+        p.sort();
+        p
+    };
+    assert_eq!(paths(&f.engine.tree_status(&r).await.unwrap()), vec!["b.txt"]);
+
+    // Xoá .git lồng nhau: file bên trong hiện ra như chưa theo dõi nhưng vẫn của người dùng.
+    std::fs::remove_dir_all(nested.join(".git")).unwrap();
+    assert_eq!(paths(&f.engine.tree_status(&r).await.unwrap()), vec!["b.txt"]);
+    assert!(f.engine.file_status(&r, "vendor/lib/src/a.js").await.unwrap().change.is_none());
+    assert!(f.engine.file_status(&r, "ghi-chu.txt").await.unwrap().change.is_none());
+    assert_eq!(f.engine.file_status(&r, "b.txt").await.unwrap().change.unwrap().status, "added");
+    // Gốc Repo thì vẫn thấy hết.
+    let repo_status = f.engine.tree_status(&root_ref("coding", RootKind::Repo, None)).await.unwrap();
+    assert!(repo_status.changes.iter().any(|c| c.path.starts_with("vendor/lib")));
+}
+
+/// Duyệt direct trên việc đang có ở chế độ nhánh riêng: lỗi đổi chế độ cũng kết thúc bằng gợi ý Nhánh riêng.
+#[tokio::test]
+async fn mode_mismatch_error_on_an_existing_worktree_task_has_the_hint() {
+    let f = fixture("direct-mismatch").await;
+    full_team(&f, "").await;
+    let plan = proposed_plan(&f, "thêm b.txt").await;
+    new_ws(&f, "them-b").await;
+    let err = f.engine.approve_plan(&plan.id, "user", Some("direct")).await.unwrap_err().to_string();
+    assert!(err.contains("không đổi chế độ giữa chừng") && err.ends_with("(có thể duyệt lại với Nhánh riêng)"), "{err}");
+    assert_eq!(f.engine.plan(&plan.id).await.unwrap().unwrap().status, "proposed");
 }

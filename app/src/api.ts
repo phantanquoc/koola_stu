@@ -207,7 +207,7 @@ export interface WorkspaceRow {
 export type WorkspaceMode = "worktree" | "direct";
 export interface Verdict { passed: boolean; summary: string; agent: string; command: string | null; at: string; current: boolean }
 export interface Gate { ok: boolean; missing: string[]; test: Verdict | null; review: Verdict | null; test_required: boolean }
-export type WorkspaceView = WorkspaceRow & { gate: Gate; can_resume: boolean; running: boolean };
+export type WorkspaceView = WorkspaceRow & { gate: Gate; can_resume: boolean; running: boolean; merge_in_progress: boolean };
 export interface MergeCheck { state: "clean" | "conflict" | "unknown" | "not_applicable"; files: string[]; error: string | null }
 export interface SyncResult { state: "up_to_date" | "merged" | "conflict"; files: string[]; run_id: string | null }
 export interface DirectChanges { modified: string[]; created: string[]; deleted: string[] }
@@ -318,6 +318,7 @@ export const api = {
   mergeWorkspace: (id: string, force: boolean) => invoke<WorkspaceView>("merge_workspace", { id, force }),
   discardWorkspace: (id: string) => invoke<WorkspaceView>("discard_workspace", { id }),
   cleanupWorkspace: (id: string) => invoke<WorkspaceView>("cleanup_workspace", { id }),
+  stopWorkspace: (id: string) => invoke<WorkspaceView>("stop_workspace", { id }),
   resumeWorkspace: (id: string) => invoke<{ run_id: string }>("resume_workspace", { id }),
   directChanges: (id: string) => invoke<DirectChanges>("direct_changes", { id }),
   commitDirect: (id: string, force: boolean) => invoke<WorkspaceView>("commit_direct", { id, force }),

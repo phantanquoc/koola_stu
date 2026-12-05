@@ -21,7 +21,7 @@ export interface RunRequest {
   max_budget_usd?: number | null;
   /** Thư mục đọc thêm (vd. repo code của dự án khi team báo cáo chạy trong thư mục riêng). Chỉ đọc, ghi vẫn giới hạn trong cwd. */
   read_dirs?: string[] | null;
-  /** Chế độ sửa trực tiếp: làm thẳng trong repo của người dùng, guard chặn mọi lệnh git ghi (người dùng tự Commit). */
+  /** Chế độ sửa trực tiếp: làm thẳng trong repo của người dùng, guard chặn các dạng lệnh git ghi thường gặp (hàng rào chống nhầm, không phải ranh giới an ninh; app kiểm HEAD/nhánh trước khi Commit). */
   git_read_only?: boolean;
   mcp?: { url: string; token: string } | null;
   /** Phiên nối tiếp qua nhiều lượt (chat với lead). Lượt đầu tạo phiên với id này, các lượt sau resume. */

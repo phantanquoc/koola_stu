@@ -11,7 +11,7 @@ use studio_core::{McpServerState, McpSource, ProjectDef};
 use studio_engine::{
     AgentInput, AgentView, DirectChanges, SaveAgentResult, SaveTeamResult, TeamInput, TeamView, ConversationDetail, ConversationRow, DirListing, Engine, EngineConfig, FileContent, FileDiff, FileRoot, FileRootRef, FileStat, FileStatus,
     MergeCheck, ProjectInput, ProjectView, RepoInspection, ResumeStarted, RunDetail, RunRow, RuntimeSettings, StartRun, StartedRun,
-    SyncResult, TreeStatus, WorkspaceDiff, WorkspaceView, ImportCandidate, ImportGroup, ImportResult, KeyringSecretStore, McpScope, McpServerInput, McpServerItem, SaveMcpResult,
+    Lesson, Lessons, SyncResult, TreeStatus, WorkspaceDiff, WorkspaceView, ImportCandidate, ImportGroup, ImportResult, KeyringSecretStore, McpScope, McpServerInput, McpServerItem, SaveMcpResult,
 };
 use tauri::{Emitter, Manager};
 
@@ -100,8 +100,8 @@ async fn clear_api_key(state: tauri::State<'_, AppState>) -> Result<Settings, St
 
 /// Mọi vai (dựng sẵn và của người dùng), kèm nguồn và các team đang dùng.
 #[tauri::command]
-fn list_agents(state: tauri::State<'_, AppState>) -> Result<Vec<AgentView>, String> {
-    state.0.agent_views().map_err(anyhow_err)
+async fn list_agents(state: tauri::State<'_, AppState>) -> Result<Vec<AgentView>, String> {
+    blocking(&state, |e| e.agent_views()).await
 }
 
 /// Tạo (`create` = true) hoặc sửa một vai. Tên vai không đổi được sau khi tạo.
@@ -124,8 +124,8 @@ async fn reset_agent(state: tauri::State<'_, AppState>, name: String) -> Result<
 
 /// Tool gán được cho một vai (tool có sẵn rồi `studio.<tên>`), theo thứ tự hiển thị.
 #[tauri::command]
-fn list_agent_tools(state: tauri::State<'_, AppState>) -> Vec<String> {
-    state.0.assignable_tools()
+async fn list_agent_tools(state: tauri::State<'_, AppState>) -> Result<Vec<String>, String> {
+    blocking(&state, |e| Ok(e.assignable_tools())).await
 }
 
 #[tauri::command]
@@ -145,14 +145,14 @@ async fn get_run(state: tauri::State<'_, AppState>, id: String) -> Result<Option
 
 /// Danh sách project (kèm thư mục báo cáo của từng project).
 #[tauri::command]
-fn list_projects(state: tauri::State<'_, AppState>) -> Result<Vec<ProjectView>, String> {
-    state.0.project_views().map_err(anyhow_err)
+async fn list_projects(state: tauri::State<'_, AppState>) -> Result<Vec<ProjectView>, String> {
+    blocking(&state, |e| e.project_views()).await
 }
 
 /// Các team mẫu dùng chung (code / report) để gắn vào project, kèm nguồn và các project đang gắn.
 #[tauri::command]
-fn list_team_templates(state: tauri::State<'_, AppState>) -> Result<Vec<TeamView>, String> {
-    state.0.team_views().map_err(anyhow_err)
+async fn list_team_templates(state: tauri::State<'_, AppState>) -> Result<Vec<TeamView>, String> {
+    blocking(&state, |e| e.team_views()).await
 }
 
 /// Tạo (`create` = true) hoặc sửa một team. Mã team không đổi được sau khi tạo.
@@ -406,6 +406,31 @@ async fn blocking<T: Send + 'static>(
 }
 
 #[tauri::command]
+async fn lessons_list(state: tauri::State<'_, AppState>, slug: String) -> Result<Lessons, String> {
+    blocking(&state, move |e| e.lessons_list(&slug)).await
+}
+
+#[tauri::command]
+async fn lessons_approve(state: tauri::State<'_, AppState>, slug: String, id: String) -> Result<(), String> {
+    blocking(&state, move |e| e.lessons_approve(&slug, &id)).await
+}
+
+#[tauri::command]
+async fn lessons_update(state: tauri::State<'_, AppState>, slug: String, id: String, text: String) -> Result<Lesson, String> {
+    blocking(&state, move |e| e.lessons_update(&slug, &id, &text)).await
+}
+
+#[tauri::command]
+async fn lessons_delete(state: tauri::State<'_, AppState>, slug: String, id: String) -> Result<(), String> {
+    blocking(&state, move |e| e.lessons_delete(&slug, &id)).await
+}
+
+#[tauri::command]
+async fn lessons_add(state: tauri::State<'_, AppState>, slug: String, text: String) -> Result<Lesson, String> {
+    blocking(&state, move |e| e.lessons_add(&slug, &text)).await
+}
+
+#[tauri::command]
 async fn mcp_list(state: tauri::State<'_, AppState>, scope: ScopeArg) -> Result<Vec<McpServerItem>, String> {
     blocking(&state, move |e| e.list_mcp_servers(&scope.into())).await
 }
@@ -617,6 +642,11 @@ fn main() {
             read_file,
             file_diff,
             reveal_file,
+            lessons_list,
+            lessons_approve,
+            lessons_update,
+            lessons_delete,
+            lessons_add,
             mcp_list,
             mcp_save,
             mcp_delete,

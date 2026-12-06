@@ -704,6 +704,7 @@ async fn add_edit_remove_project() {
         test_command: info.test_command.clone(),
         setup_command: info.setup_command.clone(),
         copy_files: info.local_files.clone(),
+        trust_repo_guidance: true,
         autonomy: 1,
         teams: vec!["coding".into()],
     };
@@ -924,6 +925,7 @@ fn project_input(slug: &str, repo: &str, teams: &[&str]) -> ProjectInput {
         test_command: None,
         setup_command: None,
         copy_files: Vec::new(),
+        trust_repo_guidance: true,
         autonomy: 1,
         teams: teams.iter().map(|t| t.to_string()).collect(),
     }
@@ -1660,5 +1662,6 @@ async fn reset_custom_has_distinct_message_and_capability_and_tools() {
 
 mod direct;
 mod cost;
+mod guidance;
 mod lifecycle;
 mod mcp;

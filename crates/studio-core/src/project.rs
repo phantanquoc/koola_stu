@@ -10,6 +10,10 @@ use crate::common::{default_autonomy, default_base_branch, is_inside_relative, v
 use crate::mcp::McpServerDef;
 use crate::template::{TeamKind, TeamTemplate};
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectDef {
     /// Lấy từ tên file, không đọc trong TOML.
@@ -36,6 +40,9 @@ pub struct ProjectDef {
     /// Slug các team mẫu được gắn; phần tử đầu là team mặc định.
     #[serde(default)]
     pub teams: Vec<String>,
+    /// Cho phép nạp `CLAUDE.md`/`AGENTS.md` ở gốc repo vào prompt của agent. Thiếu khoá = bật (mọi project cũ do người dùng tự thêm).
+    #[serde(default = "default_true")]
+    pub trust_repo_guidance: bool,
     /// Tên các server dùng chung (`mcp.toml`) mà project này tắt.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp_off: Vec<String>,
@@ -166,6 +173,14 @@ mod tests {
         assert_eq!(d.name, "docs");
         assert_eq!(d.header_keys, vec!["Authorization"]);
         assert!(d.read_only);
+    }
+
+    #[test]
+    fn trust_repo_guidance_defaults_true() {
+        let p = ProjectDef::parse("n", "name = \"N\"\nteams = [\"a\"]", Path::new(".")).unwrap();
+        assert!(p.trust_repo_guidance);
+        let p = ProjectDef::parse("n", "name = \"N\"\nteams = [\"a\"]\ntrust_repo_guidance = false", Path::new(".")).unwrap();
+        assert!(!p.trust_repo_guidance);
     }
 
     #[test]

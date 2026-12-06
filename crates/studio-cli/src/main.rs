@@ -203,6 +203,7 @@ async fn open_engine(cli: &Cli, runner_entry: PathBuf) -> Result<Arc<studio_engi
                     }
                     return;
                 }
+                RunEvent::Notice { message } => format!("lưu ý: {message}"),
                 _ => return,
             };
             eprintln!("[{}] {line}", u.agent);
@@ -353,6 +354,7 @@ async fn run_one(
             RunEvent::ToolResult { .. } => {}
             RunEvent::Usage { usage } => summed.add(usage),
             RunEvent::McpStatus { servers } => servers.iter().for_each(|s| eprintln!("  {}", mcp_line(s))),
+            RunEvent::Notice { message } => eprintln!("  lưu ý: {message}"),
             RunEvent::Done { .. } | RunEvent::Error { .. } => done = Some(ev.clone()),
         }
     }

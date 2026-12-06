@@ -338,6 +338,17 @@ header select { flex: none; min-width: 150px; }
 .mcp-list { list-style: none; margin: 10px 0 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
 .mcp-row { border: 1px solid #e5e5e5; border-radius: 6px; padding: 8px 10px; background: #fff; }
 .mcp-row.off { opacity: 0.7; }
+.pending-lessons { align-self: flex-start; }
+.lessons button, .lessons textarea, .lessons input { font: inherit; font-size: 13px; }
+.lessons button { padding: 5px 12px; cursor: pointer; }
+.lessons button:focus-visible, .lessons input:focus-visible, .lessons textarea:focus-visible { outline: 2px solid #2563eb; outline-offset: 1px; }
+.lessons h4 { margin: 12px 0 4px; font-size: 13px; }
+.lesson-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.lesson-row { border: 1px solid #e5e5e5; border-radius: 6px; padding: 8px 10px; background: #fff; display: flex; flex-direction: column; gap: 6px; }
+.lesson-row textarea { width: 100%; box-sizing: border-box; }
+.lesson-text { overflow-wrap: anywhere; }
+.lesson-add { margin-top: 12px; }
+.lesson-add label { display: flex; flex-direction: column; gap: 4px; }
 .mcp-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; }
 .mcp-where { display: block; margin-top: 4px; font-size: 12px; overflow-wrap: anywhere; color: #444; }
 .mcp-warn { margin-top: 6px; }

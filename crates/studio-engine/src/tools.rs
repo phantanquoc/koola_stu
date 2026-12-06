@@ -186,7 +186,12 @@ fn all_definitions() -> Vec<Value> {
                 "properties": {
                     "workspace": { "type": "string" },
                     "approved": { "type": "boolean", "description": "true nếu duyệt, false nếu cần sửa." },
-                    "summary": { "type": "string", "description": "Kết luận; nếu cần sửa thì từng vấn đề dạng file:dòng — vấn đề — cách sửa." }
+                    "summary": { "type": "string", "description": "Kết luận; nếu cần sửa thì từng vấn đề dạng file:dòng — vấn đề — cách sửa." },
+                    "lessons": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Tuỳ chọn: quy ước chung của repo mà code vi phạm, KHÔNG chặn merge; mỗi phần tử là một câu luật áp dụng được cho việc sau."
+                    }
                 },
                 "required": ["workspace", "approved", "summary"],
                 "additionalProperties": false

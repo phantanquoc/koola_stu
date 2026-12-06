@@ -44,6 +44,7 @@ export function describe(ev: RunEvent): string {
     case "done": return `Xong: ${ev.num_turns} lượt · ${(ev.duration_ms / 1000).toFixed(0)}s · ${ev.cost_usd != null ? `$${ev.cost_usd.toFixed(4)}` : "chưa rõ chi phí"}`;
     case "error": return `Lỗi: ${ev.message}`;
     case "mcp_status": return ev.servers.length ? `MCP: ${ev.servers.map(mcpSummary).join(" · ")}` : "";
+    case "notice": return ev.message;
   }
 }
 
@@ -83,7 +84,7 @@ export function eventLines(events: RunEvent[]): EventLine[] {
       continue;
     }
     const text = describe(ev);
-    if (text) out.push({ key: eventKey(ev), ev, cls: ev.type, text });
+    if (text) out.push({ key: eventKey(ev), ev, cls: ev.type === "notice" ? "warn" : ev.type, text });
   }
   return out;
 }

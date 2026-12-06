@@ -17,6 +17,12 @@ export function Avatar({ project }: { project: Pick<ProjectView, "slug" | "name"
   return <span className="avatar" style={{ background: PALETTE[hash(project.slug) % PALETTE.length] }}>{letter}</span>;
 }
 
+/** Số bài học chờ duyệt cạnh tên project (ẩn khi 0). */
+function PendingBadge({ n }: { n: number }) {
+  if (!n || n <= 0) return null;
+  return <span className="badge ready pending-lessons" role="img" aria-label={`${n} bài học chờ duyệt`} title={`${n} bài học chờ duyệt`}>{n}</span>;
+}
+
 const ACTIONS: { mode: AddMode; label: string }[] = [
   { mode: "open", label: "Mở thư mục repo…" },
   { mode: "clone", label: "Clone repo…" },
@@ -64,6 +70,7 @@ export function ProjectMenu({
       <button type="button" className="project-btn" aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(!open)}>
         {current && <Avatar project={current} />}
         <span className="project-name">{current ? current.name : "Chưa có project"}</span>
+        {current && <PendingBadge n={current.pending_lessons} />}
         <span className="caret">▾</span>
       </button>
       {open && (
@@ -84,6 +91,7 @@ export function ProjectMenu({
                   <Avatar project={p} />
                   <span className="project-row-text">
                     <span className="project-row-name">{p.name}</span>
+                    <PendingBadge n={p.pending_lessons} />
                     <span className="project-row-teams">{teamNames(p)}</span>
                   </span>
                 </button>

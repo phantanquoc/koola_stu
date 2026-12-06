@@ -45,10 +45,19 @@ export interface ProjectDef {
   autonomy: number;
   /** Mã các team mẫu được gắn vào project; phần tử đầu là team mặc định. */
   teams: string[];
+  /** Đưa CLAUDE.md / AGENTS.md của repo vào lời dặn của mọi vai (file cũ thiếu = true). */
+  trust_repo_guidance: boolean;
 }
 
-/** Project kèm thư mục báo cáo do app quản lý (work/<project>). */
-export type ProjectView = ProjectDef & { report_dir: string };
+/** Project kèm thư mục báo cáo do app quản lý (work/<project>) và số bài học chờ duyệt. */
+export type ProjectView = ProjectDef & { report_dir: string; pending_lessons: number };
+
+/** Bài học của project: một dòng, tối đa 300 ký tự; tối đa 30 bài đang dùng. */
+export interface Lesson { id: string; text: string; source: string | null }
+export interface LessonList { active: Lesson[]; pending: Lesson[] }
+
+/** File hướng dẫn của repo (CLAUDE.md / AGENTS.md ở thư mục gốc). truncated: chỉ nạp 8000 ký tự đầu. */
+export interface GuidanceFile { name: string; chars: number; truncated: boolean }
 
 /** "code": làm việc trong worktree rồi merge; "report": ghi báo cáo vào thư mục của app, chỉ đọc repo. */
 export type TeamKind = "code" | "report";
@@ -93,6 +102,7 @@ export interface RepoInspection {
   warnings: string[];
   /** Tên các MCP server khai báo trong .mcp.json của repo (rỗng nếu không có file). */
   mcp_json_servers: string[];
+  guidance_files: GuidanceFile[];
 }
 
 export interface ProjectInput {
@@ -107,6 +117,7 @@ export interface ProjectInput {
   autonomy: number;
   /** Mã các team mẫu; phần tử đầu là team mặc định. */
   teams: string[];
+  trust_repo_guidance: boolean;
 }
 
 export interface ConversationRow {
@@ -236,7 +247,8 @@ type RunEventBody =
   | { type: "usage"; usage: Record<string, number> }
   | { type: "done"; result: string; num_turns: number; cost_usd: number | null; duration_ms: number }
   | { type: "error"; message: string; cost_usd?: number | null; usage?: Record<string, number>; num_turns?: number; subtype?: string }
-  | { type: "mcp_status"; servers: McpServerState[] };
+  | { type: "mcp_status"; servers: McpServerState[] }
+  | { type: "notice"; message: string };
 
 export type RunEvent = { run_id: string; agent: string; parent_run_id: string | null; seq: number } & RunEventBody;
 
@@ -383,6 +395,11 @@ export const api = {
   createProject: (input: ProjectInput) => invoke<ProjectDef>("create_project", { input }),
   updateProject: (input: ProjectInput) => invoke<ProjectDef>("update_project", { input }),
   removeProject: (slug: string) => invoke<null>("remove_project", { slug }),
+  lessonsList: (slug: string) => invoke<LessonList>("lessons_list", { slug }),
+  lessonsApprove: (slug: string, id: string) => invoke<null>("lessons_approve", { slug, id }),
+  lessonsUpdate: (slug: string, id: string, text: string) => invoke<Lesson>("lessons_update", { slug, id, text }),
+  lessonsDelete: (slug: string, id: string) => invoke<null>("lessons_delete", { slug, id }),
+  lessonsAdd: (slug: string, text: string) => invoke<Lesson>("lessons_add", { slug, text }),
   runs: () => invoke<RunRow[]>("list_runs"),
   run: (id: string) => invoke<RunDetail | null>("get_run", { id }),
   startRun: (req: {

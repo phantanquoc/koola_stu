@@ -34,7 +34,7 @@ pub struct ManagedAgentsConfig {
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct LockFile {
     environment_id: Option<String>,
-    /// tên agent → (id, nội dung đã đồng bộ lần cuối)
+    /// `<tên vai>@<dấu vân tay nội dung>` → (id agent từ xa, nội dung đã tạo). Khoá cũ chỉ theo tên vai không còn được dùng.
     agents: BTreeMap<String, LockedAgent>,
 }
 
@@ -122,21 +122,22 @@ impl ManagedAgentsRuntime {
         Ok(id)
     }
 
-    /// Tạo agent nếu chưa có; cập nhật (không tạo mới) nếu file `.md` đã đổi.
+    /// Mỗi định nghĩa agent ĐẦY ĐỦ (kể cả prompt, vốn khác nhau theo project: hướng dẫn repo + bài học) có một agent từ xa riêng,
+    /// khoá theo tên vai + dấu vân tay của nội dung. Không bao giờ cập nhật agent đang có: session luôn gắn với đúng agent tạo
+    /// cho đúng prompt đó, nên hai prompt khác nhau không thể dùng chung (lượt chạy song song ở hai project không lẫn prompt).
     async fn ensure_agent(&self, def: &AgentDef) -> Result<String> {
         let body = agent_body(def);
+        let key = agent_key(&def.name, &body);
         let mut lock = self.lock.lock().await;
-        if let Some(locked) = lock.agents.get(&def.name).cloned() {
+        if let Some(locked) = lock.agents.get(&key) {
             if locked.body != body {
-                self.post(&format!("/v1/agents/{}", locked.id), &body).await?;
-                lock.agents.insert(def.name.clone(), LockedAgent { id: locked.id.clone(), body });
-                self.save_lock(&lock)?;
+                bail!("hai định nghĩa agent '{}' trùng dấu vân tay; không dùng chung agent từ xa", def.name);
             }
-            return Ok(locked.id);
+            return Ok(locked.id.clone());
         }
         let agent = self.post("/v1/agents", &body).await?;
         let id = agent["id"].as_str().context("agent không có id")?.to_string();
-        lock.agents.insert(def.name.clone(), LockedAgent { id: id.clone(), body });
+        lock.agents.insert(key, LockedAgent { id: id.clone(), body });
         self.save_lock(&lock)?;
         Ok(id)
     }
@@ -155,6 +156,16 @@ fn toolset_name(tool: &str) -> Option<&'static str> {
         "WebSearch" => "web_search",
         _ => return None,
     })
+}
+
+/// Khoá trong file khoá: `<tên vai>@<FNV-1a 64 bit của nội dung agent>` (ổn định giữa các lần chạy, khác `DefaultHasher`).
+fn agent_key(name: &str, body: &Value) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in body.to_string().bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{name}@{h:016x}")
 }
 
 fn agent_body(def: &AgentDef) -> Value {
@@ -368,5 +379,73 @@ mod tests {
             body["tools"][0]["configs"],
             json!([{ "name": "read", "enabled": true }, { "name": "web_search", "enabled": true }])
         );
+    }
+
+    /// Máy chủ giả: mỗi `POST /v1/agents` trả một id mới và ghi lại phần thân; trả về (địa chỉ, các thân đã nhận).
+    async fn mock_api() -> (String, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let bodies: std::sync::Arc<std::sync::Mutex<Vec<Value>>> = Default::default();
+        let seen = bodies.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let body = loop {
+                        let n = sock.read(&mut chunk).await.unwrap();
+                        buf.extend_from_slice(&chunk[..n]);
+                        let text = String::from_utf8_lossy(&buf).to_string();
+                        if let Some(split) = text.find("\r\n\r\n") {
+                            let len = text[..split]
+                                .lines()
+                                .find_map(|l| l.to_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap()))
+                                .unwrap_or(0);
+                            if buf.len() >= split + 4 + len {
+                                break serde_json::from_slice::<Value>(&buf[split + 4..split + 4 + len]).unwrap();
+                            }
+                        }
+                    };
+                    let id = {
+                        let mut s = seen.lock().unwrap();
+                        s.push(body);
+                        format!("agent_{}", s.len())
+                    };
+                    let payload = json!({ "id": id }).to_string();
+                    let resp = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}", payload.len());
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (url, bodies)
+    }
+
+    #[tokio::test]
+    async fn different_prompts_never_share_a_remote_agent() {
+        let (url, bodies) = mock_api().await;
+        let lock_path = std::env::temp_dir().join(format!("studio-managed-lock-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&lock_path);
+        let rt = ManagedAgentsRuntime::new(ManagedAgentsConfig { api_key: "k".into(), base_url: url, environment_id: Some("env".into()), lock_path: lock_path.clone() }).unwrap();
+        let def = |prompt: &str| AgentDef::parse(&format!("---\nname: r\nmodel: claude-opus-5-5\ntools: [Read]\n---\n{prompt}")).unwrap();
+
+        // Cùng vai, hai project: prompt khác nhau (một bên có CLAUDE.md của repo không tin cậy) → hai agent từ xa khác nhau.
+        let (a, b) = (def("Vai.\n\nHướng dẫn repo A"), def("Vai."));
+        let (id_a, id_b) = (rt.ensure_agent(&a).await.unwrap(), rt.ensure_agent(&b).await.unwrap());
+        assert_ne!(id_a, id_b);
+        // Cùng định nghĩa thì dùng lại, không tạo thêm; không cập nhật tại chỗ agent đang có.
+        assert_eq!(rt.ensure_agent(&a).await.unwrap(), id_a);
+        assert_eq!(rt.ensure_agent(&b).await.unwrap(), id_b);
+        let sent = bodies.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2, "mỗi prompt tạo đúng một agent");
+        assert!(sent[0]["system"].as_str().unwrap().contains("repo A") && !sent[1]["system"].as_str().unwrap().contains("repo A"));
+
+        // Khởi động lại: file khoá giữ nguyên ánh xạ.
+        let rt2 = ManagedAgentsRuntime::new(ManagedAgentsConfig { api_key: "k".into(), base_url: rt.cfg.base_url.clone(), environment_id: Some("env".into()), lock_path: lock_path.clone() }).unwrap();
+        assert_eq!(rt2.ensure_agent(&a).await.unwrap(), id_a);
+        assert_eq!(bodies.lock().unwrap().len(), 2);
+        let _ = std::fs::remove_file(&lock_path);
     }
 }

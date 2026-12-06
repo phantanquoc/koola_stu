@@ -127,7 +127,7 @@ Bạn sửa lại nếu cần rồi lưu. App cũng cảnh báo khi:
 
 Nút **Sửa** đổi được tên, nhánh gốc, lệnh, file cục bộ và nấc tự động, gắn hoặc gỡ team, và chọn team mặc định. Chú thích trong file được giữ nguyên. Không gỡ được một team khi nó còn lượt chạy đang chạy. Repo của một project đã có thì không đổi được.
 
-**Gỡ project** chỉ xoá file cấu hình; repo, các nhánh `studio/*` và lịch sử chat vẫn giữ. App không cho gỡ khi project còn việc chưa merge hoặc huỷ.
+**Gỡ project** chỉ xoá file cấu hình (`projects/<mã>.toml`) và file bài học (`projects/<mã>.lessons.md`); repo, các nhánh `studio/*` và lịch sử chat vẫn giữ. App không cho gỡ khi project còn việc chưa merge hoặc huỷ.
 
 Sửa tay file TOML cũng được.
 
@@ -259,6 +259,20 @@ Agent dùng được MCP server ngoài (context engine, figma, web-search…) ng
 **Yêu cầu Claude Code.** `claude.exe` (kèm app hoặc đặt qua `STUDIO_CLAUDE_EXE`) phải từ bản 2.1.326 trở lên, vì MCP server được đưa cho Claude Code qua kênh khởi tạo chứ không qua dòng lệnh (`--mcp-config`), để token không lộ trên danh sách tiến trình. Bản cũ hơn sẽ báo lỗi ngay khi bắt đầu lượt chạy hoặc kiểm kết nối, kèm lời nhắc "cập nhật Claude Code".
 
 **Chưa làm**: đăng nhập OAuth ngay trong app, resources/prompts của MCP, cấp quyền theo từng vai, runtime managed-agents (chưa dùng MCP ngoài).
+
+## Hướng dẫn của repo
+
+Nếu repo có `CLAUDE.md` và/hoặc `AGENTS.md` ở thư mục gốc, app đưa nội dung vào lời dặn của mọi vai. Ô **Tin hướng dẫn của repo (CLAUDE.md, AGENTS.md)** trong form thêm/sửa project quyết định có nạp hay không: mặc định bật khi mở thư mục hoặc tạo repo, tắt khi clone (repo lạ có thể chứa lời dặn độc). Form hiện các file tìm thấy và số ký tự; mỗi file chỉ nạp **8.000 ký tự đầu** (file dài hơn được ghi chú và lượt chạy có cảnh báo). Quy tắc của KOOLA_Studio (không tự merge, không chạy git ghi, vai chỉ đọc…) luôn ưu tiên hơn hướng dẫn của repo.
+
+## Bài học
+
+Bài học là các quy ước chung của repo (ví dụ "Test viết bằng node:test trong thư mục test/") được đưa vào lời dặn của mọi vai. Lưu ở `projects/<mã>.lessons.md`, gồm ba mục: `## Đang dùng` (được đưa vào lời dặn), `## Chờ duyệt` (reviewer đề xuất, chưa dùng) và `## Đã bỏ` (không bao giờ đưa vào lời dặn, tối đa 200).
+
+- Sau mỗi lần review, reviewer **đề xuất** bài học từ các điểm không chặn merge (tên, cấu trúc, phong cách); các điểm này không làm review thành "cần sửa" và lead không giao sửa chúng.
+- Bài đề xuất ở trạng thái **chờ duyệt** và chưa được dùng. Số bài chờ hiện cạnh tên project. Vào **Sửa project > Bài học** để Duyệt, Sửa hoặc Bỏ.
+- Tối đa 30 bài đang dùng, mỗi bài một dòng, tối đa 300 ký tự. Có thể thêm tay (vào thẳng Đang dùng), sửa hoặc xoá bất cứ lúc nào; mỗi thao tác có hiệu lực ngay, không cần bấm Lưu.
+- **Nhớ bài đã bỏ**: Bỏ một bài chờ duyệt hoặc Xoá một bài đang dùng thì bài đó được ghi vào `## Đã bỏ`, reviewer không đề xuất lại. Thêm tay đúng nội dung một bài đã bỏ thì nó được gỡ khỏi `## Đã bỏ`.
+- **Sửa tay file**: chỉ các dòng bắt đầu bằng `- ` nằm trong ba mục trên được giữ; một dòng thụt lề ngay sau đó được nối vào bài đó. Mọi chữ khác viết tay trong file sẽ mất khi app ghi lại file.
 
 ## Cây tệp
 

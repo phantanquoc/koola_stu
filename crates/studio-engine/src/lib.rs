@@ -15,6 +15,7 @@ mod conversations;
 mod direct;
 mod files;
 mod gate;
+mod lessons;
 mod lifecycle;
 mod mcp;
 mod mcp_servers;
@@ -29,8 +30,9 @@ pub use studio_core::{AgentView, TeamView};
 pub use conversations::{ConversationDetail, ConversationRow, PlanRow, TurnRow};
 pub use files::{FileRoot, FileRootRef, RootKind};
 pub use gate::{Gate, Verdict};
+pub use lessons::{Lesson, Lessons};
 pub use lifecycle::{ResumeStarted, SyncResult, WorkspaceView};
-pub use projects::{ProjectInput, ProjectView, RepoInspection};
+pub use projects::{GuidanceFile, ProjectInput, ProjectView, RepoInspection};
 #[cfg(feature = "keyring")]
 pub use keyring_store::KeyringSecretStore;
 pub use mcp_servers::{
@@ -607,6 +609,12 @@ impl Engine {
             let (engine, project, agent) = (self.clone(), project.clone(), agent.clone());
             tokio::task::spawn_blocking(move || engine.resolve_mcp(&project, &agent)).await.context("luồng đọc MCP server bị lỗi")?
         };
+        // Hướng dẫn repo + bài học đã duyệt nối sau prompt của vai (đọc file chặn: luồng chặn).
+        let (guidance, mut pre_events) = {
+            let (engine, project) = (self.clone(), project.clone());
+            tokio::task::spawn_blocking(move || engine.guidance_block(&project)).await.context("luồng đọc hướng dẫn repo bị lỗi")?
+        };
+        agent.prompt.push_str(&guidance);
         let mcp_names: Vec<String> = external.servers.keys().cloned().collect();
         prompt.push_str(&workspaces::context_block(&project, &template, &agent.name, &cwd, workspace.as_ref(), &all_agents, &mcp_names));
         if let Some(extra) = &extras.preamble {
@@ -719,7 +727,9 @@ impl Engine {
             mcp_servers: external.servers,
         };
         // Server bị bỏ qua: ghi vào nhật ký lượt chạy ngay từ đầu để người dùng thấy lý do (không chứa bí mật).
-        let pre_events = if external.skipped.is_empty() { Vec::new() } else { vec![RunEvent::McpStatus { servers: external.skipped }] };
+        if !external.skipped.is_empty() {
+            pre_events.push(RunEvent::McpStatus { servers: external.skipped });
+        }
         let engine = self.clone();
         // Commit sau lượt chạy, trừ file chỉ để trên máy (`copy_files` của project code, như `.env`).
         let keep_out = if template.kind == TeamKind::Code { project.copy_files.clone() } else { Vec::new() };

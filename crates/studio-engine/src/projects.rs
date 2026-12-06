@@ -15,6 +15,10 @@ use toml_edit::{Array, DocumentMut, value};
 
 use crate::Engine;
 
+fn default_true() -> bool {
+    true
+}
+
 /// Trần thời gian cho `git clone`.
 const CLONE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
@@ -33,6 +37,8 @@ autonomy = 1
 setup_command = ""
 # File không nằm trong git (ví dụ .env), chép từ repo sang worktree của mỗi việc; không bao giờ được commit.
 copy_files = []
+# Nạp CLAUDE.md và AGENTS.md ở gốc repo vào prompt của mọi agent (chỉ là quy ước của repo; luật của KOOLA_Studio vẫn thắng).
+trust_repo_guidance = true
 # Team mẫu được gắn (tên file trong teams/). Team đầu tiên là team mặc định.
 teams = []
 "#;
@@ -53,6 +59,17 @@ pub struct ProjectView {
     pub project: ProjectDef,
     /// `work/<project>`: nơi team báo cáo ghi kết quả (tuyệt đối khi work_dir tuyệt đối).
     pub report_dir: String,
+    /// Số bài học reviewer đề xuất đang chờ người dùng duyệt (cho huy hiệu).
+    pub pending_lessons: u32,
+}
+
+/// File hướng dẫn (`CLAUDE.md`, `AGENTS.md`) có ở gốc repo.
+#[derive(Debug, Clone, Serialize)]
+pub struct GuidanceFile {
+    pub name: String,
+    pub chars: usize,
+    /// Dài hơn mức nạp tối đa nên chỉ nạp phần đầu.
+    pub truncated: bool,
 }
 
 /// Kết quả đọc một thư mục repo, để điền sẵn form thêm project.
@@ -78,6 +95,8 @@ pub struct RepoInspection {
     pub used_by: Option<String>,
     /// Tên các MCP server khai báo trong `<repo>/.mcp.json` (rỗng nếu không có), để gợi ý nhập khi thêm project.
     pub mcp_json_servers: Vec<String>,
+    /// `CLAUDE.md`/`AGENTS.md` ở gốc repo (theo thứ tự nạp), để người dùng quyết định có tin hướng dẫn của repo không.
+    pub guidance_files: Vec<GuidanceFile>,
     pub warnings: Vec<String>,
 }
 
@@ -98,6 +117,9 @@ pub struct ProjectInput {
     pub setup_command: Option<String>,
     #[serde(default)]
     pub copy_files: Vec<String>,
+    /// Nạp `CLAUDE.md`/`AGENTS.md` ở gốc repo vào prompt của agent. Thiếu = bật.
+    #[serde(default = "default_true")]
+    pub trust_repo_guidance: bool,
     pub autonomy: u8,
     /// Slug các team mẫu được gắn; phần tử đầu là team mặc định.
     #[serde(default)]
@@ -354,6 +376,7 @@ impl ProjectInput {
             doc["setup_command"] = value(clean(&self.setup_command));
             let files: Array = self.copy_files.iter().map(|f| f.trim()).filter(|f| !f.is_empty()).collect();
             doc["copy_files"] = value(files);
+            doc["trust_repo_guidance"] = value(self.trust_repo_guidance);
         }
     }
 }
@@ -384,7 +407,8 @@ impl Engine {
             .into_iter()
             .map(|project| {
                 let report_dir = path_text(&self.report_dir(&project.slug));
-                ProjectView { project, report_dir }
+                let pending_lessons = self.pending_lessons(&project.slug);
+                ProjectView { project, report_dir, pending_lessons }
             })
             .collect())
     }
@@ -457,6 +481,10 @@ impl Engine {
             local_files,
             used_by,
             mcp_json_servers: crate::mcp_servers::mcp_json_names(&root),
+            guidance_files: crate::lessons::guidance_info(&root)
+                .into_iter()
+                .map(|(name, chars, truncated)| GuidanceFile { name, chars, truncated })
+                .collect(),
             warnings,
         })
     }
@@ -547,7 +575,7 @@ impl Engine {
         self.write_project(&input.slug, &doc.to_string())
     }
 
-    /// Gỡ project khỏi app: chỉ xoá `projects/<slug>.toml`. Repo, nhánh, thư mục báo cáo và lịch sử chat vẫn giữ.
+    /// Gỡ project khỏi app: chỉ xoá `projects/<slug>.toml` và `<slug>.lessons.md`. Repo, nhánh, thư mục báo cáo và lịch sử chat vẫn giữ.
     pub async fn remove_project(self: &Arc<Self>, slug: &str) -> Result<()> {
         let file = self.project_file(slug);
         if !valid_slug(slug) || !file.is_file() {
@@ -579,6 +607,9 @@ impl Engine {
             let dir = &engine.cfg.projects_dir;
             let def = std::fs::read_to_string(&file).ok().and_then(|t| ProjectDef::parse(&slug, &t, dir.parent().unwrap_or(dir)).ok());
             std::fs::remove_file(&file).with_context(|| format!("xoá {}", file.display()))?;
+            if let Err(e) = engine.remove_lessons_file(&slug) {
+                tracing::warn!(project = %slug, "project đã gỡ nhưng chưa xoá được file bài học: {e:#}");
+            }
             if let Some(def) = def {
                 engine.delete_project_secrets(&def);
             }
@@ -694,6 +725,7 @@ mod tests {
             test_command: Some("pnpm test".into()),
             setup_command: None,
             copy_files: vec![".env".into(), " ".into()],
+            trust_repo_guidance: false,
             autonomy: 2,
             teams: teams.iter().map(|t| t.to_string()).collect(),
         }
@@ -714,6 +746,7 @@ mod tests {
         assert_eq!(def.setup_command, None);
         assert_eq!(def.copy_files, vec![".env"]);
         assert_eq!(def.autonomy, 2);
+        assert!(!def.trust_repo_guidance, "khoá trust_repo_guidance được ghi vào TOML");
         assert_eq!(def.teams, vec!["coding", "bao-cao"]);
         assert_eq!(def.default_team(), "coding");
     }

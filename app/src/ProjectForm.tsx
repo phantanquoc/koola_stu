@@ -7,6 +7,7 @@ import type { AddMode } from "./ProjectMenu";
 import { askConfirm } from "./confirm";
 import { UNSAVED_MSG, UNSAVED_OPTS } from "./defs";
 import { McpServers } from "./McpServers";
+import { Lessons } from "./Lessons";
 
 export type FormMode = AddMode | "edit";
 
@@ -17,6 +18,8 @@ type Props = {
   templates: TeamTemplate[];
   onClose: () => void;
   onSaved: (project: ProjectDef) => void;
+  /** Đọc lại danh sách project mà không đóng form (vd. sau khi duyệt bài học). */
+  onRefresh?: () => void;
   onRemoved: (slug: string) => void;
 };
 
@@ -43,7 +46,7 @@ const TITLES: Record<AddMode, string> = {
 
 const KIND_LABEL = { code: "code", report: "báo cáo" } as const;
 
-export function ProjectForm({ mode, project, templates, onClose, onSaved, onRemoved }: Props) {
+export function ProjectForm({ mode, project, templates, onClose, onSaved, onRefresh, onRemoved }: Props) {
   const editing = mode === "edit" && !!project;
   const repoless = mode === "norepo" || (editing && !project?.repo);
   const [path, setPath] = useState(project?.repo ?? "");
@@ -75,13 +78,18 @@ export function ProjectForm({ mode, project, templates, onClose, onSaved, onRemo
   const [importMcp, setImportMcp] = useState(true);
   // Project đã tạo nhưng bước lấy MCP báo lỗi: giữ form để người dùng đọc lỗi, project không bị huỷ.
   const [created, setCreated] = useState<{ def: ProjectDef; error: string } | null>(null);
+  // Tin CLAUDE.md/AGENTS.md của repo: thêm project thì bật cho mở/tạo, tắt cho clone (repo lạ); sửa thì giữ giá trị đang lưu.
+  const [trustGuidance, setTrustGuidance] = useState(project ? project.trust_repo_guidance : mode !== "clone");
   const mcpDirty = useRef(false);
+  const lessonsDirty = useRef(false);
   const mcpScope = useMemo(() => ({ kind: "project" as const, slug: project?.slug ?? "" }), [project?.slug]);
 
   const setMcpDirty = useCallback((d: boolean) => { mcpDirty.current = d; }, []);
+  const setLessonsDirty = useCallback((d: boolean) => { lessonsDirty.current = d; }, []);
+  const embeddedDirty = () => mcpDirty.current || lessonsDirty.current;
 
   async function closeForm() {
-    if (mcpDirty.current && !(await askConfirm(UNSAVED_MSG, UNSAVED_OPTS))) return;
+    if (embeddedDirty() && !(await askConfirm(UNSAVED_MSG, UNSAVED_OPTS))) return;
     onClose();
   }
 
@@ -165,7 +173,7 @@ export function ProjectForm({ mode, project, templates, onClose, onSaved, onRemo
   async function save() {
     if (blocked || invalid) return;
     // Sửa project: nếu editor MCP nhúng còn thay đổi chưa lưu thì hỏi trước, vì lưu project sẽ bỏ các thay đổi đó.
-    if (editing && mcpDirty.current && !(await askConfirm(UNSAVED_MSG, UNSAVED_OPTS))) return;
+    if (editing && embeddedDirty() && !(await askConfirm(UNSAVED_MSG, UNSAVED_OPTS))) return;
     setSaving(true);
     setError(null);
     const input: ProjectInput = {
@@ -178,6 +186,7 @@ export function ProjectForm({ mode, project, templates, onClose, onSaved, onRemo
       copy_files: repoless ? [] : Array.from(new Set([...files, ...extraFiles])),
       autonomy,
       teams: sel,
+      trust_repo_guidance: repoless ? project?.trust_repo_guidance ?? true : trustGuidance,
     };
     try {
       if (editing) {
@@ -211,7 +220,7 @@ export function ProjectForm({ mode, project, templates, onClose, onSaved, onRemo
   async function remove() {
     if (!project) return;
     const ok = await askConfirm(
-      `Gỡ project "${project.name}" khỏi app?\n\nChỉ xoá file projects/${project.slug}.toml. Repo, các nhánh studio/* và lịch sử chat vẫn giữ nguyên.`,
+      `Gỡ project "${project.name}" khỏi app?\n\nXoá file projects/${project.slug}.toml và projects/${project.slug}.lessons.md (bài học của project). Repo, các nhánh studio/* và lịch sử chat vẫn giữ nguyên.`,
       { okLabel: "Gỡ project", cancelLabel: "Thôi" },
     );
     if (!ok) return;
@@ -420,6 +429,23 @@ export function ProjectForm({ mode, project, templates, onClose, onSaved, onRemo
                   <input value={extra} placeholder="Thêm đường dẫn khác, cách nhau bằng dấu phẩy" onChange={(e) => setExtra(e.target.value)} />
                   <small>File không nằm trong git, như .env. Được chép vào worktree, không bao giờ được commit.</small>
                 </div>
+
+                <div className="field">
+                  <label className="check">
+                    <input type="checkbox" checked={trustGuidance} onChange={(e) => setTrustGuidance(e.target.checked)} aria-describedby="guidance-help" />
+                    Tin hướng dẫn của repo (CLAUDE.md, AGENTS.md)
+                  </label>
+                  <small id="guidance-help">Nội dung được đưa vào lời dặn của mọi vai; repo lạ có thể chứa lời dặn độc.</small>
+                  {info && (
+                    <small className="muted" role="status">
+                      {info.guidance_files.length === 0
+                        ? "Repo không có CLAUDE.md/AGENTS.md"
+                        : info.guidance_files
+                            .map((g) => `${g.name} · ${g.chars.toLocaleString("vi-VN")} ký tự${g.truncated ? " (chỉ nạp 8.000 ký tự đầu)" : ""}`)
+                            .join("; ")}
+                    </small>
+                  )}
+                </div>
               </>
             )}
 
@@ -472,6 +498,13 @@ export function ProjectForm({ mode, project, templates, onClose, onSaved, onRemo
           <section className="field" aria-label="MCP của project">
             <span>MCP</span>
             <McpServers scope={mcpScope} hasRepo={!!project.repo} onDirty={setMcpDirty} />
+          </section>
+        )}
+
+        {editing && project && (
+          <section className="field" aria-label="Bài học của project">
+            <span>Bài học</span>
+            <Lessons slug={project.slug} onDirty={setLessonsDirty} onChanged={onRefresh} />
           </section>
         )}
 

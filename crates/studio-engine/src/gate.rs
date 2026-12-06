@@ -4,6 +4,7 @@
 //! test và review gần nhất đều tốt VÀ áp dụng đúng bản code hiện tại: sửa code sau đó là kết luận cũ hết hiệu lực.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
@@ -238,7 +239,7 @@ impl Engine {
 
     /// Tool `report_test_result` (kind = "test") và `report_review` (kind = "review").
     /// Trả về lời xác nhận cho agent.
-    pub(crate) async fn record_verdict(&self, caller: &Caller, kind: &str, args: &Value) -> Result<String> {
+    pub(crate) async fn record_verdict(self: &Arc<Self>, caller: &Caller, kind: &str, args: &Value) -> Result<String> {
         let name = text_arg(args, "workspace")?;
         let passed = bool_arg(args, if kind == "test" { "passed" } else { "approved" })?;
         let summary = text_arg(args, "summary")?;
@@ -311,6 +312,20 @@ impl Engine {
         .bind(&tree)
         .execute(&self.pool)
         .await?;
+        // Bài học reviewer đề xuất (không chặn merge): vào mục "Chờ duyệt" của project, chờ người dùng duyệt. Lỗi ở đây không làm mất kết luận.
+        let lessons: Vec<String> = match args.get("lessons") {
+            Some(Value::Array(a)) if kind == "review" => a.iter().filter_map(|v| v.as_str().map(String::from)).collect(),
+            _ => Vec::new(),
+        };
+        if !lessons.is_empty() {
+            let today: String = sqlx::query_scalar("SELECT date('now', 'localtime')").fetch_one(&self.pool).await.unwrap_or_default();
+            let (engine, team, source) = (self.clone(), caller.team.clone(), format!("{name}, {today}"));
+            match tokio::task::spawn_blocking(move || engine.lessons_propose(&team, &lessons, &source)).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => tracing::warn!("không ghi được bài học đề xuất: {e:#}"),
+                Err(e) => tracing::warn!("luồng ghi bài học bị lỗi: {e}"),
+            }
+        }
         // Giao diện hiển thị cổng cạnh việc: báo để nó tải lại.
         sqlx::query("UPDATE workspaces SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?")
             .bind(&ws.id)

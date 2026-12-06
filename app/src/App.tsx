@@ -104,6 +104,7 @@ export function App() {
     // Chờ hộp thoại gỡ khỏi DOM rồi mới trả focus.
     setTimeout(() => { if (el?.isConnected) el.focus(); }, 0);
   }
+  const projectsTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const refreshRuns = () => api.runs().then(setRuns).catch(() => {});
   const refreshWorkspaces = () => api.workspaces(teamRef.current || undefined).then(setWorkspaces).catch(() => {});
 
@@ -127,6 +128,11 @@ export function App() {
         setTimeout(refreshRuns, 300);
         // `running` của việc suy ra từ các lượt chạy: làm mới khi lượt đổi trạng thái.
         setTimeout(refreshWorkspaces, 300);
+        // Reviewer có thể vừa đề xuất bài học: đọc lại project để số "chờ duyệt" đúng (gộp loạt lượt con thành một lần đọc).
+        if (ev.status !== "running" && ev.team === teamRef.current) {
+          if (projectsTimer.current) clearTimeout(projectsTimer.current);
+          projectsTimer.current = setTimeout(() => { projectsTimer.current = null; void refreshProjects(); }, 1000);
+        }
         return;
       }
       const run = ev as RunEvent;
@@ -139,6 +145,7 @@ export function App() {
     });
     return () => {
       unlisten.then((f) => f());
+      if (projectsTimer.current) clearTimeout(projectsTimer.current);
     };
   }, []);
 
@@ -501,6 +508,7 @@ export function App() {
           project={projectForm === "edit" ? project ?? undefined : undefined}
           templates={templates}
           onClose={() => setProjectForm(null)}
+          onRefresh={() => { void refreshProjects(); }}
           onSaved={(p) => {
             setProjectForm(null);
             refreshProjects(p.slug);

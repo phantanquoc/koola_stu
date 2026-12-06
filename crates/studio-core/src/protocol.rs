@@ -203,6 +203,8 @@ pub enum RunEvent {
     },
     /// Trạng thái các MCP server ngoài (runner gửi sau khi SDK khởi tạo, hoặc để trả lời `McpProbeRequest`). Không kết thúc lượt chạy.
     McpStatus { servers: Vec<McpServerState> },
+    /// Thông báo của engine cho người dùng (ví dụ file hướng dẫn của repo bị cắt bớt). Không kết thúc lượt chạy.
+    Notice { message: String },
 }
 
 impl RunEvent {

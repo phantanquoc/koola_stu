@@ -1,0 +1,18 @@
+# Luon checkout file text voi LF (ke ca tren Windows co core.autocrlf=true).
+# Ly do: migrations/*.sql duoc nhung vao binary qua sqlx::migrate! kem checksum;
+# neu bi doi thanh CRLF thi checksum doi va app tu choi DB hien co.
+* text=auto eol=lf
+*.sql text eol=lf
+
+# File nhi phan
+*.png binary
+*.ico binary
+*.icns binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.woff binary
+*.woff2 binary
+*.exe binary
+*.dll binary

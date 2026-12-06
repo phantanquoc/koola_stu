@@ -4,6 +4,11 @@
 //
 // Claude Code (claude.exe của Agent SDK) KHÔNG nằm trong file này; app chỉ đường tới nó
 // qua biến STUDIO_CLAUDE_EXE.
+//
+// Phiên bản claude.exe: SDK 0.3.x đưa `mcpServers` cho Claude Code qua `initialize` (stdin, mặc định của SDK), cần Claude Code >= 2.1.326.
+// Bản kèm app (tauri.with-claude.conf.json) là claude.exe lấy từ chính gói SDK này nên luôn đạt. Bản nhẹ để người dùng tự đặt
+// STUDIO_CLAUDE_EXE có thể cũ hơn: phía Rust kiểm bản claude.exe >= 2.1.326 trước khi chạy runner và báo "cập nhật Claude Code"
+// nếu không đạt, nên runner không đọc phiên bản và không có đường dự phòng `--mcp-config`.
 
 import { execFileSync } from "node:child_process";
 import { copyFileSync, mkdirSync, writeFileSync, statSync } from "node:fs";

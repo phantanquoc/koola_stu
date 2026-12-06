@@ -1,10 +1,12 @@
 // Thêm hoặc sửa project: mở/clone/tạo repo hoặc không có repo, chọn team gắn vào, app tự đọc nhánh,
 // công nghệ, lệnh test/setup và file .env; người dùng sửa lại rồi lưu thành projects/<mã>.toml.
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { api, type ProjectDef, type ProjectInput, type ProjectView, type RepoInspection, type TeamTemplate } from "./api";
 import type { AddMode } from "./ProjectMenu";
 import { askConfirm } from "./confirm";
+import { UNSAVED_MSG, UNSAVED_OPTS } from "./defs";
+import { McpServers } from "./McpServers";
 
 export type FormMode = AddMode | "edit";
 
@@ -69,6 +71,19 @@ export function ProjectForm({ mode, project, templates, onClose, onSaved, onRemo
   });
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  // Thêm project: lấy server từ .mcp.json của repo sau khi tạo (mặc định bật).
+  const [importMcp, setImportMcp] = useState(true);
+  // Project đã tạo nhưng bước lấy MCP báo lỗi: giữ form để người dùng đọc lỗi, project không bị huỷ.
+  const [created, setCreated] = useState<{ def: ProjectDef; error: string } | null>(null);
+  const mcpDirty = useRef(false);
+  const mcpScope = useMemo(() => ({ kind: "project" as const, slug: project?.slug ?? "" }), [project?.slug]);
+
+  const setMcpDirty = useCallback((d: boolean) => { mcpDirty.current = d; }, []);
+
+  async function closeForm() {
+    if (mcpDirty.current && !(await askConfirm(UNSAVED_MSG, UNSAVED_OPTS))) return;
+    onClose();
+  }
 
   // Sửa project: đọc repo để có danh sách nhánh và file .env, giữ nguyên giá trị đang lưu.
   useEffect(() => {
@@ -149,6 +164,8 @@ export function ProjectForm({ mode, project, templates, onClose, onSaved, onRemo
 
   async function save() {
     if (blocked || invalid) return;
+    // Sửa project: nếu editor MCP nhúng còn thay đổi chưa lưu thì hỏi trước, vì lưu project sẽ bỏ các thay đổi đó.
+    if (editing && mcpDirty.current && !(await askConfirm(UNSAVED_MSG, UNSAVED_OPTS))) return;
     setSaving(true);
     setError(null);
     const input: ProjectInput = {
@@ -163,7 +180,27 @@ export function ProjectForm({ mode, project, templates, onClose, onSaved, onRemo
       teams: sel,
     };
     try {
-      onSaved(editing ? await api.updateProject(input) : await api.createProject(input));
+      if (editing) {
+        onSaved(await api.updateProject(input));
+        return;
+      }
+      const def = await api.createProject(input);
+      const names = info?.mcp_json_servers ?? [];
+      if (importMcp && names.length > 0) {
+        let problem: string | null = null;
+        try {
+          const res = await api.mcpImport({ kind: "project", slug: def.slug }, "mcp-json", names);
+          const bad = res.filter((r) => r.outcome === "skipped");
+          if (bad.length > 0) problem = bad.map((r) => `${r.name}: ${r.reason ?? "bị bỏ qua"}`).join("; ");
+        } catch (e) {
+          problem = String(e);
+        }
+        if (problem) {
+          setCreated({ def, error: problem });
+          return;
+        }
+      }
+      onSaved(def);
     } catch (e) {
       setError(String(e));
     } finally {
@@ -214,7 +251,7 @@ export function ProjectForm({ mode, project, templates, onClose, onSaved, onRemo
   const ordered = sel.map((s) => templates.find((t) => t.slug === s) ?? ({ slug: s, name: s, lead: "", members: [], kind: "code", max_review_rounds: 0 } as TeamTemplate));
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
+    <div className="modal-backdrop" onClick={created ? undefined : closeForm}>
       <div className="modal project-form" onClick={(e) => e.stopPropagation()}>
         <h2>{editing ? `Sửa project ${project?.name}` : TITLES[mode as AddMode]}</h2>
         <p className="muted">{intro}</p>
@@ -297,7 +334,16 @@ export function ProjectForm({ mode, project, templates, onClose, onSaved, onRemo
         {info && (
           <div className="repo-facts">
             {info.stack.length > 0 && <span>Nhận ra: {info.stack.map((s) => <span key={s} className="badge">{s}</span>)}</span>}
-            {!editing && info.used_by && <p className="error">Repo này đã có project '{info.used_by}'. Chọn project đó trong danh sách thay vì thêm lại.</p>}
+            {!editing && info.mcp_json_servers.length > 0 && (
+              <div>
+                <span>Repo có .mcp.json: {info.mcp_json_servers.join(", ")}</span>
+                <label className="check">
+                  <input type="checkbox" checked={importMcp} onChange={(e) => setImportMcp(e.target.checked)} />
+                  Lấy các server này sau khi tạo project
+                </label>
+              </div>
+            )}
+            {!editing && info.used_by &&<p className="error">Repo này đã có project '{info.used_by}'. Chọn project đó trong danh sách thay vì thêm lại.</p>}
             {!editing && info.warnings.map((w) => <p key={w} className="warn">{w}</p>)}
             {branchWarning && <p className="warn">{branchWarning}</p>}
           </div>
@@ -422,16 +468,35 @@ export function ProjectForm({ mode, project, templates, onClose, onSaved, onRemo
           </>
         )}
 
-        {error && <p className="error">{error}</p>}
+        {editing && project && (
+          <section className="field" aria-label="MCP của project">
+            <span>MCP</span>
+            <McpServers scope={mcpScope} hasRepo={!!project.repo} onDirty={setMcpDirty} />
+          </section>
+        )}
+
+        {error && <p className="error" role="alert">{error}</p>}
         {!error && showFields && invalid && <p className="muted">{invalid}</p>}
-        <div className="row">
-          {editing && <button type="button" className="stop" onClick={remove}>Gỡ project</button>}
-          <span style={{ flex: 1 }} />
-          <button type="button" onClick={onClose} disabled={working}>Huỷ</button>
-          <button type="button" className="primary" onClick={save} disabled={saving || working || blocked || !!invalid || !showFields}>
-            {saving ? "Đang lưu…" : editing ? "Lưu" : "Thêm project"}
-          </button>
-        </div>
+        {created && (
+          <div role="alert">
+            <p className="error">Đã tạo project "{created.def.name}", nhưng lấy server từ .mcp.json chưa trọn vẹn: {created.error}</p>
+            <p className="muted">Project không bị huỷ. Bạn thử lại ở Sửa project &gt; MCP &gt; Lấy từ .mcp.json.</p>
+            <div className="row">
+              <span style={{ flex: 1 }} />
+              <button type="button" className="primary" autoFocus onClick={() => onSaved(created.def)}>Đóng</button>
+            </div>
+          </div>
+        )}
+        {!created && (
+          <div className="row">
+            {editing && <button type="button" className="stop" onClick={remove}>Gỡ project</button>}
+            <span style={{ flex: 1 }} />
+            <button type="button" onClick={closeForm} disabled={working}>Huỷ</button>
+            <button type="button" className="primary" onClick={save} disabled={saving || working || blocked || !!invalid || !showFields}>
+              {saving ? "Đang lưu…" : editing ? "Lưu" : "Thêm project"}
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );

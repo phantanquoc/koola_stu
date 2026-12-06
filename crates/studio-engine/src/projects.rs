@@ -4,6 +4,7 @@
 //! Team là mẫu dùng chung ở `teams/<slug>.toml`; project chỉ gắn team vào (team đầu là mặc định).
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -75,6 +76,8 @@ pub struct RepoInspection {
     pub local_files: Vec<String>,
     /// Project khác đã dùng repo này.
     pub used_by: Option<String>,
+    /// Tên các MCP server khai báo trong `<repo>/.mcp.json` (rỗng nếu không có), để gợi ý nhập khi thêm project.
+    pub mcp_json_servers: Vec<String>,
     pub warnings: Vec<String>,
 }
 
@@ -302,7 +305,7 @@ fn valid_slug(slug: &str) -> bool {
 }
 
 /// So hai đường dẫn thư mục sau khi chuẩn hoá (Windows không phân biệt hoa thường).
-fn same_dir(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_dir(a: &Path, b: &Path) -> bool {
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
         (Ok(a), Ok(b)) => a == b,
         _ => {
@@ -370,7 +373,7 @@ fn repo_dest(parent_dir: &str, folder: &str) -> Result<PathBuf> {
 }
 
 impl Engine {
-    fn project_file(&self, slug: &str) -> PathBuf {
+    pub(crate) fn project_file(&self, slug: &str) -> PathBuf {
         self.cfg.projects_dir.join(format!("{slug}.toml"))
     }
 
@@ -453,6 +456,7 @@ impl Engine {
             setup_command: detected.setup,
             local_files,
             used_by,
+            mcp_json_servers: crate::mcp_servers::mcp_json_names(&root),
             warnings,
         })
     }
@@ -534,6 +538,9 @@ impl Engine {
                 bail!("repo không có nhánh '{}'", input.base_branch.trim());
             }
         }
+        // Đọc-sửa-ghi file project dưới khoá sửa MCP: việc sửa phần `mcp`/`mcp_off` cũng ghi file này nên không được chạy chen.
+        // Khoá chỉ giữ ở đoạn đồng bộ này (không giữ qua await).
+        let _g = self.edit_lock();
         let text = std::fs::read_to_string(&file).with_context(|| format!("đọc {}", file.display()))?;
         let mut doc: DocumentMut = text.parse().with_context(|| format!("{} không phải TOML hợp lệ", file.display()))?;
         input.apply(&mut doc, current.repo.is_some());
@@ -541,7 +548,7 @@ impl Engine {
     }
 
     /// Gỡ project khỏi app: chỉ xoá `projects/<slug>.toml`. Repo, nhánh, thư mục báo cáo và lịch sử chat vẫn giữ.
-    pub async fn remove_project(&self, slug: &str) -> Result<()> {
+    pub async fn remove_project(self: &Arc<Self>, slug: &str) -> Result<()> {
         let file = self.project_file(slug);
         if !valid_slug(slug) || !file.is_file() {
             bail!("không có project '{slug}'");
@@ -560,12 +567,28 @@ impl Engine {
         if running > 0 {
             bail!("project đang có {running} lượt chạy; dừng hoặc chờ xong rồi gỡ");
         }
-        std::fs::remove_file(&file).with_context(|| format!("xoá {}", file.display()))?;
-        Ok(())
+        // Đọc file -> xoá file -> xoá bí mật là một khối dưới khoá sửa MCP, để việc sửa MCP của project này không chạy chen
+        // (sẽ ghi lại file vừa xoá hoặc tạo lại bí mật mồ côi). Khối này đọc/ghi file và keyring (I/O chặn) nên chạy trên
+        // luồng chặn, và khoá std không bao giờ nằm qua một điểm await.
+        let engine = self.clone();
+        let slug = slug.to_string();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let _g = engine.edit_lock();
+            let file = engine.project_file(&slug);
+            // Đọc danh sách server trước khi xoá file để biết bí mật nào cần dọn.
+            let dir = &engine.cfg.projects_dir;
+            let def = std::fs::read_to_string(&file).ok().and_then(|t| ProjectDef::parse(&slug, &t, dir.parent().unwrap_or(dir)).ok());
+            std::fs::remove_file(&file).with_context(|| format!("xoá {}", file.display()))?;
+            if let Some(def) = def {
+                engine.delete_project_secrets(&def);
+            }
+            Ok(())
+        })
+        .await
+        .context("luồng gỡ project bị lỗi")?
     }
-
     /// Kiểm nội dung bằng chính bộ đọc project và team mẫu, rồi ghi qua file tạm để không để lại file dở.
-    fn write_project(&self, slug: &str, text: &str) -> Result<ProjectDef> {
+    pub(crate) fn write_project(&self, slug: &str, text: &str) -> Result<ProjectDef> {
         let dir = &self.cfg.projects_dir;
         let def = ProjectDef::parse(slug, text, dir.parent().unwrap_or(dir))?;
         def.check_teams(&self.team_templates()?)?;

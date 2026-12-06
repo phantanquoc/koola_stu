@@ -6,12 +6,12 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use serde::Serialize;
-use studio_core::ProjectDef;
+use serde::{Deserialize, Serialize};
+use studio_core::{McpServerState, McpSource, ProjectDef};
 use studio_engine::{
     AgentInput, AgentView, DirectChanges, SaveAgentResult, SaveTeamResult, TeamInput, TeamView, ConversationDetail, ConversationRow, DirListing, Engine, EngineConfig, FileContent, FileDiff, FileRoot, FileRootRef, FileStat, FileStatus,
     MergeCheck, ProjectInput, ProjectView, RepoInspection, ResumeStarted, RunDetail, RunRow, RuntimeSettings, StartRun, StartedRun,
-    SyncResult, TreeStatus, WorkspaceDiff, WorkspaceView,
+    SyncResult, TreeStatus, WorkspaceDiff, WorkspaceView, ImportCandidate, ImportGroup, ImportResult, KeyringSecretStore, McpScope, McpServerInput, McpServerItem, SaveMcpResult,
 };
 use tauri::{Emitter, Manager};
 
@@ -376,6 +376,99 @@ async fn cancel_run(state: tauri::State<'_, AppState>, id: String) -> Result<usi
     state.0.cancel_run(&id).await.map_err(anyhow_err)
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// MCP server ngoài
+
+/// Tầng MCP từ giao diện: `{ "kind": "shared" }` hoặc `{ "kind": "project", "slug": "..." }`.
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum ScopeArg {
+    Shared,
+    Project { slug: String },
+}
+
+impl From<ScopeArg> for McpScope {
+    fn from(s: ScopeArg) -> Self {
+        match s {
+            ScopeArg::Shared => McpScope::Shared,
+            ScopeArg::Project { slug } => McpScope::Project(slug),
+        }
+    }
+}
+
+/// Chạy việc đồng bộ của engine (đọc/ghi file, keyring) trên luồng chặn để không làm đứng luồng giao diện.
+async fn blocking<T: Send + 'static>(
+    state: &tauri::State<'_, AppState>,
+    f: impl FnOnce(&Engine) -> anyhow::Result<T> + Send + 'static,
+) -> Result<T, String> {
+    let engine = state.0.clone();
+    tauri::async_runtime::spawn_blocking(move || f(&engine)).await.map_err(err)?.map_err(anyhow_err)
+}
+
+#[tauri::command]
+async fn mcp_list(state: tauri::State<'_, AppState>, scope: ScopeArg) -> Result<Vec<McpServerItem>, String> {
+    blocking(&state, move |e| e.list_mcp_servers(&scope.into())).await
+}
+
+#[tauri::command]
+async fn mcp_save(state: tauri::State<'_, AppState>, scope: ScopeArg, input: McpServerInput) -> Result<SaveMcpResult, String> {
+    blocking(&state, move |e| e.save_mcp_server(&scope.into(), input)).await
+}
+
+/// Trả về cảnh báo (ví dụ project không cập nhật được `mcp_off`).
+#[tauri::command]
+async fn mcp_delete(state: tauri::State<'_, AppState>, scope: ScopeArg, name: String) -> Result<Vec<String>, String> {
+    blocking(&state, move |e| e.delete_mcp_server(&scope.into(), &name)).await
+}
+
+/// Đặt danh sách MCP server dùng chung mà project tắt; trả về danh sách đã lưu.
+#[tauri::command]
+async fn mcp_set_off(state: tauri::State<'_, AppState>, slug: String, names: Vec<String>) -> Result<Vec<String>, String> {
+    blocking(&state, move |e| e.set_mcp_off(&slug, &names)).await
+}
+
+#[tauri::command]
+async fn mcp_import_candidates(state: tauri::State<'_, AppState>, scope: ScopeArg) -> Result<Vec<ImportGroup>, String> {
+    blocking(&state, move |e| e.import_candidates(&scope.into())).await
+}
+
+#[tauri::command]
+async fn mcp_import(state: tauri::State<'_, AppState>, scope: ScopeArg, source: McpSource, names: Vec<String>) -> Result<Vec<ImportResult>, String> {
+    blocking(&state, move |e| e.import_mcp(&scope.into(), source, &names)).await
+}
+
+#[tauri::command]
+async fn mcp_reimport(state: tauri::State<'_, AppState>, scope: ScopeArg) -> Result<Vec<ImportResult>, String> {
+    blocking(&state, move |e| e.reimport_mcp(&scope.into())).await
+}
+
+#[tauri::command]
+async fn mcp_parse_paste(
+    state: tauri::State<'_, AppState>,
+    scope: ScopeArg,
+    text: String,
+    name: Option<String>,
+) -> Result<Vec<ImportCandidate>, String> {
+    blocking(&state, move |e| e.parse_paste(&scope.into(), &text, name.as_deref())).await
+}
+
+#[tauri::command]
+async fn mcp_add_from_paste(
+    state: tauri::State<'_, AppState>,
+    scope: ScopeArg,
+    text: String,
+    name: Option<String>,
+    names: Vec<String>,
+) -> Result<Vec<ImportResult>, String> {
+    blocking(&state, move |e| e.add_from_paste(&scope.into(), &text, name.as_deref(), &names)).await
+}
+
+/// Kiểm kết nối theo nội dung form (chưa cần lưu). Mất tới ~45 giây.
+#[tauri::command]
+async fn mcp_probe(state: tauri::State<'_, AppState>, scope: ScopeArg, input: McpServerInput) -> Result<McpServerState, String> {
+    state.0.probe_mcp_server(&scope.into(), input).await.map_err(anyhow_err)
+}
+
 /// Thư mục mặc định khi chạy dev từ repo. Bản phát hành sẽ đóng gói `agents/` và runner
 /// làm resource/sidecar; hiện có thể ghi đè bằng biến môi trường.
 fn repo_path(rel: &str) -> PathBuf {
@@ -470,6 +563,7 @@ fn main() {
                 }
             });
             let engine = tauri::async_runtime::block_on(Engine::open(cfg, sink))?;
+            engine.set_secret_store(Arc::new(KeyringSecretStore));
             app.manage(AppState(engine));
             Ok(())
         })
@@ -522,7 +616,17 @@ fn main() {
             stat_file,
             read_file,
             file_diff,
-            reveal_file
+            reveal_file,
+            mcp_list,
+            mcp_save,
+            mcp_delete,
+            mcp_set_off,
+            mcp_import_candidates,
+            mcp_import,
+            mcp_reimport,
+            mcp_parse_paste,
+            mcp_add_from_paste,
+            mcp_probe
         ])
         .run(tauri::generate_context!())
         .expect("không khởi động được KOOLA_Studio");

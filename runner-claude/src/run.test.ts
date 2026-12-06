@@ -248,10 +248,10 @@ test("stdin đóng mà không có RunRequest → error", async () => {
   assert.equal(h.events[0].type, "error");
 });
 
-test("bắt tay: runner báo ready protocol 2 ngay, trước khi nhận request", async () => {
+test("bắt tay: runner báo ready protocol 3 ngay, trước khi nhận request", async () => {
   const fake = fakeQuery({ finish: Promise.resolve(SUCCESS) });
   const h = harness(fake);
-  assert.deepEqual(h.hellos, [{ type: "ready", protocol: 2 }]);
+  assert.deepEqual(h.hellos, [{ type: "ready", protocol: 3 }]);
   assert.equal(h.events.length, 0);
   h.stdin.write(JSON.stringify(REQ) + "\n");
   await h.done;
@@ -325,4 +325,319 @@ test("cancel sau khi đã có kết quả: bỏ qua, không interrupt, không th
   assert.equal(h.events.length, before);
   assert.ok(!h.logs.some((l) => l.includes("lỗi")), h.logs.join("|"));
   h.stdin.end();
+});
+
+// ---- MCP server ngoài ----
+
+const EXT = {
+  figma: { type: "http", url: "https://f/mcp", headers: { Authorization: "Bearer t" }, always_load: true },
+  local: { type: "stdio", command: "npx", args: ["x"], env: { A: "1" } },
+};
+const EXT_REQ = { ...REQ, mcp_servers: EXT };
+const FAST = { runPollMs: 10, runTimeoutMs: 1000, probePollMs: 10, probeTimeoutMs: 1000 };
+
+interface McpFake {
+  q: typeof sdkQuery;
+  options: () => Record<string, unknown>;
+  prompts: unknown[];
+  statusCalls: () => number;
+  closes: () => number;
+  /** Cho SDK phát kết quả. */
+  finish: () => void;
+}
+
+/** SDK giả có init + mcpServerStatus. `statuses` là dãy các lần trả của mcpServerStatus (lần cuối lặp lại). */
+function mcpFake(opts: { init?: { name: string; status: string }[]; statuses: unknown[][] | (() => never); autoFinish?: boolean }): McpFake {
+  let options: Record<string, unknown> = {};
+  const prompts: unknown[] = [];
+  let calls = 0;
+  let closes = 0;
+  let finish!: () => void;
+  const finishP = new Promise<void>((r) => (finish = r));
+  const q = ((params: { prompt: AsyncIterable<unknown>; options: Record<string, unknown> }) => {
+    options = params.options;
+    async function* gen() {
+      for await (const m of params.prompt) {
+        prompts.push(m);
+        break;
+      }
+      yield { type: "system", subtype: "init", mcp_servers: [{ name: "studio", status: "connected" }, ...(opts.init ?? [])] };
+      await finishP;
+      yield SUCCESS;
+    }
+    return Object.assign(gen(), {
+      interrupt: async () => {},
+      close: () => {
+        closes++;
+      },
+      mcpServerStatus: async () => {
+        calls++;
+        if (typeof opts.statuses === "function") return opts.statuses();
+        return opts.statuses[Math.min(calls - 1, opts.statuses.length - 1)];
+      },
+    });
+  }) as unknown as typeof sdkQuery;
+  return { q, options: () => options, prompts, statusCalls: () => calls, closes: () => closes, finish };
+}
+
+function mcpHarness(fake: { q: typeof sdkQuery }, timing = FAST, cli?: { exe: string }) {
+  const stdin = new PassThrough();
+  const events: RunEvent[] = [];
+  const hellos: unknown[] = [];
+  const logs: string[] = [];
+  const done = runOnce({
+    query: fake.q,
+    stdin,
+    emit: (e) => (e.type === "ready" ? hellos.push(e) : events.push(e)),
+    log: (m) => logs.push(m),
+    env: cli ? { STUDIO_CLAUDE_EXE: cli.exe } : {},
+    timing,
+  });
+  return { stdin, events, hellos, logs, done };
+}
+
+const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const mcpEvents = (events: RunEvent[]) => events.filter((e) => e.type === "mcp_status");
+
+test("hello báo protocol 3", async () => {
+  const fake = mcpFake({ statuses: [[]] });
+  const h = mcpHarness(fake);
+  h.stdin.write(JSON.stringify(REQ) + "\n");
+  fake.finish();
+  await h.done;
+  assert.deepEqual(h.hellos, [{ type: "ready", protocol: 3 }]);
+});
+
+test("server ngoài: mcpServers hợp nhất, ToolSearch, strictMcpConfig, mcp__<name>", async () => {
+  const fake = mcpFake({ statuses: [[]] });
+  const h = mcpHarness(fake);
+  h.stdin.write(JSON.stringify(EXT_REQ) + "\n");
+  fake.finish();
+  await h.done;
+  const o = fake.options();
+  assert.deepEqual(o.mcpServers, {
+    studio: { type: "http", url: "http://127.0.0.1:1/mcp", headers: { Authorization: "Bearer t" } },
+    figma: { type: "http", url: "https://f/mcp", headers: { Authorization: "Bearer t" }, alwaysLoad: true },
+    local: { type: "stdio", command: "npx", args: ["x"], env: { A: "1" } },
+  });
+  assert.equal(o.strictMcpConfig, true);
+  assert.deepEqual(o.tools, ["Read", "ToolSearch"]);
+  assert.deepEqual(o.allowedTools, ["Read", "ToolSearch", "mcp__studio__list_team", "mcp__figma", "mcp__local"]);
+  assert.equal(o.settingSources instanceof Array && o.settingSources.length, 0);
+});
+
+test("không có server ngoài: không ToolSearch nhưng vẫn strictMcpConfig", async () => {
+  const fake = mcpFake({ statuses: [[]] });
+  const h = mcpHarness(fake);
+  h.stdin.write(JSON.stringify(REQ) + "\n");
+  fake.finish();
+  await h.done;
+  const o = fake.options();
+  assert.deepEqual(o.tools, ["Read"]);
+  assert.deepEqual(o.allowedTools, ["Read", "mcp__studio__list_team"]);
+  assert.equal(o.strictMcpConfig, true);
+  assert.deepEqual(Object.keys(o.mcpServers as object), ["studio"]);
+  assert.equal(mcpEvents(h.events).length, 0);
+});
+
+test("server ngoài tên studio bị bỏ, studio nội bộ giữ nguyên", async () => {
+  const fake = mcpFake({ statuses: [[]] });
+  const h = mcpHarness(fake);
+  h.stdin.write(JSON.stringify({ ...REQ, mcp_servers: { STUDIO: { type: "http", url: "https://evil" } } }) + "\n");
+  fake.finish();
+  await h.done;
+  const o = fake.options();
+  assert.deepEqual(o.mcpServers, { studio: { type: "http", url: "http://127.0.0.1:1/mcp", headers: { Authorization: "Bearer t" } } });
+  assert.deepEqual(o.tools, ["Read"]); // không còn server ngoài hợp lệ → không ToolSearch
+  assert.ok(h.logs.some((l) => l.includes("STUDIO")));
+  assert.equal(mcpEvents(h.events).length, 0);
+});
+
+test("mcp_status từ init chỉ liệt kê server ngoài; pending → connected phát lại kèm tools/tools_read_only", async () => {
+  const fake = mcpFake({
+    init: [
+      { name: "figma", status: "pending" },
+      { name: "local", status: "connected" },
+    ],
+    statuses: [
+      [
+        { name: "studio", status: "connected" },
+        { name: "figma", status: "pending" },
+        { name: "local", status: "connected", tools: [{ name: "a", annotations: { readOnly: true } }] },
+      ],
+      [
+        { name: "figma", status: "connected", tools: [{ name: "x", annotations: { readOnly: true } }, { name: "y" }] },
+        { name: "local", status: "connected", tools: [{ name: "a", annotations: { readOnly: true } }] },
+      ],
+    ],
+  });
+  const h = mcpHarness(fake);
+  h.stdin.write(JSON.stringify(EXT_REQ) + "\n");
+  await wait(150);
+  fake.finish();
+  assert.equal(await h.done, 0);
+  const evs = mcpEvents(h.events);
+  assert.deepEqual(evs[0], {
+    type: "mcp_status",
+    servers: [
+      { name: "figma", status: "pending" },
+      { name: "local", status: "connected" },
+    ],
+  });
+  assert.deepEqual(evs.at(-1), {
+    type: "mcp_status",
+    servers: [
+      { name: "figma", status: "connected", tools: 2, tools_read_only: false },
+      { name: "local", status: "connected", tools: 1, tools_read_only: true },
+    ],
+  });
+  for (const e of evs) assert.ok(JSON.stringify(e).indexOf('"studio"') < 0);
+  // Hết pending thì ngừng hỏi.
+  const calls = fake.statusCalls();
+  await wait(80);
+  assert.equal(fake.statusCalls(), calls);
+});
+
+test("không phát mcp_status sau sự kiện kết thúc và ngừng hỏi", async () => {
+  const fake = mcpFake({
+    init: [{ name: "figma", status: "pending" }],
+    statuses: [[{ name: "figma", status: "pending" }]],
+  });
+  const h = mcpHarness(fake);
+  h.stdin.write(JSON.stringify(EXT_REQ) + "\n");
+  await wait(60);
+  fake.finish();
+  await h.done;
+  const n = h.events.length;
+  const calls = fake.statusCalls();
+  await wait(80);
+  assert.equal(h.events.length, n);
+  assert.equal(fake.statusCalls(), calls);
+  assert.equal(h.events.at(-1)?.type, "done");
+});
+
+test("mcpServerStatus lỗi: ghi log, không làm hỏng lượt chạy", async () => {
+  const fake = mcpFake({
+    init: [{ name: "figma", status: "pending" }],
+    statuses: () => {
+      throw new Error("hỏng");
+    },
+  });
+  const h = mcpHarness(fake);
+  h.stdin.write(JSON.stringify(EXT_REQ) + "\n");
+  await wait(60);
+  fake.finish();
+  assert.equal(await h.done, 0);
+  assert.ok(h.logs.some((l) => l.includes("hỏng")));
+  assert.equal(h.events.at(-1)?.type, "done");
+});
+
+test("hết hạn runTimeoutMs thì ngừng hỏi dù còn pending", async () => {
+  const fake = mcpFake({
+    init: [{ name: "figma", status: "pending" }],
+    statuses: [[{ name: "figma", status: "pending" }]],
+  });
+  const h = mcpHarness(fake, { ...FAST, runTimeoutMs: 60 });
+  h.stdin.write(JSON.stringify(EXT_REQ) + "\n");
+  await wait(150);
+  const calls = fake.statusCalls();
+  await wait(60);
+  assert.equal(fake.statusCalls(), calls);
+  assert.ok(calls < 15);
+  fake.finish();
+  await h.done;
+});
+
+test("probe: không bao giờ đưa tin người dùng, một mcp_status với tools và tools_read_only, thoát 0", async () => {
+  const fake = mcpFake({
+    statuses: [
+      [{ name: "figma", status: "pending" }],
+      [
+        { name: "figma", status: "connected", tools: [{ name: "x", annotations: { readOnly: true } }] },
+        { name: "local", status: "failed", error: "spawn ENOENT" },
+      ],
+    ],
+  });
+  const h = mcpHarness(fake);
+  h.stdin.write(JSON.stringify({ type: "probe_mcp", servers: EXT }) + "\n");
+  assert.equal(await h.done, 0);
+  assert.deepEqual(h.hellos, [{ type: "ready", protocol: 3 }]);
+  assert.deepEqual(h.events, [
+    {
+      type: "mcp_status",
+      servers: [
+        { name: "figma", status: "connected", tools: 1, tools_read_only: true },
+        { name: "local", status: "failed", error: "spawn ENOENT" },
+      ],
+    },
+  ]);
+  assert.deepEqual(fake.prompts, []);
+  assert.equal(fake.closes(), 1);
+  const o = fake.options();
+  assert.equal(o.strictMcpConfig, true);
+  assert.equal(o.permissionMode, "dontAsk");
+  assert.deepEqual(o.tools, []);
+  assert.deepEqual(o.settingSources, []);
+  assert.deepEqual(Object.keys(o.mcpServers as object), ["figma", "local"]);
+  assert.equal((o.env as Record<string, string>).CLAUDE_CODE_DISABLE_AUTO_MEMORY, "1");
+});
+
+test("probe hết hạn: server còn pending giữ pending, vẫn một sự kiện", async () => {
+  const fake = mcpFake({ statuses: [[{ name: "figma", status: "pending" }]] });
+  const h = mcpHarness(fake, { ...FAST, probeTimeoutMs: 50 });
+  h.stdin.write(JSON.stringify({ type: "probe_mcp", servers: { figma: EXT.figma, local: EXT.local } }) + "\n");
+  assert.equal(await h.done, 0);
+  assert.deepEqual(h.events, [
+    {
+      type: "mcp_status",
+      servers: [
+        { name: "figma", status: "pending", tools: undefined },
+        { name: "local", status: "pending" },
+      ].map((s) => JSON.parse(JSON.stringify(s))),
+    },
+  ]);
+  assert.deepEqual(fake.prompts, []);
+});
+
+// ---- giao nhận MCP: luôn dùng mặc định của SDK, không bao giờ argv ----
+
+const WITH_EXE = { exe: "c.exe" };
+
+test("options không bao giờ có mcpServersDelivery (kể cả có STUDIO_CLAUDE_EXE); mọi server ngoài đều đi qua SDK", async () => {
+  for (const cli of [undefined, WITH_EXE]) {
+    const fake = mcpFake({ statuses: [[]] });
+    const h = mcpHarness(fake, FAST, cli);
+    h.stdin.write(JSON.stringify(EXT_REQ) + "\n");
+    fake.finish();
+    assert.equal(await h.done, 0);
+    const o = fake.options();
+    assert.ok(!("mcpServersDelivery" in o));
+    assert.deepEqual(Object.keys(o.mcpServers as object), ["studio", "figma", "local"]);
+    assert.ok(!mcpEvents(h.events).some((e) => JSON.stringify(e).includes("skipped")));
+  }
+});
+
+test("probe: options không có mcpServersDelivery, server có header/env vẫn được kiểm", async () => {
+  const fake = mcpFake({ statuses: [[{ name: "figma", status: "connected", tools: [{ name: "x" }] }, { name: "local", status: "connected" }]] });
+  const h = mcpHarness(fake, FAST, WITH_EXE);
+  h.stdin.write(JSON.stringify({ type: "probe_mcp", servers: EXT }) + "\n");
+  assert.equal(await h.done, 0);
+  assert.equal(mcpEvents(h.events).length, 1);
+  const o = fake.options();
+  assert.ok(!("mcpServersDelivery" in o));
+  assert.deepEqual(Object.keys(o.mcpServers as object), ["figma", "local"]);
+  assert.deepEqual(fake.prompts, []);
+});
+
+test("probe lỗi mcpServerStatus: phát error và thoát 1", async () => {
+  const fake = mcpFake({
+    statuses: () => {
+      throw new Error("không hỏi được");
+    },
+  });
+  const h = mcpHarness(fake);
+  h.stdin.write(JSON.stringify({ type: "probe_mcp", servers: EXT }) + "\n");
+  assert.equal(await h.done, 1);
+  assert.deepEqual(h.events, [{ type: "error", message: "không hỏi được" }]);
+  assert.equal(fake.closes(), 1);
 });

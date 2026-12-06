@@ -197,12 +197,18 @@ async fn open_engine(cli: &Cli, runner_entry: PathBuf) -> Result<Arc<studio_engi
                     format!("xong, {num_turns} lượt, {}", cost_usd.map(|c| format!("${c:.4}")).unwrap_or_default())
                 }
                 RunEvent::Error { message, .. } => format!("lỗi: {message}"),
+                RunEvent::McpStatus { servers } => {
+                    for s in servers {
+                        eprintln!("[{}] {}", u.agent, mcp_line(s));
+                    }
+                    return;
+                }
                 _ => return,
             };
             eprintln!("[{}] {line}", u.agent);
         }
     });
-    Engine::open(
+    let engine = Engine::open(
         EngineConfig {
             db_path: cli.db.clone(),
             agents_dir: cli.agents_dir.clone(),
@@ -220,7 +226,10 @@ async fn open_engine(cli: &Cli, runner_entry: PathBuf) -> Result<Arc<studio_engi
         },
         sink,
     )
-    .await
+    .await?;
+    // Bí mật MCP nằm trong keyring của hệ điều hành, như app.
+    engine.set_secret_store(Arc::new(studio_engine::KeyringSecretStore));
+    Ok(engine)
 }
 
 async fn run_team(
@@ -329,7 +338,7 @@ async fn run_one(
 ) -> Result<()> {
     let run_id = uuid::Uuid::new_v4();
     eprintln!("\n=== {} · {} · {} · run {run_id}", def.name, rt.name(), def.model);
-    let req = RunRequest { run_id, agent: def.clone(), prompt: prompt.to_string(), cwd: cwd.clone(), max_budget_usd: budget, mcp: None, session: None, read_dirs: Vec::new(), git_read_only: false };
+    let req = RunRequest { run_id, agent: def.clone(), prompt: prompt.to_string(), cwd: cwd.clone(), max_budget_usd: budget, mcp: None, session: None, read_dirs: Vec::new(), git_read_only: false, mcp_servers: Default::default() };
     let (tx, mut rx) = mpsc::channel(256);
     let rt2 = rt.clone();
     let task = tokio::spawn(async move { rt2.run(req, tx).await });
@@ -343,6 +352,7 @@ async fn run_one(
             RunEvent::ToolResult { is_error: true, content, .. } => eprintln!("  ✗ {}", short(content, 120)),
             RunEvent::ToolResult { .. } => {}
             RunEvent::Usage { usage } => summed.add(usage),
+            RunEvent::McpStatus { servers } => servers.iter().for_each(|s| eprintln!("  {}", mcp_line(s))),
             RunEvent::Done { .. } | RunEvent::Error { .. } => done = Some(ev.clone()),
         }
     }
@@ -393,4 +403,12 @@ async fn run_one(
     let mut f = std::fs::OpenOptions::new().create(true).append(true).open(work_dir.join("spike-results.jsonl"))?;
     writeln!(f, "{record}")?;
     Ok(())
+}
+
+/// Một dòng trạng thái MCP server: `MCP: <tên> <trạng thái>[ (<lỗi>)]`.
+fn mcp_line(s: &studio_core::McpServerState) -> String {
+    match &s.error {
+        Some(e) => format!("MCP: {} {} ({e})", s.name, s.status),
+        None => format!("MCP: {} {}", s.name, s.status),
+    }
 }

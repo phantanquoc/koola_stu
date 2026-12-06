@@ -8,12 +8,18 @@
 //! nên trạng thái team (lượt chạy con, hộp thư) nằm trong SQLite, không phụ thuộc runtime.
 
 mod catalog;
+// Chỉ bản keyring dùng; vẫn biên dịch và test khi không bật feature.
+#[cfg_attr(not(feature = "keyring"), allow(dead_code))]
+mod chunked;
 mod conversations;
 mod direct;
 mod files;
 mod gate;
 mod lifecycle;
 mod mcp;
+mod mcp_servers;
+#[cfg(feature = "keyring")]
+mod keyring_store;
 mod projects;
 mod tools;
 mod workspaces;
@@ -25,6 +31,12 @@ pub use files::{FileRoot, FileRootRef, RootKind};
 pub use gate::{Gate, Verdict};
 pub use lifecycle::{ResumeStarted, SyncResult, WorkspaceView};
 pub use projects::{ProjectInput, ProjectView, RepoInspection};
+#[cfg(feature = "keyring")]
+pub use keyring_store::KeyringSecretStore;
+pub use mcp_servers::{
+    EnvLookup, ImportCandidate, ImportGroup, ImportOutcome, ImportResult, McpScope, McpServerInput, McpServerItem, McpTier, MemorySecretStore,
+    SaveMcpResult, SecretEdit, SecretField, SecretStore,
+};
 pub use studio_workspace::{DirectChanges, MergeCheck, MergeState};
 pub use studio_workspace::files::{DirListing, FileContent, FileDiff, FileStat, FileStatus, TreeStatus};
 pub use workspaces::{WorkspaceDiff, WorkspaceRow};
@@ -349,6 +361,8 @@ pub struct Engine {
     /// của một việc: tạo/Commit/Bỏ việc sửa trực tiếp, Merge, và bắt đầu lượt chạy. Khoá được giữ: khi Commit của việc sửa trực tiếp chạy (kể cả hook của repo, có thể lâu); khi Merge kiểm điều kiện rồi merge; khi Huỷ việc đang dừng các lượt chạy và bỏ thay đổi (việc sửa trực tiếp); khi duyệt kế hoạch làm tiếp, Làm tiếp và Cập nhật từ nhánh gốc kiểm rồi mở lượt lead; và ở đoạn ngắn của mọi lần bắt đầu lượt chạy trong một việc (từ lúc kiểm tới khi ghi dòng lượt chạy).
     /// Không bao giờ giữ trong lúc một lượt chạy.
     direct_lock: tokio::sync::Mutex<()>,
+    /// Kho bí mật, đường dẫn `~/.claude.json`, tra biến môi trường cho MCP server ngoài (xem `mcp_servers.rs`).
+    mcp_state: mcp_servers::McpState,
 }
 
 impl Engine {
@@ -389,6 +403,7 @@ impl Engine {
             cancelled: Arc::new(Mutex::new(HashSet::new())),
             line_cache: Default::default(),
             direct_lock: tokio::sync::Mutex::new(()),
+            mcp_state: mcp_servers::McpState::new(),
         });
         // Dữ liệu cũ chưa có team mẫu: gán team mặc định của project. Project lỗi thì bỏ qua, không chặn mở app.
         if let Err(e) = engine.backfill_team_templates().await {
@@ -586,7 +601,14 @@ impl Engine {
         let id = run_id.to_string();
 
         let mut prompt = String::new();
-        prompt.push_str(&workspaces::context_block(&project, &template, &agent.name, &cwd, workspace.as_ref(), &all_agents));
+        // MCP server ngoài của project (chỉ để lộ TÊN trong prompt; giá trị bí mật chỉ nằm trong RunRequest).
+        // Đọc `mcp.toml` và keyring là I/O chặn (keyring có thể hiện hộp thoại/chờ lâu): đẩy sang luồng chặn, không chiếm luồng async.
+        let external = {
+            let (engine, project, agent) = (self.clone(), project.clone(), agent.clone());
+            tokio::task::spawn_blocking(move || engine.resolve_mcp(&project, &agent)).await.context("luồng đọc MCP server bị lỗi")?
+        };
+        let mcp_names: Vec<String> = external.servers.keys().cloned().collect();
+        prompt.push_str(&workspaces::context_block(&project, &template, &agent.name, &cwd, workspace.as_ref(), &all_agents, &mcp_names));
         if let Some(extra) = &extras.preamble {
             prompt.push_str("\n\n");
             prompt.push_str(extra);
@@ -694,12 +716,15 @@ impl Engine {
             session: extras.session,
             read_dirs,
             git_read_only,
+            mcp_servers: external.servers,
         };
+        // Server bị bỏ qua: ghi vào nhật ký lượt chạy ngay từ đầu để người dùng thấy lý do (không chứa bí mật).
+        let pre_events = if external.skipped.is_empty() { Vec::new() } else { vec![RunEvent::McpStatus { servers: external.skipped }] };
         let engine = self.clone();
         // Commit sau lượt chạy, trừ file chỉ để trên máy (`copy_files` của project code, như `.env`).
         let keep_out = if template.kind == TeamKind::Code { project.copy_files.clone() } else { Vec::new() };
         let commit = (commit && writes).then_some(CommitPlan { keep_out, workspace_id: workspace.as_ref().map(|w| w.id.clone()) });
-        tokio::spawn(async move { engine.drive(runtime, request, team, parent_run_id, commit, done_tx).await });
+        tokio::spawn(async move { engine.drive(runtime, request, pre_events, team, parent_run_id, commit, done_tx).await });
         Ok(StartedRun { id, worktree: cwd })
     }
 
@@ -707,6 +732,8 @@ impl Engine {
         self: Arc<Self>,
         runtime: Arc<dyn AgentRuntime>,
         req: RunRequest,
+        // Sự kiện do engine tự phát trước các sự kiện của runtime (ví dụ MCP server bị bỏ qua); đi cùng đường ghi DB và sink.
+        pre_events: Vec<RunEvent>,
         team: String,
         parent_run_id: Option<String>,
         // `Some`: commit worktree sau lượt chạy.
@@ -734,7 +761,15 @@ impl Engine {
         let mut seq = 0i64;
         let mut summed = Usage::default();
         let mut terminal: Option<RunEvent> = None;
-        while let Some(event) = rx.recv().await {
+        let mut pre_events = std::collections::VecDeque::from(pre_events);
+        loop {
+            let event = match pre_events.pop_front() {
+                Some(e) => e,
+                None => match rx.recv().await {
+                    Some(e) => e,
+                    None => break,
+                },
+            };
             seq += 1;
             if let RunEvent::Usage { usage } = &event {
                 summed.add(usage);

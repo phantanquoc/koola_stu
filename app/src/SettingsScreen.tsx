@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api, type AgentView, type ProjectView, type TeamView } from "./api";
+import { api, type AgentView, type McpScope, type ProjectView, type TeamView } from "./api";
 import { askConfirm } from "./confirm";
 import { UNSAVED_MSG, UNSAVED_OPTS } from "./defs";
 import { AgentEditor } from "./AgentEditor";
 import { GeneralSettings } from "./Settings";
+import { McpServers } from "./McpServers";
 import { TeamEditor } from "./TeamEditor";
 
-export type SettingsSection = "general" | "teams" | "agents";
+export type SettingsSection = "general" | "teams" | "agents" | "mcp";
 
 export interface SettingsTarget {
   section: SettingsSection;
@@ -14,10 +15,13 @@ export interface SettingsTarget {
   team?: string | null;
 }
 
+const SHARED_SCOPE: McpScope = { kind: "shared" };
+
 const SECTIONS: { id: SettingsSection; label: string }[] = [
   { id: "general", label: "Chung" },
   { id: "teams", label: "Team" },
   { id: "agents", label: "Vai" },
+  { id: "mcp", label: "MCP" },
 ];
 
 interface Props {
@@ -161,7 +165,7 @@ export function SettingsScreen({ target, onClose, onChanged }: Props) {
     };
   }, []);
 
-  const needsData = section !== "general";
+  const needsData = section === "teams" || section === "agents";
 
   return (
     <div className="ss-backdrop">
@@ -193,7 +197,13 @@ export function SettingsScreen({ target, onClose, onChanged }: Props) {
               <GeneralSettings />
             </div>
           )}
-          {needsData && !loaded && !loadError && <p className="muted ss-pad">Đang tải…</p>}
+          {section === "mcp" && (
+            <div className="ss-pad ss-wide">
+              <h2 className="ss-h">MCP</h2>
+              <McpServers scope={SHARED_SCOPE} onDirty={setDirty} focusOnMount />
+            </div>
+          )}
+          {needsData && !loaded && !loadError &&<p className="muted ss-pad">Đang tải…</p>}
           {needsData && !loaded && loadError && (
             <div className="ss-pad">
               <p className="error" role="alert">{loadError}</p>

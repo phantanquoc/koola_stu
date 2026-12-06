@@ -1,11 +1,13 @@
 //! Project đọc từ `projects/<slug>.toml`: repo (có thể không có), cấu hình chạy và các team mẫu được gắn.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::common::{default_autonomy, default_base_branch, is_inside_relative, valid_slug};
+use crate::mcp::McpServerDef;
 use crate::template::{TeamKind, TeamTemplate};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -34,6 +36,12 @@ pub struct ProjectDef {
     /// Slug các team mẫu được gắn; phần tử đầu là team mặc định.
     #[serde(default)]
     pub teams: Vec<String>,
+    /// Tên các server dùng chung (`mcp.toml`) mà project này tắt.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_off: Vec<String>,
+    /// MCP server ngoài của project, từ `[mcp.<tên>]` (chỉ lưu tên khoá header/env, giá trị nằm trong keyring).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mcp: BTreeMap<String, McpServerDef>,
 }
 
 impl ProjectDef {
@@ -69,6 +77,10 @@ impl ProjectDef {
                 bail!("copy_files chỉ nhận đường dẫn tương đối nằm trong repo, không có '..': {f:?}");
             }
             *f = trimmed;
+        }
+        for (name, server) in &mut def.mcp {
+            server.name = name.clone();
+            server.validate().with_context(|| format!("MCP server [mcp.{name}]"))?;
         }
         if def.teams.is_empty() {
             bail!("project phải gắn ít nhất một team");
@@ -141,6 +153,19 @@ mod tests {
         assert!(p.repo.is_none());
         let p = ProjectDef::parse("n", "name = \"N\"\nteams = [\"report\"]", Path::new(".")).unwrap();
         assert!(p.repo.is_none());
+    }
+
+    #[test]
+    fn mcp_fields_default_empty_and_parse() {
+        let old = ProjectDef::parse("n", "name = \"N\"\nteams = [\"a\"]", Path::new(".")).unwrap();
+        assert!(old.mcp.is_empty() && old.mcp_off.is_empty());
+        let src = "name = \"N\"\nteams = [\"a\"]\nmcp_off = [\"figma\"]\n[mcp.docs]\ntype = \"http\"\nurl = \"https://x.dev/mcp\"\nheaders = [\"Authorization\"]\nread_only = true\n";
+        let p = ProjectDef::parse("n", src, Path::new(".")).unwrap();
+        assert_eq!(p.mcp_off, vec!["figma"]);
+        let d = &p.mcp["docs"];
+        assert_eq!(d.name, "docs");
+        assert_eq!(d.header_keys, vec!["Authorization"]);
+        assert!(d.read_only);
     }
 
     #[test]

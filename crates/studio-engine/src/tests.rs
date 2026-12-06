@@ -14,7 +14,7 @@ use super::*;
 const FAKE_RUNNER: &str = r##"
 // Giao thức mới: dòng đầu của stdin là RunRequest, stdin GIỮ MỞ; các dòng sau là lệnh điều khiển (`cancel`).
 // Bắt tay: báo sẵn sàng ngay khi chạy (HELLO_MODE=none: không chào như runner cũ; =wrong: sai phiên bản giao thức).
-if (process.env.HELLO_MODE !== "none") process.stdout.write(JSON.stringify({ type: "ready", protocol: process.env.HELLO_MODE === "wrong" ? 1 : 2 }) + "\n");
+if (process.env.HELLO_MODE !== "none") process.stdout.write(JSON.stringify({ type: "ready", protocol: process.env.HELLO_MODE === "wrong" ? 1 : 3 }) + "\n");
 let buf = "", started = false, onCancel = null;
 process.stdin.on("data", d => {
   buf += d;
@@ -1501,7 +1501,7 @@ async fn lead_gets_member_roster_in_context() {
     let project = ProjectDef::parse("p", "name = \"P\"\nteams = [\"c\"]", Path::new(".")).unwrap();
     let team = TeamTemplate::parse("c", "name = \"C\"\nlead = \"lead\"\nmembers = [\"coder\", \"tester\", \"reviewer\", \"ma\"]\nkind = \"report\"").unwrap();
     let cwd = Path::new("work");
-    let lead = workspaces::context_block(&project, &team, "lead", cwd, None, &agents);
+    let lead = workspaces::context_block(&project, &team, "lead", cwd, None, &agents, &[]);
     for line in [
         "- Thành viên: coder — vai coder (viết code)",
         "- Thành viên: tester — vai tester (chạy lệnh, không sửa file)",
@@ -1511,11 +1511,11 @@ async fn lead_gets_member_roster_in_context() {
         assert!(lead.contains(line), "thiếu {line:?}:\n{lead}");
     }
     assert!(!lead.contains("Thành viên: ma"), "vai không có định nghĩa thì bỏ qua:\n{lead}");
-    let member = workspaces::context_block(&project, &team, "coder", cwd, None, &agents);
+    let member = workspaces::context_block(&project, &team, "coder", cwd, None, &agents, &[]);
     assert!(!member.contains("Thành viên:") && !member.contains("Chỉ giao việc"), "{member}");
     // Team không có thành viên: không có dòng dặn giao việc.
     let solo = TeamTemplate::parse("c", "name = \"C\"\nlead = \"lead\"\nkind = \"report\"").unwrap();
-    assert!(!workspaces::context_block(&project, &solo, "lead", cwd, None, &agents).contains("Chỉ giao việc"));
+    assert!(!workspaces::context_block(&project, &solo, "lead", cwd, None, &agents, &[]).contains("Chỉ giao việc"));
 }
 
 /// Vai và team tự tạo dùng được như bản dựng sẵn: chạy, và `list_team` thấy đúng thành viên.
@@ -1661,3 +1661,4 @@ async fn reset_custom_has_distinct_message_and_capability_and_tools() {
 mod direct;
 mod cost;
 mod lifecycle;
+mod mcp;

@@ -12,7 +12,7 @@ path = "src/main.rs"
 studio-core.workspace = true
 studio-runtime.workspace = true
 studio-workspace.workspace = true
-studio-engine.workspace = true
+studio-engine = { workspace = true, features = ["keyring"] }
 anyhow.workspace = true
 chrono.workspace = true
 clap.workspace = true

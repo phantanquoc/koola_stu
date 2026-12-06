@@ -91,6 +91,8 @@ export interface RepoInspection {
   local_files: string[];
   used_by: string | null;
   warnings: string[];
+  /** Tên các MCP server khai báo trong .mcp.json của repo (rỗng nếu không có file). */
+  mcp_json_servers: string[];
 }
 
 export interface ProjectInput {
@@ -233,7 +235,8 @@ type RunEventBody =
   | { type: "tool_result"; tool_use_id: string; is_error: boolean; content: string }
   | { type: "usage"; usage: Record<string, number> }
   | { type: "done"; result: string; num_turns: number; cost_usd: number | null; duration_ms: number }
-  | { type: "error"; message: string; cost_usd?: number | null; usage?: Record<string, number>; num_turns?: number; subtype?: string };
+  | { type: "error"; message: string; cost_usd?: number | null; usage?: Record<string, number>; num_turns?: number; subtype?: string }
+  | { type: "mcp_status"; servers: McpServerState[] };
 
 export type RunEvent = { run_id: string; agent: string; parent_run_id: string | null; seq: number } & RunEventBody;
 
@@ -279,7 +282,81 @@ export interface FileStat { path: string; exists: boolean; is_dir: boolean; size
 export interface FileContent { path: string; size: number; mtime_ms: number; kind: "text" | "binary"; text: string | null; truncated: boolean }
 export interface FileDiff { patch: string; truncated: boolean }
 
+// MCP server ngoài. Giá trị bí mật (header/env) không bao giờ quay lại giao diện: chỉ có TÊN khoá.
+export type McpScope = { kind: "shared" } | { kind: "project"; slug: string };
+export type McpSource = "claude-user" | "claude-local" | "mcp-json" | "manual";
+export type McpType = "http" | "sse" | "stdio";
+/** Dạng phẳng backend trả về; trường rỗng/false bị lược bỏ. */
+export interface McpServerDef {
+  name: string;
+  type: McpType;
+  url?: string;
+  command?: string;
+  args?: string[];
+  headers?: string[];
+  env?: string[];
+  read_only?: boolean;
+  always_load?: boolean;
+  source: McpSource;
+}
+export interface McpServerItem {
+  def: McpServerDef;
+  tier: "shared" | "project";
+  /** Server dùng chung bị project tắt thì false. */
+  enabled: boolean;
+  /** Dòng dùng chung: bị server của project cùng tên (không phân biệt hoa thường) đè lên. Dòng của project: đè lên một server dùng chung cùng tên. */
+  overridden: boolean;
+  missing_secrets: string[];
+}
+/** "keep": giữ giá trị đã lưu; {set}: đặt giá trị mới. */
+export type SecretEdit = "keep" | { set: string };
+export interface McpSecretField { key: string; edit: SecretEdit }
+export interface McpServerInput {
+  name: string;
+  original_name?: string | null;
+  type: McpType;
+  url?: string | null;
+  command?: string | null;
+  args: string[];
+  headers: McpSecretField[];
+  env: McpSecretField[];
+  read_only: boolean;
+  always_load: boolean;
+}
+export interface SaveMcpResult { item: McpServerItem; warnings: string[] }
+export interface ImportCandidate {
+  name: string;
+  source: McpSource;
+  def: McpServerDef | null;
+  exists: boolean;
+  /** Tầng project: có server dùng chung cùng tên (không phân biệt hoa thường). */
+  overrides_shared: boolean;
+  warnings: string[];
+  error: string | null;
+}
+export interface ImportGroup { source: McpSource; label: string; candidates: ImportCandidate[]; error: string | null }
+export interface ImportResult { name: string; outcome: "imported" | "updated" | "skipped" | "missing"; reason: string | null }
+export interface McpServerState {
+  name: string;
+  status: "connected" | "failed" | "needs-auth" | "pending" | "disabled" | "skipped";
+  error?: string;
+  tools?: number;
+  tools_read_only?: boolean;
+}
+
 export const api = {
+  mcpList: (scope: McpScope) => invoke<McpServerItem[]>("mcp_list", { scope }),
+  mcpSave: (scope: McpScope, input: McpServerInput) => invoke<SaveMcpResult>("mcp_save", { scope, input }),
+  mcpDelete: (scope: McpScope, name: string) => invoke<string[]>("mcp_delete", { scope, name }),
+  mcpSetOff: (slug: string, names: string[]) => invoke<string[]>("mcp_set_off", { slug, names }),
+  mcpImportCandidates: (scope: McpScope) => invoke<ImportGroup[]>("mcp_import_candidates", { scope }),
+  mcpImport: (scope: McpScope, source: McpSource, names: string[]) => invoke<ImportResult[]>("mcp_import", { scope, source, names }),
+  mcpReimport: (scope: McpScope) => invoke<ImportResult[]>("mcp_reimport", { scope }),
+  mcpParsePaste: (scope: McpScope, text: string, name?: string) =>
+    invoke<ImportCandidate[]>("mcp_parse_paste", { scope, text, name: name || null }),
+  mcpAddFromPaste: (scope: McpScope, text: string, name: string | undefined, names: string[]) =>
+    invoke<ImportResult[]>("mcp_add_from_paste", { scope, text, name: name || null, names }),
+  mcpProbe: (scope: McpScope, input: McpServerInput) => invoke<McpServerState>("mcp_probe", { scope, input }),
   fileRoots: (project: string) => invoke<FileRoot[]>("list_file_roots", { project }),
   listDir: (root: FileRootRef, rel: string) => invoke<DirListing>("list_dir", { root, rel }),
   treeStatus: (root: FileRootRef) => invoke<TreeStatus>("tree_status", { root }),

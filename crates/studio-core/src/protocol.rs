@@ -1,13 +1,15 @@
 //! Giao thức giữa Rust và mọi runtime agent.
 //!
-//! Bắt tay: ngay khi chạy, runner ghi dòng `{"type":"ready","protocol":2}` (không phải `RunEvent`); Rust chờ dòng này trước khi
-//! gửi yêu cầu (xem `PROTOCOL_VERSION` trong studio-runtime và protocol.ts).
+//! Bắt tay: ngay khi chạy, runner ghi dòng `{"type":"ready","protocol":3}` (không phải `RunEvent`); Rust chờ dòng này trước khi
+//! gửi yêu cầu (xem `PROTOCOL_VERSION` trong studio-runtime và protocol.ts). Protocol 3 thêm `RunRequest::mcp_servers`,
+//! yêu cầu thăm dò `McpProbeRequest` (dòng đầu thay cho `RunRequest`) và sự kiện `McpStatus`.
 //!
 //! Runner TS (`runner-claude/src/protocol.ts`) đọc `RunRequest` từ DÒNG ĐẦU của stdin và ghi
 //! `RunEvent` ra stdout, mỗi dòng một JSON. Rust giữ stdin mở suốt lượt chạy để gửi thêm lệnh
 //! điều khiển (`RunControl`, hiện chỉ có `cancel`); đóng stdin khi lượt chạy đã xong, hoặc đóng sớm
 //! để báo runner dừng. Sửa file này thì sửa cả file TS.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -40,6 +42,97 @@ pub struct RunRequest {
     /// HEAD/nhánh trước khi Commit. Việc commit là của người dùng, trong app.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub git_read_only: bool,
+    /// MCP server ngoài (đã giải `${VAR}` và gắn giá trị bí mật) cho lượt chạy này, khoá theo tên server.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mcp_servers: BTreeMap<String, ExternalMcp>,
+}
+
+/// Một MCP server ngoài đã sẵn sàng để runner kết nối. Chứa giá trị bí mật (header/env) nên `Debug` chỉ in tên khoá.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum ExternalMcp {
+    Http {
+        url: String,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        headers: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        always_load: bool,
+    },
+    Sse {
+        url: String,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        headers: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        always_load: bool,
+    },
+    Stdio {
+        command: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        args: Vec<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        env: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        always_load: bool,
+    },
+}
+
+impl std::fmt::Debug for ExternalMcp {
+    /// Không in giá trị header/env: bí mật không được lọt vào log qua `{:?}` của `RunRequest`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ExternalMcp::Http { url, headers, always_load } | ExternalMcp::Sse { url, headers, always_load } => {
+                let kind = if matches!(self, ExternalMcp::Http { .. }) { "Http" } else { "Sse" };
+                f.debug_struct(kind)
+                    .field("url", url)
+                    .field("headers", &headers.keys().collect::<Vec<_>>())
+                    .field("always_load", always_load)
+                    .finish()
+            }
+            ExternalMcp::Stdio { command, args, env, always_load } => f
+                .debug_struct("Stdio")
+                .field("command", command)
+                .field("args", args)
+                .field("env", &env.keys().collect::<Vec<_>>())
+                .field("always_load", always_load)
+                .finish(),
+        }
+    }
+}
+
+/// Dòng stdin đầu tiên thay cho `RunRequest`: chỉ thăm dò kết nối các MCP server rồi runner trả `McpStatus` và thoát.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpProbeRequest {
+    #[serde(rename = "type")]
+    pub kind: ProbeTag,
+    pub servers: BTreeMap<String, ExternalMcp>,
+}
+
+impl McpProbeRequest {
+    pub fn new(servers: BTreeMap<String, ExternalMcp>) -> Self {
+        McpProbeRequest { kind: ProbeTag::ProbeMcp, servers }
+    }
+}
+
+/// Thẻ `type` cố định `"probe_mcp"` của `McpProbeRequest`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProbeTag {
+    #[serde(rename = "probe_mcp")]
+    ProbeMcp,
+}
+
+/// Trạng thái kết nối của một MCP server ngoài.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpServerState {
+    pub name: String,
+    /// `connected` | `failed` | `needs-auth` | `pending` | `disabled` | `skipped`.
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<u32>,
+    /// `true` khi biết danh sách tool và mọi tool đều có `annotations.readOnly === true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools_read_only: Option<bool>,
 }
 
 /// Phiên Agent SDK: lượt đầu tạo phiên với `id` cho trước, các lượt sau `resume` đúng phiên đó.
@@ -108,6 +201,8 @@ pub enum RunEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         subtype: Option<String>,
     },
+    /// Trạng thái các MCP server ngoài (runner gửi sau khi SDK khởi tạo, hoặc để trả lời `McpProbeRequest`). Không kết thúc lượt chạy.
+    McpStatus { servers: Vec<McpServerState> },
 }
 
 impl RunEvent {
@@ -148,6 +243,77 @@ mod tests {
         let on: RunRequest = serde_json::from_value(on).unwrap();
         assert!(on.git_read_only);
         assert_eq!(serde_json::to_value(&on).unwrap()["git_read_only"], true);
+    }
+
+    fn base_request() -> serde_json::Value {
+        let agent = serde_json::json!({
+            "name": "a", "description": "d", "model": "m", "runtime": "claude-sdk", "tools": [], "prompt": "p"
+        });
+        serde_json::json!({ "run_id": Uuid::nil(), "agent": agent, "prompt": "x", "cwd": "." })
+    }
+
+    /// `mcp_servers` trống thì không ghi ra; có thì đúng hình dạng runner TS đọc.
+    #[test]
+    fn mcp_servers_wire_shape() {
+        let mut req: RunRequest = serde_json::from_value(base_request()).unwrap();
+        assert!(req.mcp_servers.is_empty());
+        assert!(serde_json::to_value(&req).unwrap().get("mcp_servers").is_none());
+        req.mcp_servers.insert(
+            "repo".into(),
+            ExternalMcp::Http { url: "http://localhost:6699/mcp-repo/x".into(), headers: BTreeMap::new(), always_load: true },
+        );
+        req.mcp_servers.insert(
+            "fs".into(),
+            ExternalMcp::Stdio { command: "node".into(), args: vec!["a.js".into()], env: BTreeMap::from([("K".into(), "v".into())]), always_load: false },
+        );
+        req.mcp_servers.insert(
+            "ev".into(),
+            ExternalMcp::Sse { url: "https://e/sse".into(), headers: BTreeMap::from([("H".into(), "1".into())]), always_load: false },
+        );
+        let v = serde_json::to_value(&req).unwrap();
+        assert_eq!(v["mcp_servers"]["repo"], serde_json::json!({"type":"http","url":"http://localhost:6699/mcp-repo/x","always_load":true}));
+        assert_eq!(v["mcp_servers"]["fs"], serde_json::json!({"type":"stdio","command":"node","args":["a.js"],"env":{"K":"v"}}));
+        assert_eq!(v["mcp_servers"]["ev"], serde_json::json!({"type":"sse","url":"https://e/sse","headers":{"H":"1"}}));
+        let back: RunRequest = serde_json::from_value(v).unwrap();
+        assert_eq!(back.mcp_servers, req.mcp_servers);
+    }
+
+    #[test]
+    fn external_mcp_debug_hides_values() {
+        let mut req: RunRequest = serde_json::from_value(base_request()).unwrap();
+        req.mcp_servers.insert(
+            "a".into(),
+            ExternalMcp::Http { url: "https://x".into(), headers: BTreeMap::from([("Authorization".into(), "Bearer TOPSECRET".into())]), always_load: false },
+        );
+        req.mcp_servers.insert(
+            "b".into(),
+            ExternalMcp::Stdio { command: "n".into(), args: vec![], env: BTreeMap::from([("API_KEY".into(), "TOPSECRET".into())]), always_load: false },
+        );
+        let dbg = format!("{req:?}");
+        assert!(!dbg.contains("TOPSECRET"), "{dbg}");
+        assert!(dbg.contains("Authorization") && dbg.contains("API_KEY"), "{dbg}");
+    }
+
+    #[test]
+    fn probe_request_and_mcp_status() {
+        let probe = McpProbeRequest::new(BTreeMap::from([("a".into(), ExternalMcp::Http { url: "https://x".into(), headers: BTreeMap::new(), always_load: false })]));
+        let v = serde_json::to_value(&probe).unwrap();
+        assert_eq!(v, serde_json::json!({"type":"probe_mcp","servers":{"a":{"type":"http","url":"https://x"}}}));
+        assert_eq!(serde_json::from_value::<McpProbeRequest>(v).unwrap(), probe);
+        assert!(serde_json::from_value::<McpProbeRequest>(serde_json::json!({"type":"other","servers":{}})).is_err());
+
+        let ev = RunEvent::McpStatus {
+            servers: vec![
+                McpServerState { name: "a".into(), status: "connected".into(), error: None, tools: Some(3), tools_read_only: Some(true) },
+                McpServerState { name: "b".into(), status: "failed".into(), error: Some("hỏng".into()), tools: None, tools_read_only: None },
+            ],
+        };
+        let v = serde_json::to_value(&ev).unwrap();
+        assert_eq!(v["type"], "mcp_status");
+        assert_eq!(v["servers"][0], serde_json::json!({"name":"a","status":"connected","tools":3,"tools_read_only":true}));
+        assert_eq!(v["servers"][1], serde_json::json!({"name":"b","status":"failed","error":"hỏng"}));
+        assert_eq!(serde_json::from_value::<RunEvent>(v).unwrap(), ev);
+        assert!(!ev.is_terminal());
     }
 
     /// `Error` thêm chi phí là tuỳ chọn: runner cũ/Managed Agents không có thì vẫn đọc được, và không ghi ra khi trống.

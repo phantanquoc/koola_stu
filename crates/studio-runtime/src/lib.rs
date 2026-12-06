@@ -7,14 +7,16 @@ mod claude_sdk;
 mod managed;
 mod sse;
 
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::Result;
 use async_trait::async_trait;
-use studio_core::{RunEvent, RunRequest};
+use studio_core::{ExternalMcp, McpServerState, RunEvent, RunRequest};
 use tokio::sync::{mpsc, watch};
 
-pub use claude_sdk::{ClaudeSdkRuntime, PROTOCOL_VERSION, READY_TIMEOUT};
+pub use claude_sdk::{ClaudeSdkRuntime, PROBE_TIMEOUT, PROTOCOL_VERSION, READY_TIMEOUT};
 pub use managed::{ManagedAgentsConfig, ManagedAgentsRuntime};
 
 /// Thời gian tối đa runtime chờ một lượt dừng nhẹ (interrupt) trước khi tắt cả cây tiến trình.
@@ -76,6 +78,11 @@ pub trait AgentRuntime: Send + Sync {
     /// Khi `cancel` bật, runtime dừng lượt chạy và vẫn nên gửi sự kiện kết thúc (`Error`, kèm chi phí nếu biết).
     /// Engine còn có hạn chót cứng: quá `grace` + một đoạn đệm mà chưa xong thì abort task đang gọi hàm này.
     async fn run_with_cancel(&self, req: RunRequest, events: mpsc::Sender<RunEvent>, cancel: CancelSignal) -> Result<()>;
+
+    /// Thăm dò kết nối các MCP server ngoài (không chạy agent). Mặc định: runtime không hỗ trợ.
+    async fn probe_mcp(&self, _servers: BTreeMap<String, ExternalMcp>, _cwd: Option<PathBuf>) -> Result<Vec<McpServerState>> {
+        anyhow::bail!("runtime này không hỗ trợ kiểm MCP")
+    }
 
     /// Chạy không có tín hiệu dừng (CLI, test).
     async fn run(&self, req: RunRequest, events: mpsc::Sender<RunEvent>) -> Result<()> {

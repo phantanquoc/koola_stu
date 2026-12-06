@@ -2,7 +2,7 @@
 
 import { useEffect, useImperativeHandle, useRef, useState, type KeyboardEvent, type ReactNode, type Ref } from "react";
 import { api, type ConversationDetail, type ConversationRow, type PlanRow, type ProjectView, type RunEvent, type TeamTemplate, type TurnRow, type WorkspaceMode, type WorkspaceView } from "./api";
-import { describe, eventKey, mergeEvents } from "./events";
+import { eventLines, mergeEvents } from "./events";
 
 export interface ChatHandle {
   /**
@@ -52,12 +52,10 @@ export function shortPath(p: string): string {
 function EventList({ events, lead }: { events: RunEvent[]; lead: string }) {
   return (
     <ol className="events">
-      {events.map((ev) => {
-        const text = describe(ev);
-        if (!text) return null;
+      {eventLines(events).map(({ key, ev, cls, text }) => {
         const child = ev.agent !== lead;
         return (
-          <li key={eventKey(ev)} className={`${ev.type}${child ? " child" : ""}`}>
+          <li key={key} className={`${cls}${child ? " child" : ""}`}>
             {child && <span className="who">{ev.agent}</span>}
             {text}
           </li>

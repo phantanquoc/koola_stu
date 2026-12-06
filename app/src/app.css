@@ -327,3 +327,38 @@ header select { flex: none; min-width: 150px; }
 .plan-mode { border: 1px solid #e5e7eb; border-radius: 6px; margin: 8px 0; padding: 6px 10px; }
 .plan-mode label { display: flex; gap: 6px; align-items: baseline; font-size: 13px; padding: 2px 0; }
 .plan-mode p { margin: 4px 0 0 22px; font-size: 12px; }
+
+/* MCP server ngoài */
+.ss-pad.ss-wide { max-width: 860px; }
+.mcp .mcp-h { margin: 8px 0 4px; font-size: 15px; }
+.mcp .mcp-h:focus, .mcp .mcp-status:focus, .mcp .mcp-saved:focus { outline: none; }
+.mcp-add { flex-wrap: wrap; }
+.mcp-add button, .mcp button { margin-top: 0; padding: 5px 12px; font: inherit; font-size: 13px; cursor: pointer; }
+.mcp button:focus-visible, .mcp input:focus-visible, .mcp select:focus-visible, .mcp textarea:focus-visible { outline: 2px solid #2563eb; outline-offset: 1px; }
+.mcp-list { list-style: none; margin: 10px 0 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.mcp-row { border: 1px solid #e5e5e5; border-radius: 6px; padding: 8px 10px; background: #fff; }
+.mcp-row.off { opacity: 0.7; }
+.mcp-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; }
+.mcp-where { display: block; margin-top: 4px; font-size: 12px; overflow-wrap: anywhere; color: #444; }
+.mcp-warn { margin-top: 6px; }
+.mcp-actions { flex-wrap: wrap; }
+.mcp-row p { margin: 6px 0 0; }
+.mcp-toggle { margin-top: 0; }
+.mcp-field { display: flex; flex-direction: column; gap: 4px; margin-top: 12px; font-size: 13px; }
+.mcp-field > span { font-weight: 600; font-size: 12.5px; }
+.mcp-field small { color: #6b6b6b; font-size: 12px; }
+.mcp input:not([type]), .mcp input[type="password"], .mcp select, .mcp textarea { width: 100%; box-sizing: border-box; font: inherit; font-size: 13px; padding: 6px 8px; }
+.mcp textarea { font-family: ui-monospace, Consolas, monospace; }
+.mcp-group { margin: 12px 0 0; padding: 6px 10px 10px; border: 1px solid #e5e5e5; border-radius: 6px; min-width: 0; }
+.mcp-group legend { font-weight: 600; font-size: 12.5px; padding: 0 4px; }
+.mcp-cand { margin-top: 6px; }
+.mcp-cand .check { flex-wrap: wrap; margin-top: 0; }
+.mcp-secret { align-items: stretch; }
+.mcp-secret input { flex: 1; min-width: 0; }
+.mcp-results { margin: 4px 0; padding-left: 18px; font-size: 13px; }
+.mcp-saved { color: #166534; font-size: 13px; }
+.mcp-warnings { list-style: none; margin: 8px 0 0; padding: 6px 10px; }
+.events .mcp_status { color: #555; font-size: 12px; }
+.events .warn { margin: 4px 0; }
+/* Số thứ tự của mọi dòng cùng font/cỡ chữ, không theo font riêng của dòng (vd tool_use dùng monospace 12px). */
+.events li::marker { font-family: system-ui, sans-serif; font-size: 13px; color: #1d1d1f; }

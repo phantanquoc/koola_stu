@@ -61,7 +61,7 @@ pub struct SaveTeamResult {
 }
 
 /// Ghi qua file tạm rồi đổi tên, để không bao giờ để lại file dở.
-fn write_atomic(dir: &Path, file: &str, text: &str) -> Result<()> {
+pub(crate) fn write_atomic(dir: &Path, file: &str, text: &str) -> Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("tạo {}", dir.display()))?;
     let tmp = dir.join(format!(".{file}.tmp"));
     std::fs::write(&tmp, text).with_context(|| format!("ghi {}", tmp.display()))?;

@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react"
 import { Background, Controls, MarkerType, ReactFlow, type Edge, type Node } from "@xyflow/react";
 import { api, type AgentDef, type AgentView, type FileRoot, type ProjectView, type RunEvent, type RunRow, type TeamView, type WorkspaceView } from "./api";
 import { Chat, shortPath, type ChatHandle } from "./Chat";
-import { describe, eventKey, mergeEvents } from "./events";
+import { eventLines, mergeEvents } from "./events";
 import { FileTree, rootKey, type RootRequest } from "./FileTree";
 import { FileView, fileKey, type OpenFile } from "./FileView";
 import { ProjectForm, type FormMode } from "./ProjectForm";
@@ -441,12 +441,10 @@ export function App() {
                     <button onClick={start} disabled={busy.has(agent.name) || !prompt.trim()}>Chạy</button>
                   </div>
                   <ol className="events">
-                    {events.map((ev) => {
-                      const text = describe(ev);
-                      if (!text) return null;
+                    {eventLines(events).map(({ key, ev, cls, text }) => {
                       const child = ev.run_id !== root.current;
                       return (
-                        <li key={eventKey(ev)} className={`${ev.type}${child ? " child" : ""}`}>
+                        <li key={key} className={`${cls}${child ? " child" : ""}`}>
                           {child && <span className="who">{ev.agent}</span>}
                           {text}
                         </li>

@@ -11,8 +11,21 @@
 import type { query as sdkQuery } from "@anthropic-ai/claude-agent-sdk";
 import { StringDecoder } from "node:string_decoder";
 import { makeGuard } from "./guard.js";
-import { readDirOptions } from "./options.js";
-import { PROTOCOL_VERSION, type RunEvent, type RunRequest, type RunnerHello, type Usage } from "./protocol.js";
+import {
+  externalAllowedTools,
+  mapExternalMcp,
+  readDirOptions,
+  summarizeTools,
+} from "./options.js";
+import {
+  PROTOCOL_VERSION,
+  type McpServerState,
+  type ProbeMcpRequest,
+  type RunEvent,
+  type RunRequest,
+  type RunnerHello,
+  type Usage,
+} from "./protocol.js";
 
 const STUDIO_PREFIX = "studio.";
 
@@ -25,8 +38,24 @@ export const CANCELLED_BEFORE_START = "cancelled_before_start";
 /** Sau lệnh dừng sớm, đợi bấy nhiêu ms cho SDK tự kết thúc rồi mới đóng cứng. */
 const CLOSE_AFTER_MS = 3000;
 
+/** Nhịp theo dõi trạng thái MCP (ms). Mặc định dùng ở production; test tiêm giá trị nhỏ. */
+export interface McpTiming {
+  /** Lượt chạy thường: chu kỳ hỏi `mcpServerStatus()` khi còn server `pending`. */
+  runPollMs: number;
+  /** Lượt chạy thường: ngừng hỏi sau chừng này ms kể từ lúc bắt đầu chạy. */
+  runTimeoutMs: number;
+  /** Kiểm kết nối: chu kỳ hỏi. */
+  probePollMs: number;
+  /** Kiểm kết nối: hạn chót. */
+  probeTimeoutMs: number;
+}
+
+export const DEFAULT_MCP_TIMING: McpTiming = { runPollMs: 2000, runTimeoutMs: 30_000, probePollMs: 1000, probeTimeoutMs: 30_000 };
+
 export interface RunnerIo {
   query: typeof sdkQuery;
+  /** Nhịp theo dõi MCP; bỏ trống = mặc định. */
+  timing?: Partial<McpTiming>;
   /** Nguồn dòng lệnh (stdin). */
   stdin: AsyncIterable<Buffer | string>;
   /** Ghi một sự kiện ra stdout. */
@@ -80,7 +109,10 @@ export async function runOnce(io: RunnerIo): Promise<number> {
     io.emit({ type: "error", message: "stdin đóng mà không có RunRequest" });
     return 1;
   }
-  const req = JSON.parse(first.value) as RunRequest;
+  const parsed = JSON.parse(first.value) as RunRequest | ProbeMcpRequest;
+  const timing: McpTiming = { ...DEFAULT_MCP_TIMING, ...io.timing };
+  if ("type" in parsed && parsed.type === "probe_mcp") return probeMcp(io, parsed, timing);
+  const req = parsed as RunRequest;
   const { agent } = req;
   const started = Date.now();
 
@@ -89,9 +121,22 @@ export async function runOnce(io: RunnerIo): Promise<number> {
   const studioTools = agent.tools
     .filter((t) => t.startsWith(STUDIO_PREFIX))
     .map((t) => `mcp__studio__${t.slice(STUDIO_PREFIX.length)}`);
-  const mcpServers = req.mcp
-    ? { studio: { type: "http" as const, url: req.mcp.url, headers: { Authorization: `Bearer ${req.mcp.token}` } } }
-    : undefined;
+  // MCP server ngoài: `studio` giữ nguyên cấu hình nội bộ; server ngoài trùng tên bị bỏ (mapExternalMcp ghi chú).
+  const external = mapExternalMcp(req.mcp_servers, io.log);
+  const externalNames = Object.keys(external);
+  const hasExternal = externalNames.length > 0;
+  // Trạng thái phát cho UI: theo thứ tự khai báo, server SDK chưa báo thì vắng.
+  const orderDeclared = (live: McpServerState[]): McpServerState[] =>
+    externalNames.flatMap((n) => live.find((s) => s.name === n) ?? []);
+  const allServers = {
+    ...(req.mcp
+      ? { studio: { type: "http" as const, url: req.mcp.url, headers: { Authorization: `Bearer ${req.mcp.token}` } } }
+      : {}),
+    ...external,
+  };
+  const mcpServers = Object.keys(allServers).length > 0 ? allServers : undefined;
+  // Có server ngoài thì bật ToolSearch: tool MCP được nạp theo nhu cầu thay vì nhét hết vào ngữ cảnh mỗi lượt.
+  const toolSearch = hasExternal ? ["ToolSearch"] : [];
 
   // Chat với lead: một phiên SDK cho cả hội thoại, để lead nhớ phần code đã đọc và đã bàn.
   const session = req.session
@@ -132,9 +177,11 @@ export async function runOnce(io: RunnerIo): Promise<number> {
       ...readDirOptions(req),
       // Giữ cách dùng tool của Claude Code, thêm role prompt của vai.
       systemPrompt: { type: "preset", preset: "claude_code", append: agent.prompt },
-      tools: builtins,
-      allowedTools: [...builtins, ...(req.mcp ? studioTools : [])],
+      tools: [...builtins, ...toolSearch],
+      allowedTools: [...builtins, ...toolSearch, ...(req.mcp ? studioTools : []), ...externalAllowedTools(externalNames)],
       mcpServers,
+      // Chỉ dùng MCP server do runner khai báo, không đọc cấu hình MCP nào khác trên máy.
+      strictMcpConfig: true,
       // Không hỏi ai cả: tool ngoài danh sách bị từ chối.
       permissionMode: "dontAsk",
       // Không đọc settings của người dùng trên máy chạy.
@@ -143,7 +190,8 @@ export async function runOnce(io: RunnerIo): Promise<number> {
       maxBudgetUsd: req.max_budget_usd ?? undefined,
       // Chỉ lưu phiên khi có hội thoại cần nối tiếp.
       persistSession: Boolean(req.session),
-      // Bản đóng gói (runner .exe) không có node_modules: app chỉ đường tới claude.exe.
+      // Bản đóng gói (runner .exe) không có node_modules: app chỉ đường tới claude.exe (bản kèm app là đúng bản của SDK;
+      // bản nhẹ do người dùng chỉ tới phải >= 2.1.326: Rust đã chặn bản cũ trước khi chạy runner).
       pathToClaudeCodeExecutable: io.env.STUDIO_CLAUDE_EXE || undefined,
       hooks: { PreToolUse: [{ hooks: [makeGuard(req.cwd, { gitReadOnly: req.git_read_only === true })] }] },
       // Auto memory (~/.claude/projects/<dự án>/memory/) được đọc bất kể settingSources:
@@ -211,6 +259,56 @@ export async function runOnce(io: RunnerIo): Promise<number> {
     if (!finished) io.log(`đọc stdin lỗi: ${err instanceof Error ? err.message : String(err)}`);
   });
 
+  // Trạng thái MCP server ngoài: phát `mcp_status` (chỉ server ngoài) từ tin init, rồi hỏi lại khi còn server `pending`.
+  let lastMcpSig = "";
+  let mcpTimer: ReturnType<typeof setTimeout> | undefined;
+  let mcpPolling = false;
+  const emitMcp = (servers: McpServerState[]): void => {
+    if (finished) return; // không phát gì sau sự kiện kết thúc
+    const sig = JSON.stringify(servers);
+    if (sig === lastMcpSig) return;
+    lastMcpSig = sig;
+    io.emit({ type: "mcp_status", servers });
+  };
+  const mcpPollStopped = (): boolean => finished || cancelRequested;
+  const pollMcp = async (): Promise<void> => {
+    mcpTimer = undefined;
+    if (mcpPollStopped() || mcpPolling) return;
+    mcpPolling = true;
+    let pending = false;
+    try {
+      const list = await q.mcpServerStatus();
+      if (mcpPollStopped()) return;
+      const servers: McpServerState[] = orderDeclared(
+        list
+          .filter((s) => externalNames.includes(s.name))
+          .map((s) => ({
+            name: s.name,
+            status: s.status,
+            ...(s.error ? { error: s.error } : {}),
+            ...summarizeTools(s.tools),
+          })),
+      );
+      emitMcp(servers);
+      pending = servers.some((s) => s.status === "pending");
+    } catch (err) {
+      io.log(`mcpServerStatus lỗi: ${err instanceof Error ? err.message : String(err)}`);
+      return;
+    } finally {
+      mcpPolling = false;
+    }
+    if (pending && !mcpPollStopped() && Date.now() - started + timing.runPollMs <= timing.runTimeoutMs) {
+      mcpTimer = setTimeout(() => void pollMcp(), timing.runPollMs);
+      mcpTimer.unref?.();
+    }
+  };
+  const onInit = (servers: { name: string; status: string }[]): void => {
+    if (!hasExternal) return;
+    emitMcp(orderDeclared(servers.map((s) => ({ name: s.name, status: s.status }))));
+    // Lấy ngay một lần (kể cả khi đã connected) để có số tool và cờ chỉ-đọc; còn pending thì tiếp tục hỏi theo chu kỳ.
+    void pollMcp();
+  };
+
   try {
     for await (const msg of q) {
       if (cancelRequested && handedOver && !finished && msg.type !== "result" && (retryAfterNext || (reinterruptOnTurn && msg.type !== "system"))) {
@@ -220,6 +318,10 @@ export async function runOnce(io: RunnerIo): Promise<number> {
       }
       if (msg.type !== "system") acked = true;
       switch (msg.type) {
+        case "system": {
+          if (msg.subtype === "init") onInit(msg.mcp_servers ?? []);
+          break;
+        }
         case "assistant": {
           for (const block of msg.message.content) {
             if (block.type === "text" && block.text) io.emit({ type: "text", text: block.text });
@@ -286,7 +388,69 @@ export async function runOnce(io: RunnerIo): Promise<number> {
     return 0;
   } finally {
     if (closeTimer) clearTimeout(closeTimer);
+    if (mcpTimer) clearTimeout(mcpTimer);
     finished = true;
     resultSeen();
+  }
+}
+
+/**
+ * Kiểm kết nối MCP: mở một phiên SDK chỉ với các server cần kiểm, KHÔNG bao giờ đưa tin người dùng (không gọi model),
+ * hỏi `mcpServerStatus()` tới khi không còn `pending` hoặc hết hạn, phát đúng một `mcp_status`, rồi đóng.
+ */
+async function probeMcp(io: RunnerIo, req: ProbeMcpRequest, timing: McpTiming): Promise<number> {
+  const external = mapExternalMcp(req.servers, io.log);
+  const declaredNames = Object.keys(external);
+  if (declaredNames.length === 0) {
+    io.emit({ type: "mcp_status", servers: [] });
+    return 0;
+  }
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  // Generator chỉ chờ cổng rồi kết thúc: không yield tin nào.
+  async function* prompt(): AsyncGenerator<never> {
+    await gate;
+  }
+  let q: ReturnType<typeof sdkQuery> | undefined;
+  try {
+    q = io.query({
+      prompt: prompt(),
+      options: {
+        ...(req.cwd ? { cwd: req.cwd } : {}),
+        tools: [],
+        mcpServers: external,
+        strictMcpConfig: true,
+        permissionMode: "dontAsk",
+        settingSources: [],
+        persistSession: false,
+        pathToClaudeCodeExecutable: io.env.STUDIO_CLAUDE_EXE || undefined,
+        env: { ...io.env, CLAUDE_AGENT_SDK_CLIENT_APP: "koola-studio/0.1", CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1" },
+      },
+    });
+    const deadline = Date.now() + timing.probeTimeoutMs;
+    let servers: McpServerState[] = [];
+    for (;;) {
+      const list = await q.mcpServerStatus();
+      // Giữ thứ tự khai báo; server SDK chưa báo thì coi là còn pending.
+      servers = declaredNames.map((name): McpServerState => {
+        const s = list.find((x) => x.name === name);
+        if (!s) return { name, status: "pending" };
+        return { name, status: s.status, ...(s.error ? { error: s.error } : {}), ...summarizeTools(s.tools) };
+      });
+      if (!servers.some((s) => s.status === "pending") || Date.now() >= deadline) break;
+      await new Promise<void>((resolve) => setTimeout(resolve, timing.probePollMs));
+    }
+    io.emit({ type: "mcp_status", servers });
+    return 0;
+  } catch (err) {
+    io.emit({ type: "error", message: err instanceof Error ? err.message : String(err) });
+    return 1;
+  } finally {
+    release();
+    try {
+      q?.close?.();
+    } catch (err) {
+      io.log(`close lỗi: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 }

@@ -97,11 +97,12 @@ App kiểm tra khi lưu project:
 
 ## Tuỳ chỉnh team và vai
 
-Bấm **Cài đặt** ở đáy thanh bên trái để mở màn hình cài đặt (Esc để đóng) với ba mục:
+Bấm **Cài đặt** ở đáy thanh bên trái để mở màn hình cài đặt (Esc để đóng) với bốn mục:
 
 - **Chung**: API key và cách runner claude-sdk xác thực.
 - **Team**: tạo, sửa, nhân bản team. Team gồm một lead và các thành viên chọn từ danh sách vai; loại `code` (làm trong worktree rồi merge) hoặc `báo cáo`. Team code cần lead không có quyền sửa file và ít nhất một thành viên viết code. Từ tab Team ở cột phải, nút **Sửa team này** mở thẳng team đang dùng.
 - **Vai**: tạo, sửa, nhân bản vai (mô tả, model, mức suy nghĩ, bộ công cụ, số lượt tối đa, lời dặn). Bộ công cụ chọn theo mẫu có sẵn hoặc tuỳ chỉnh từng công cụ ở mục Nâng cao.
+- **MCP**: server MCP ngoài dùng chung cho mọi project (xem mục "MCP ngoài" bên dưới).
 
 Team và vai đóng sẵn sửa được; **Khôi phục mặc định** đưa bản đã sửa về như ban đầu. Mục tự tạo xoá được khi không còn nơi nào dùng (vai không còn trong team nào, team không còn gắn ở project nào). Mã của team/vai không đổi được sau khi tạo. Thay đổi áp dụng từ lượt chạy sau; lượt đang chạy không bị ảnh hưởng.
 
@@ -221,6 +222,43 @@ cargo run -p studio-cli --bin studio -- ws list --team coding
 cargo run -p studio-cli --bin studio -- ws diff <id>
 cargo run -p studio-cli --bin studio -- ws merge <id>      # hoặc: ws discard <id>
 ```
+
+## MCP ngoài
+
+Agent dùng được MCP server ngoài (context engine, figma, web-search…) ngoài các tool của studio. Khai báo ở **Cài đặt > MCP** (dùng chung) hoặc **Sửa project > MCP** (riêng project).
+
+**Hai tầng và ghi đè**
+
+- **Dùng chung** (`mcp.toml`, cạnh thư mục vai của người dùng): áp cho mọi project. Mỗi project có công tắc "Dùng trong project này" cho từng server dùng chung.
+- **Theo project**: nằm trong `projects/<mã>.toml`. Server của project trùng tên với server dùng chung thì đè lên nó (dòng có huy hiệu "đè server dùng chung").
+- Mọi vai trong project nhận tất cả server còn bật của project. Ngoại lệ: server **có ghi** (không tick "chỉ đọc") chỉ được cấp cho vai có Write/Edit.
+
+**Bốn cách thêm**
+
+1. **Nhập từ Claude Code CLI**: giữ nguyên tên server nên dùng lại phiên đăng nhập OAuth mà `claude` đã lưu (phiên gắn với tên server). Đổi tên làm mất phiên đó.
+2. **Lấy từ .mcp.json** (tầng project, project có repo): đọc `.mcp.json` ở gốc repo. Khi thêm project mới, app tự nhận ra file này và hỏi có lấy các server sau khi tạo project không.
+3. **Dán lệnh hoặc JSON**: dán lệnh `claude mcp add …` hoặc JSON; app đọc ra danh sách để chọn. JSON của một server đơn lẻ cần điền thêm tên.
+4. **Thêm thủ công**: form tên, loại (`http`, `sse`, `stdio`), URL hoặc lệnh + tham số, header hoặc biến môi trường.
+
+**Nhập lại** cập nhật các server đã nhập theo nguồn; server không còn trong nguồn được báo "không còn trong <nguồn>" và vẫn giữ nguyên.
+
+**Chỉ đọc và quyền ghi.** App không kiểm được một tool MCP ghi những gì, nên chỉ thêm server bạn tin. Server không tick "chỉ đọc" chỉ đến vai viết code. Context engine không khai báo `readOnly` trong annotation của tool, nên hãy tự tick "chỉ đọc" cho nó nếu muốn mọi vai dùng được. Nút **Kiểm kết nối** tự tick nếu mọi tool của server khai báo `readOnly`.
+
+**Bí mật.** Giá trị header và biến môi trường lưu trong Windows Credential Manager; file TOML chỉ có TÊN khoá, và giá trị không bao giờ quay lại giao diện (ô đã có hiện "đã lưu — để trống để giữ"; gõ giá trị mới để thay). Đừng để token trong URL, hãy dùng header. Server thiếu giá trị bí mật hiện huy hiệu "thiếu bí mật". Trong URL, tham số, giá trị header và giá trị env dùng được `${VAR}` và `${VAR:-mặc định}`, khai triển lúc chạy từ biến môi trường (riêng phần lệnh chạy thì không khai triển). Tên server và tên khoá env/header là duy nhất không phân biệt hoa thường. Giá trị dài quá khoảng 1000 ký tự được tự chia thành nhiều mục trong Credential Manager.
+
+**Kiểm kết nối.** Nút này chạy qua runner, không gọi model, tối đa khoảng 30 giây (server chạy bằng lệnh có thể chậm lần đầu). Kết quả: `connected` (kèm số tool), `needs-auth`, `failed` (kèm lỗi), `pending` (quá 30 giây), `skipped`. Trong form, kiểm dùng nội dung đang gõ (chưa cần lưu); nút **Kiểm** ở danh sách kiểm server đã lưu.
+
+**ToolSearch và "nạp sẵn".** SDK mặc định tải tool MCP theo nhu cầu (ToolSearch/defer) để không phình ngữ cảnh: figma có 52 tool, nạp hết một lần tốn khoảng 53k token. Với server ít tool như context engine, tick **nạp sẵn tool** để tool luôn có trong ngữ cảnh. Kiểm kết nối tự tick khi server có từ 5 tool trở xuống (bấm Lưu để giữ).
+
+**Worktree.** Server khai báo trong `.mcp.json` của repo hoặc dùng đường dẫn tương đối chạy theo thư mục làm việc; với server gắn vào repo (như context engine), kết quả phản ánh repo chính, không phải nhánh đang sửa trong worktree của việc.
+
+**Đăng nhập OAuth.** App chưa đăng nhập OAuth hộ bạn. Khi server báo "Cần đăng nhập", mở `claude` rồi vào `/mcp` > Authenticate; phiên được dùng lại nếu tên server giữ nguyên. Trên Windows, server chạy bằng `npx`/`bun` thường phải khai báo là lệnh `cmd` với tham số `/c`, `npx`, … (form sẽ nhắc bằng một cảnh báo).
+
+**Trạng thái trong lượt chạy.** Đầu mỗi lượt, khung chat hiện một dòng `MCP: tên ✓ N tool · …`; server không kết nối được có dòng cảnh báo riêng và lượt vẫn chạy, chỉ không có tool đó. Tool MCP hiển thị dạng `server › tool`.
+
+**Yêu cầu Claude Code.** `claude.exe` (kèm app hoặc đặt qua `STUDIO_CLAUDE_EXE`) phải từ bản 2.1.326 trở lên, vì MCP server được đưa cho Claude Code qua kênh khởi tạo chứ không qua dòng lệnh (`--mcp-config`), để token không lộ trên danh sách tiến trình. Bản cũ hơn sẽ báo lỗi ngay khi bắt đầu lượt chạy hoặc kiểm kết nối, kèm lời nhắc "cập nhật Claude Code".
+
+**Chưa làm**: đăng nhập OAuth ngay trong app, resources/prompts của MCP, cấp quyền theo từng vai, runtime managed-agents (chưa dùng MCP ngoài).
 
 ## Cây tệp
 

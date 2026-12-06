@@ -73,6 +73,8 @@ pub(crate) fn context_block(
     cwd: &Path,
     ws: Option<&WorkspaceRow>,
     agents: &[AgentDef],
+    // Tên các MCP server ngoài sẽ được gắn vào lượt chạy này.
+    mcp_servers: &[String],
 ) -> String {
     let code = team.kind == TeamKind::Code;
     let mut s = String::from("Bối cảnh do KOOLA_Studio cung cấp:\n");
@@ -152,6 +154,22 @@ pub(crate) fn context_block(
             s.push_str(&format!(
                 "- File chỉ để trên máy, chép từ repo chính và không bao giờ được commit: {}. Đừng đưa nội dung của chúng vào code hay câu trả lời.\n",
                 project.copy_files.join(", ")
+            ));
+        }
+    }
+    if !mcp_servers.is_empty() {
+        s.push_str(&format!(
+            "- Server MCP ngoài dùng được: {} (tool có tên mcp__<server>__<tool>; tìm bằng ToolSearch nếu chưa thấy)\n",
+            mcp_servers.join(", ")
+        ));
+        // Tool MCP gắn với repo (như codebase-retrieval) chỉ thấy repo chính, không thấy worktree của việc.
+        if let Some(repo) = project.repo.as_ref().filter(|r| code && !crate::projects::same_dir(r, cwd)) {
+            s.push_str(&format!(
+                "- Tool MCP gắn với repo (như codebase-retrieval) thấy repo chính {repo}, KHÔNG thấy thay đổi của bạn trong {cwd}: \
+                 đường dẫn chúng trả về thuộc repo chính, hãy đổi tiền tố sang {cwd} rồi Read lại trước khi sửa; \
+                 tool nào hỏi đường dẫn workspace thì đưa {repo}.\n",
+                repo = repo.display(),
+                cwd = cwd.display()
             ));
         }
     }

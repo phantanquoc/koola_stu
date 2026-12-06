@@ -15,8 +15,11 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const build = path.join(root, "build");
 const run = (cmd, args) => execFileSync(cmd, args, { cwd: root, stdio: "inherit", shell: process.platform === "win32" });
 
-const triple = execFileSync("rustc", ["-vV"], { encoding: "utf8" }).match(/^host: (.+)$/m)?.[1];
-if (!triple) throw new Error("không đọc được target triple từ `rustc -vV`");
+// Tên sidecar phải khớp `externalBin` của Tauri theo ĐÍCH build. `tauri build --target …` đặt TAURI_ENV_TARGET_TRIPLE cho
+// beforeBuildCommand; không có thì dùng triple của máy chạy (`rustc -vV`). Lưu ý: file chép từ node của máy này, nên đích
+// khác hệ điều hành/kiến trúc với máy build thì phải chạy bước này trên đúng đích đó.
+const triple = process.env.TAURI_ENV_TARGET_TRIPLE || execFileSync("rustc", ["-vV"], { encoding: "utf8" }).match(/^host: (.+)$/m)?.[1];
+if (!triple) throw new Error("không đọc được target triple (TAURI_ENV_TARGET_TRIPLE hoặc `rustc -vV`)");
 const exe = process.platform === "win32" ? ".exe" : "";
 
 mkdirSync(build, { recursive: true });

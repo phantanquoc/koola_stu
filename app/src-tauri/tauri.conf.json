@@ -6,8 +6,8 @@
   "build": {
     "frontendDist": "../dist",
     "devUrl": "http://localhost:1420",
-    "beforeDevCommand": "npm run dev",
-    "beforeBuildCommand": "npm run build"
+    "beforeDevCommand": "npm --prefix ../runner-claude run build && npm run dev",
+    "beforeBuildCommand": "npm --prefix ../runner-claude run package && npm run build"
   },
   "app": {
     "windows": [

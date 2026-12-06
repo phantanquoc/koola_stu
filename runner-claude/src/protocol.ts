@@ -1,5 +1,17 @@
 // Giao thức với backend Rust. Giữ khớp với crates/studio-core/src/protocol.rs.
 
+/**
+ * Phiên bản giao thức stdin/stdout giữa Rust và runner. Giữ khớp `PROTOCOL_VERSION` trong
+ * crates/studio-runtime/src/claude_sdk.rs. Tăng khi đổi cách nói chuyện (v2: request một dòng + stdin mở + lệnh cancel).
+ */
+export const PROTOCOL_VERSION = 2;
+
+/** Dòng đầu tiên runner ghi ra stdout ngay khi chạy, trước khi chờ RunRequest. Không phải RunEvent; Rust không chuyển tiếp. */
+export interface RunnerHello {
+  type: "ready";
+  protocol: number;
+}
+
 export type RuntimeKind = "claude-sdk" | "managed-agents";
 
 export interface AgentDef {
@@ -41,4 +53,20 @@ export type RunEvent =
   | { type: "tool_result"; tool_use_id: string; is_error: boolean; content: string }
   | { type: "usage"; usage: Usage }
   | { type: "done"; result: string; num_turns: number; cost_usd: number | null; usage: Usage; duration_ms: number }
-  | { type: "error"; message: string };
+  | {
+      type: "error";
+      message: string;
+      /** Có khi lỗi đến từ kết quả của SDK (hết ngân sách, hết lượt, bị dừng...): chi phí tích luỹ của PHIÊN SDK tới lúc đó. */
+      cost_usd?: number | null;
+      usage?: Usage;
+      num_turns?: number;
+      /** Subtype kết quả của SDK, ví dụ error_max_budget_usd, error_during_execution. */
+      subtype?: string;
+    };
+
+/**
+ * Lệnh điều khiển Rust gửi cho runner sau dòng RunRequest (stdin GIỮ MỞ suốt lượt chạy).
+ * `cancel`: dừng nhẹ (interrupt); runner trả sự kiện `error` kèm chi phí rồi thoát.
+ * Rust đóng stdin khi lượt chạy đã xong; đóng sớm hơn (trước khi có kết quả) cũng được hiểu là dừng.
+ */
+export type ControlMessage = { type: "cancel" };

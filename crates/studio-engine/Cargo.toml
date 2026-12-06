@@ -21,3 +21,4 @@ toml_edit = "0.25"
 
 [dev-dependencies]
 reqwest.workspace = true
+async-trait.workspace = true

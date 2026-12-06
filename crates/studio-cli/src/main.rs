@@ -196,7 +196,7 @@ async fn open_engine(cli: &Cli, runner_entry: PathBuf) -> Result<Arc<studio_engi
                 RunEvent::Done { cost_usd, num_turns, .. } => {
                     format!("xong, {num_turns} lượt, {}", cost_usd.map(|c| format!("${c:.4}")).unwrap_or_default())
                 }
-                RunEvent::Error { message } => format!("lỗi: {message}"),
+                RunEvent::Error { message, .. } => format!("lỗi: {message}"),
                 _ => return,
             };
             eprintln!("[{}] {line}", u.agent);
@@ -379,7 +379,7 @@ async fn run_one(
             record["commit"] = json!(sha);
             record["result_chars"] = json!(result.chars().count());
         }
-        Some(RunEvent::Error { message }) => {
+        Some(RunEvent::Error { message, .. }) => {
             eprintln!("=== lỗi: {message}");
             record["status"] = json!("error");
             record["error"] = json!(message);

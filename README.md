@@ -6,7 +6,7 @@ Tên cũ là Agent Studio; app chỉ đổi tên hiển thị. Mã định danh 
 
 Vòng lặp agent chạy sau trait `AgentRuntime`, hiện có hai adapter:
 
-- `claude-sdk`: tiến trình con `runner-claude/` (TypeScript + Claude Agent SDK), nói chuyện với Rust bằng JSON lines qua stdio.
+- `claude-sdk`: tiến trình con `runner-claude/` (TypeScript + Claude Agent SDK), nói chuyện với Rust bằng JSON lines qua stdio: runner ghi dòng bắt tay `{"type":"ready","protocol":2}` ngay khi chạy (hằng `PROTOCOL_VERSION` ở hai phía; Rust không chuyển tiếp dòng này); không thấy dòng đó trong 15 giây (runner cũ vốn đợi stdin đóng) hoặc sai phiên bản thì Rust tắt cây tiến trình và báo lỗi "runner không đúng phiên bản giao thức…" thay vì treo. Sau đó Rust ghi `RunRequest` thành MỘT dòng vào stdin và GIỮ stdin mở, runner ghi `RunEvent` ra stdout (mỗi dòng một JSON). Các dòng sau trên stdin là lệnh điều khiển: `{"type":"cancel"}` bảo runner dừng nhẹ (interrupt SDK) và trả sự kiện `error` kèm chi phí; stdin đóng trước khi có kết quả (Rust chết hoặc bỏ lượt chạy) cũng được hiểu là dừng. Xong lượt, Rust đóng stdin. Dòng điều khiển sai dạng bị runner bỏ qua (ghi chú ra stderr). Sự kiện `error` có thể mang thêm `cost_usd`, `usage`, `num_turns`, `subtype` (tuỳ chọn; runner cũ và Managed Agents không có).
 - `managed-agents`: Claude Managed Agents (beta), Rust gọi thẳng REST + SSE. Vòng lặp và container chạy trên cloud của Anthropic.
 
 Kế hoạch đầy đủ nằm trong doc "Kế hoạch dựng KOOLA_Studio cho team (v2 – backend Rust)".
@@ -167,6 +167,8 @@ Nấc tự động đặt bằng `autonomy` trong `projects/<mã>.toml`:
 
 Mỗi lượt chat của lead có trần $3, lượt thực hiện của lead có trần $5, và mỗi lượt con (coder, tester, reviewer) có trần $2.
 
+**Chi phí.** `total_cost_usd` của Agent SDK là số TÍCH LUỸ theo phiên và đi tiếp qua `resume`, nên engine tách ra chi phí riêng từng lượt: mỗi lượt lead trong hội thoại lưu `runs.session_id`, `runs.session_cost_usd` (tổng SDK báo khi lượt kết thúc) và `runs.cost_usd` = tổng này trừ tổng của lượt trước đó cùng phiên (lượt trước phải biết tổng). Không có lượt trước, hoặc hiệu âm (phiên bị đặt lại) thì `cost_usd` = tổng. Chỉ runtime báo tổng tích luỹ theo phiên (`claude-sdk`) mới lưu `session_id` và tính theo hiệu; Managed Agents báo chi phí của riêng từng session nên giữ nguyên số đã báo. Lượt con và lượt không có phiên cũng giữ `cost_usd` = số runtime báo. Lượt lỗi (hết ngân sách, hết lượt…) và lượt bị dừng cũng ghi chi phí, số lượt và token nếu runner báo được. Mỗi lượt chat trong khung chat hiện tổng của cả team: `team_cost_usd` = chi phí lead (`lead_cost_usd`) + mọi lượt con cháu (`members_cost_usd`, theo `parent_run_id`). Còn lượt đã xong mà không rõ chi phí (`unknown_cost_runs` > 0) thì số hiển thị là cận dưới ("≥ $X"). Giới hạn: lượt bị tắt cứng (runner không phản hồi lệnh dừng trong thời gian chờ) ghi chi phí NULL (không rõ); lượt kế tiếp của cùng phiên CÓ THỂ gánh phần chi phí đó (chỉ khi lượt bị tắt đã tiêu thêm so với lượt trước đó) vì được tính theo hiệu với lượt gần nhất còn biết tổng. Migration `20261205000008_cost_accounting.sql` điền lại lịch sử: các lượt trong hội thoại được gán `session_id` HIỆN TẠI của hội thoại (engine chỉ đổi session_id khi hội thoại chưa có lượt nào xong, mà lượt lỗi/dừng cũ không có chi phí, nên heuristic này đúng với dữ liệu hiện có), rồi `cost_usd` được đổi từ tổng sang hiệu so với lượt có chi phí liền trước trong hội thoại (hiệu âm thì giữ tổng). Backfill chỉ đụng các lượt `runtime = 'claude-sdk'`. Migration 008 cũng đánh dấu lỗi mọi lượt còn `running` sót lại (đúng như engine làm khi mở app) và thêm chỉ mục duy nhất `runs_one_running_turn` (mỗi hội thoại một lượt đang chạy; việc mở lượt còn nằm trong một khoá nên hai lượt đồng thời thì đúng một lượt thành công).
+
 ### Các bước của một việc
 
 Một yêu cầu đi qua các bước sau:
@@ -178,7 +180,7 @@ Một yêu cầu đi qua các bước sau:
 5. Bạn bấm **Merge**: app merge `--no-ff` vào nhánh gốc ngay trong repo của bạn (phải đang checkout nhánh gốc và không có thay đổi chưa commit), rồi xoá worktree và nhánh việc. Có xung đột thì app huỷ merge và báo file xung đột. App **không push**.
 6. Chưa ưng diff: gõ phản hồi vào ô **Yêu cầu sửa thêm** của việc đó. Lead làm tiếp trên đúng nhánh, không tạo việc mới. Từ dòng lệnh: `studio team --team coding --workspace <tên-việc> --prompt "..."`.
 
-Nút **Dừng** ở tab **Việc** (hiện khi việc đang có lượt chạy; `stop_workspace`) dừng mọi lượt đang chạy của việc đó (lead và lượt con) rồi chờ chúng dừng hẳn; việc, worktree và thay đổi giữ nguyên, làm tiếp được bằng "Làm tiếp". Không có lượt nào đang chạy thì báo lỗi. Nút **Dừng** ở tab Chạy dừng lượt đang chạy cùng mọi lượt con của nó, và tắt cả cây tiến trình runner. Lượt bị dừng có trạng thái `cancelled`; phần đã sửa trong worktree vẫn được commit lên nhánh việc để bạn xem lại.
+Nút **Dừng** ở tab **Việc** (hiện khi việc đang có lượt chạy; `stop_workspace`) dừng mọi lượt đang chạy của việc đó (lead và lượt con) rồi chờ chúng dừng hẳn; việc, worktree và thay đổi giữ nguyên, làm tiếp được bằng "Làm tiếp". Không có lượt nào đang chạy thì báo lỗi. Nút **Dừng** ở tab Chạy dừng lượt đang chạy cùng mọi lượt con của nó (con trước, cha sau). Dừng nhẹ: engine báo runtime dừng, runner interrupt SDK và trả về chi phí đã tiêu, rồi tự thoát (cây tiến trình không bị tắt cưỡng bức trong trường hợp này); với SDK thật thường là đường interrupt: SDK trả kết quả và chi phí được ghi đúng như SDK báo (có thể bằng 0). Đường hiếm hơn: dừng trước khi tin tới SDK thì tin không bao giờ được đưa đi (chi phí 0; cũng là kết quả khi dừng ngay trong lúc bắt tay với runner), dừng sau khi đưa tin mà SDK chưa nhận lượt thì interrupt được gửi lại, interrupt lỗi thì thử lại một lần. Lượt đang bị dừng không giao thêm được việc con (assign_task bị từ chối), và tới hạn chót engine gom lại các lượt con còn chạy. Runner không phản hồi trong `CANCEL_GRACE` (10 giây) thì bị tắt cứng cả cây (chi phí lượt đó thành NULL), và engine còn một hạn chót cứng (thêm 2 giây) để abort. Bấm Dừng nhiều lần không gửi lại tín hiệu và không đặt lại hạn chót. Runtime Managed Agents dừng ngay như trước. Lượt bị dừng có trạng thái `cancelled`; phần đã sửa trong worktree vẫn được commit lên nhánh việc để bạn xem lại.
 
 Ràng buộc an toàn:
 
@@ -255,11 +257,15 @@ cargo run -p studio-cli --bin studio -- team --agent tech-lead --team coding --b
 
 ## Đóng gói bản cài
 
+`tauri.conf.json` nối sẵn runner vào build: `beforeBuildCommand` chạy `npm --prefix ../runner-claude run package` (đóng gói lại sidecar `runner-claude-<triple>.exe`) trước `npm run build` của giao diện, còn `beforeDevCommand` chạy `npm --prefix ../runner-claude run build` (biên dịch `runner-claude/dist`) trước `npm run dev`, nên bản phát hành và bản dev luôn dùng runner mới. Dùng sidecar cũ thì lượt chạy báo lỗi giao thức ngay thay vì treo.
+
+Điều kiện để `npm run package` chạy được: đã `npm install` trong `runner-claude`, và `rustc` dùng toolchain MSVC (`RUSTUP_TOOLCHAIN=stable-x86_64-pc-windows-msvc`). Tên sidecar lấy từ `TAURI_ENV_TARGET_TRIPLE` khi Tauri đặt (`tauri build --target …`), không có thì từ triple của máy (`rustc -vV`), nên khớp với `externalBin`; lưu ý file được chép từ `node` của máy build, nên đích khác hệ điều hành/kiến trúc phải đóng gói trên đúng đích.
+
 Runner được đóng gói thành một file chạy độc lập (Node SEA, khoảng 87 MB), nên máy người dùng không cần cài Node. Claude Code (`claude.exe` của Agent SDK, khoảng 422 MB) là file riêng; có hai cách phát hành:
 
 ```sh
 export RUSTUP_TOOLCHAIN=stable-x86_64-pc-windows-msvc
-cd runner-claude && npm run package && cd ..      # → app/src-tauri/binaries/runner-claude-<triple>.exe
+cd runner-claude && npm run package && cd ..      # → app/src-tauri/binaries/runner-claude-<triple>.exe (tauri build tự chạy bước này)
 
 cd app
 # Bản nhẹ: không kèm claude.exe. Người dùng đặt STUDIO_CLAUDE_EXE trỏ tới claude.exe, hoặc chỉ dùng managed-agents.

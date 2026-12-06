@@ -40,7 +40,7 @@ use serde_json::{Value, json};
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use studio_core::{AgentDef, McpAccess, RunEvent, RunRequest, RuntimeKind, SessionSpec, TeamKind, Usage};
-use studio_runtime::{AgentRuntime, ClaudeSdkRuntime, ManagedAgentsConfig, ManagedAgentsRuntime};
+use studio_runtime::{AgentRuntime, CANCEL_GRACE, CancelSignal, ClaudeSdkRuntime, ManagedAgentsConfig, ManagedAgentsRuntime};
 use tokio::sync::{mpsc, watch};
 
 #[derive(Debug, Clone)]
@@ -253,6 +253,65 @@ const RUN_COLUMNS: &str = "id, team, team_template, agent, runtime, model, promp
 
 const SETTING_SDK_USES_KEY: &str = "claude_sdk_uses_api_key";
 
+/// Subtype runner báo khi dừng trước khi tin người dùng tới SDK. Giữ khớp `CANCELLED_BEFORE_START` trong runner-claude/src/run.ts.
+const CANCELLED_BEFORE_START: &str = "cancelled_before_start";
+
+/// Đoạn đệm sau thời gian chờ dừng nhẹ: runtime tự tắt cứng đúng hạn, engine abort sau thêm đoạn này nếu nó vẫn chưa xong.
+const CANCEL_MARGIN: Duration = Duration::from_secs(2);
+
+/// Một lượt chạy đang chạy: kênh dừng nhẹ tới runtime và abort làm hạn chót cứng.
+struct ActiveRun {
+    cancel: watch::Sender<bool>,
+    abort: tokio::task::AbortHandle,
+    /// Thời gian chờ dừng nhẹ mà lượt này được chạy với (hạn chót cứng dùng đúng giá trị này, không phải giá trị hiện tại).
+    grace: Duration,
+    /// Đã gửi yêu cầu dừng (gửi lại không đặt lại hạn chót).
+    signalled: bool,
+}
+
+type ActiveMap = Arc<Mutex<HashMap<String, ActiveRun>>>;
+
+/// Yêu cầu dừng một lượt đang chạy. `None`: lượt không (còn) chạy. `Some(true)`: lần đầu (đã gửi tín hiệu và hẹn hạn chót cứng).
+/// `Some(false)`: đã yêu cầu trước đó, không gửi lại và không đặt lại hạn chót.
+fn signal_run(active: &ActiveMap, cancelled: &Arc<Mutex<HashSet<String>>>, run_id: &str) -> Option<bool> {
+    let (abort, grace) = {
+        let mut map = active.lock().unwrap();
+        let run = map.get_mut(run_id)?;
+        if run.signalled {
+            return Some(false);
+        }
+        run.signalled = true;
+        cancelled.lock().unwrap().insert(run_id.to_string());
+        let _ = run.cancel.send(true);
+        (run.abort.clone(), run.grace)
+    };
+    // Hạn chót cứng: runtime phải tự dừng trong `grace`; quá hạn cộng đoạn đệm thì abort (lượt đã xong thì abort vô hại).
+    tokio::spawn(async move {
+        tokio::time::sleep(grace + CANCEL_MARGIN).await;
+        abort.abort();
+    });
+    Some(true)
+}
+
+/// Lượt `id` và mọi lượt con cháu đang chạy (gốc đứng đầu, con cháu theo thứ tự rộng dần).
+async fn running_tree(pool: &SqlitePool, id: &str) -> Result<Vec<String>> {
+    let mut targets = vec![id.to_string()];
+    let mut i = 0;
+    while i < targets.len() {
+        let children: Vec<String> = sqlx::query_scalar("SELECT id FROM runs WHERE parent_run_id = ? AND status = 'running'")
+            .bind(&targets[i])
+            .fetch_all(pool)
+            .await?;
+        for c in children {
+            if !targets.contains(&c) {
+                targets.push(c);
+            }
+        }
+        i += 1;
+    }
+    Ok(targets)
+}
+
 /// Ai đang gọi tool studio: gắn với token MCP của một lượt chạy.
 #[derive(Debug, Clone)]
 pub(crate) struct Caller {
@@ -275,10 +334,15 @@ pub struct Engine {
     mcp_url: String,
     callers: Mutex<HashMap<String, Caller>>,
     outcomes: Mutex<HashMap<String, watch::Receiver<Option<RunOutcome>>>>,
-    /// Huỷ task runtime của lượt đang chạy (drop future → runtime tắt cả cây tiến trình).
-    aborts: Mutex<HashMap<String, tokio::task::AbortHandle>>,
+    /// Điều khiển dừng của từng lượt đang chạy: tín hiệu dừng nhẹ cho runtime, và abort làm hạn chót cứng
+    /// (drop future → runtime tắt cả cây tiến trình).
+    active: ActiveMap,
+    /// Tuần tự hoá việc mở lượt lead trong hội thoại (kiểm rảnh, chọn phiên, ghi dòng lượt chạy).
+    turn_lock: tokio::sync::Mutex<()>,
+    /// Thời gian chờ dừng nhẹ; mặc định `CANCEL_GRACE`, đổi được để test.
+    cancel_grace: Mutex<Duration>,
     /// Lượt bị người dùng dừng, để ghi trạng thái `cancelled` thay vì `error`.
-    cancelled: Mutex<HashSet<String>>,
+    cancelled: Arc<Mutex<HashSet<String>>>,
     /// Số dòng của tệp chưa theo dõi (cây tệp hỏi lại trạng thái mỗi vài giây).
     line_cache: studio_workspace::files::LineCache,
     /// Một khoá chung (mọi project) tuần tự hoá những thao tác cùng đụng repo của người dùng hoặc trạng thái "có lượt chạy hay không"
@@ -319,8 +383,10 @@ impl Engine {
             mcp_url,
             callers: Mutex::new(HashMap::new()),
             outcomes: Mutex::new(HashMap::new()),
-            aborts: Mutex::new(HashMap::new()),
-            cancelled: Mutex::new(HashSet::new()),
+            active: Arc::new(Mutex::new(HashMap::new())),
+            turn_lock: tokio::sync::Mutex::new(()),
+            cancel_grace: Mutex::new(CANCEL_GRACE),
+            cancelled: Arc::new(Mutex::new(HashSet::new())),
             line_cache: Default::default(),
             direct_lock: tokio::sync::Mutex::new(()),
         });
@@ -449,6 +515,12 @@ impl Engine {
         if !team.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
             bail!("mã project chỉ gồm chữ, số, '-' và '_'");
         }
+        // Lượt cha đã được yêu cầu dừng (đang trong thời gian chờ dừng nhẹ): không giao thêm việc, kẻo lượt con thoát khỏi nút Dừng.
+        if let Some(p) = parent
+            && self.active.lock().unwrap().get(&p.run_id).is_some_and(|r| r.signalled)
+        {
+            bail!("lượt cha đang bị dừng; không giao thêm việc");
+        }
         let depth = parent.map_or(0, |p| p.depth + 1);
         let parent_run_id = parent.map(|p| p.run_id.clone());
         let project = self
@@ -530,9 +602,21 @@ impl Engine {
             }
         }
 
-        sqlx::query(
+        // Kiểm lượt cha NGAY trước khi ghi dòng lượt con: các bước trên có thể chờ rất lâu (khoá `direct_lock`, tạo worktree), đủ để
+        // lượt cha bị dừng và kết thúc trong lúc đó. Không có điểm await giữa lần kiểm này và lúc câu INSERT được phát đi; thêm vào đó
+        // chính câu INSERT chỉ ghi khi dòng lượt cha vẫn 'running' (kiểm trong cùng câu lệnh, không có khoảng hở với DB).
+        if let Some(p) = parent {
+            match self.active.lock().unwrap().get(&p.run_id) {
+                Some(r) if r.signalled => bail!("lượt cha đang bị dừng; không giao thêm việc"),
+                Some(_) => {}
+                None => bail!("lượt cha đã kết thúc; không giao thêm việc"),
+            }
+        }
+        let inserted = sqlx::query(
             "INSERT INTO runs (id, team, team_template, agent, runtime, model, prompt, worktree, parent_run_id, depth, \
-             workspace_id, conversation_id, turn, user_message, lead_workspace_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             workspace_id, conversation_id, turn, user_message, lead_workspace_id, session_id) \
+             SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? \
+             WHERE ? IS NULL OR EXISTS (SELECT 1 FROM runs p WHERE p.id = ? AND p.status = 'running')",
         )
         .bind(&id)
         .bind(&team)
@@ -549,8 +633,22 @@ impl Engine {
         .bind(extras.turn)
         .bind(&extras.user_message)
         .bind(&extras.lead_workspace)
+        // Chỉ runtime báo tổng tích luỹ theo phiên (claude-sdk) mới lưu phiên để tính chi phí theo hiệu giữa các lượt.
+        .bind(extras.session.as_ref().filter(|_| runtime.reports_session_total()).map(|s| s.id.clone()))
+        .bind(&parent_run_id)
+        .bind(&parent_run_id)
         .execute(&self.pool)
-        .await?;
+        .await
+        .map_err(|e| match &e {
+            // Chốt chặn cuối của `spawn_turn`: chỉ mục `runs_one_running_turn` (mỗi hội thoại một lượt đang chạy).
+            sqlx::Error::Database(db) if extras.conversation_id.is_some() && db.is_unique_violation() => {
+                anyhow::anyhow!(conversations::BUSY_MESSAGE)
+            }
+            _ => anyhow::Error::from(e),
+        })?;
+        if inserted.rows_affected() == 0 {
+            bail!("lượt cha đã kết thúc; không giao thêm việc");
+        }
         // Từ đây lượt đã được ghi là đang chạy: Commit/Bỏ thay đổi sẽ thấy và từ chối, không cần giữ khoá nữa.
         drop(direct_guard);
 
@@ -620,8 +718,18 @@ impl Engine {
         let agent = req.agent.name.clone();
         let token = req.mcp.as_ref().map(|m| m.token.clone());
         let (tx, mut rx) = mpsc::channel(256);
-        let task = tokio::spawn(async move { runtime.run(req, tx).await });
-        self.aborts.lock().unwrap().insert(id.clone(), task.abort_handle());
+        let grace = *self.cancel_grace.lock().unwrap();
+        let (cancel_tx, cancel_signal) = CancelSignal::channel(grace);
+        let task = tokio::spawn(async move { runtime.run_with_cancel(req, tx, cancel_signal).await });
+        let parent_signalled = {
+            let mut active = self.active.lock().unwrap();
+            active.insert(id.clone(), ActiveRun { cancel: cancel_tx, abort: task.abort_handle(), grace, signalled: false });
+            // Lượt cha bị yêu cầu dừng giữa lúc lượt con được ghi và lúc nó đăng ký ở đây: `cancel_run` chưa thấy nó, nên tự dừng luôn.
+            parent_run_id.as_ref().is_some_and(|p| active.get(p).is_some_and(|r| r.signalled))
+        };
+        if parent_signalled {
+            signal_run(&self.active, &self.cancelled, &id);
+        }
 
         let mut seq = 0i64;
         let mut summed = Usage::default();
@@ -643,7 +751,8 @@ impl Engine {
             {
                 tracing::error!(run_id = %id, "không ghi được sự kiện: {e}");
             }
-            if event.is_terminal() {
+            // Giữ sự kiện kết thúc ĐẦU TIÊN (mang chi phí của nó), kể cả khi engine abort sau đó.
+            if event.is_terminal() && terminal.is_none() {
                 terminal = Some(event.clone());
             }
             (self.sink)(StudioEvent::Run(RunUpdate {
@@ -654,13 +763,16 @@ impl Engine {
                 event,
             }));
         }
-        match task.await {
-            Ok(Err(e)) => terminal = Some(RunEvent::Error { message: format!("{e:#}") }),
-            Err(e) if e.is_cancelled() => terminal = Some(RunEvent::Error { message: "người dùng đã dừng lượt chạy".into() }),
-            Err(e) => terminal = Some(RunEvent::Error { message: format!("runtime bị huỷ: {e}") }),
-            Ok(Ok(())) => {}
+        let fallback = match task.await {
+            Ok(Err(e)) => Some(RunEvent::error(format!("{e:#}"))),
+            Err(e) if e.is_cancelled() => Some(RunEvent::error("người dùng đã dừng lượt chạy")),
+            Err(e) => Some(RunEvent::error(format!("runtime bị huỷ: {e}"))),
+            Ok(Ok(())) => None,
+        };
+        if terminal.is_none() {
+            terminal = fallback;
         }
-        self.aborts.lock().unwrap().remove(&id);
+        self.active.lock().unwrap().remove(&id);
         let cancelled = self.cancelled.lock().unwrap().remove(&id);
         if let Some(t) = token {
             self.callers.lock().unwrap().remove(&t);
@@ -735,6 +847,45 @@ impl Engine {
         let _ = done_tx.send(Some(outcome));
     }
 
+    /// Chi phí RIÊNG của lượt và tổng tích luỹ của phiên, từ số tổng SDK báo khi lượt kết thúc.
+    ///
+    /// `total_cost_usd` của SDK là tích luỹ theo phiên và đi tiếp qua `resume`. Lượt có phiên (lead trong hội thoại) lưu
+    /// `session_cost_usd = tổng` và `cost_usd = tổng - session_cost_usd của lượt trước đó cùng phiên` (lượt trước có biết
+    /// tổng). Không có lượt trước, hoặc hiệu âm (phiên bị đặt lại): `cost_usd = tổng`. Lượt không phiên (lượt con) giữ nguyên tổng.
+    /// Không biết tổng (bị tắt cứng) thì cả hai đều NULL; lượt kế tiếp của phiên CÓ THỂ gánh phần đã tiêu mà ta không thấy
+    /// (chỉ khi lượt bị tắt đã tiêu thêm so với lượt trước đó).
+    async fn turn_cost(&self, id: &str, reported: Option<f64>) -> (Option<f64>, Option<f64>) {
+        let Some(total) = reported else { return (None, None) };
+        let lookup = async {
+            let row: Option<(Option<String>, String, i64)> =
+                sqlx::query_as("SELECT session_id, started_at, rowid FROM runs WHERE id = ?").bind(id).fetch_optional(&self.pool).await?;
+            let Some((Some(session), started_at, rowid)) = row else { return Ok::<_, sqlx::Error>((Some(total), None)) };
+            let prev: Option<f64> = sqlx::query_scalar(
+                "SELECT session_cost_usd FROM runs WHERE session_id = ?1 AND session_cost_usd IS NOT NULL AND id <> ?2 \
+                 AND (started_at < ?3 OR (started_at = ?3 AND rowid < ?4)) ORDER BY started_at DESC, rowid DESC LIMIT 1",
+            )
+            .bind(&session)
+            .bind(id)
+            .bind(&started_at)
+            .bind(rowid)
+            .fetch_optional(&self.pool)
+            .await?
+            .flatten();
+            let own = match prev {
+                Some(p) if total >= p => total - p,
+                _ => total,
+            };
+            Ok((Some(own), Some(total)))
+        };
+        match lookup.await {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(run_id = %id, "không tính được chi phí riêng của lượt: {e}");
+                (Some(total), None)
+            }
+        }
+    }
+
     async fn finish(
         &self,
         id: &str,
@@ -745,7 +896,7 @@ impl Engine {
         cancelled: bool,
     ) -> Result<RunOutcome> {
         match terminal {
-            Some(RunEvent::Done { result, num_turns, cost_usd, usage, .. }) => {
+            Some(RunEvent::Done { result, num_turns, cost_usd: reported, usage, .. }) => {
                 let mut result = result;
                 if let Some(note) = &commit.note {
                     result.push_str(&format!("\n\n({note})"));
@@ -756,8 +907,9 @@ impl Engine {
                 };
                 // Runner TS báo tổng token; Managed Agents cộng dồn từ từng lần gọi model.
                 let u = if usage.input_tokens + usage.output_tokens > 0 { usage } else { summed };
+                let (cost_usd, session_cost_usd) = self.turn_cost(id, reported).await;
                 sqlx::query(
-                    "UPDATE runs SET status = ?, error = ?, result = ?, num_turns = ?, cost_usd = ?, input_tokens = ?, \
+                    "UPDATE runs SET status = ?, error = ?, result = ?, num_turns = ?, cost_usd = ?, session_cost_usd = ?, input_tokens = ?, \
                      output_tokens = ?, cache_read_input_tokens = ?, cache_creation_input_tokens = ?, commit_sha = ?, \
                      finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?",
                 )
@@ -766,6 +918,7 @@ impl Engine {
                 .bind(&result)
                 .bind(num_turns as i64)
                 .bind(cost_usd)
+                .bind(session_cost_usd)
                 .bind(u.input_tokens as i64)
                 .bind(u.output_tokens as i64)
                 .bind(u.cache_read_input_tokens as i64)
@@ -778,24 +931,44 @@ impl Engine {
             }
             other => {
                 let status = if cancelled { "cancelled" } else { "error" };
-                let mut msg = match other {
-                    Some(RunEvent::Error { message }) => message,
-                    _ => "lượt chạy kết thúc không rõ lý do".into(),
+                let (mut msg, reported, usage, num_turns, subtype) = match other {
+                    Some(RunEvent::Error { message, cost_usd, usage, num_turns, subtype }) => (message, cost_usd, usage, num_turns, subtype),
+                    _ => ("lượt chạy kết thúc không rõ lý do".to_string(), None, None, None, None),
                 };
                 if let Some(e) = &commit.error {
                     msg.push_str(&format!("; {e}"));
                 }
+                // Lỗi và dừng cũng ghi số đã tiêu (hết ngân sách, hết lượt, dừng nhẹ); token theo sự kiện, không có thì theo cộng dồn.
+                let u = match usage {
+                    Some(u) if u.input_tokens + u.output_tokens > 0 => u,
+                    _ => summed,
+                };
+                // Dừng trước khi tin tới SDK: chưa tiêu gì nên chi phí riêng của lượt là 0, còn tổng phiên không đổi so với lượt trước
+                // (không ghi session_cost_usd để lượt kế vẫn trừ đúng vào tổng của lượt gần nhất còn biết).
+                let (cost_usd, session_cost_usd) = if subtype.as_deref() == Some(CANCELLED_BEFORE_START) {
+                    (Some(0.0), None)
+                } else {
+                    self.turn_cost(id, reported).await
+                };
                 sqlx::query(
-                    "UPDATE runs SET status = ?, error = ?, commit_sha = ?, \
+                    "UPDATE runs SET status = ?, error = ?, commit_sha = ?, num_turns = ?, cost_usd = ?, session_cost_usd = ?, \
+                     input_tokens = ?, output_tokens = ?, cache_read_input_tokens = ?, cache_creation_input_tokens = ?, \
                      finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?",
                 )
                 .bind(status)
                 .bind(&msg)
                 .bind(&commit.sha)
+                .bind(num_turns.map(i64::from))
+                .bind(cost_usd)
+                .bind(session_cost_usd)
+                .bind(u.input_tokens as i64)
+                .bind(u.output_tokens as i64)
+                .bind(u.cache_read_input_tokens as i64)
+                .bind(u.cache_creation_input_tokens as i64)
                 .bind(id)
                 .execute(&self.pool)
                 .await?;
-                Ok(RunOutcome { run_id: id.into(), agent: agent.into(), status: status.into(), result: None, error: Some(msg), cost_usd: None })
+                Ok(RunOutcome { run_id: id.into(), agent: agent.into(), status: status.into(), result: None, error: Some(msg), cost_usd })
             }
         }
     }
@@ -854,31 +1027,47 @@ impl Engine {
         Ok(Some(RunDetail { run, events }))
     }
 
-    /// Người dùng dừng một lượt chạy và mọi lượt con đang chạy của nó. Trả về số lượt đã dừng.
+    /// Đổi thời gian chờ dừng nhẹ cho các lượt chạy bắt đầu SAU lời gọi này (dùng trong test).
+    pub fn set_cancel_grace(&self, grace: Duration) {
+        *self.cancel_grace.lock().unwrap() = grace;
+    }
+
+    /// Người dùng dừng một lượt chạy và mọi lượt con đang chạy của nó. Trả về số lượt đang được dừng.
+    ///
+    /// Dừng nhẹ: runtime được báo dừng và có tối đa `cancel_grace` để trả sự kiện kết thúc kèm chi phí đã tiêu
+    /// (lượt chuyển sang `cancelled` khi xong, không phải ngay lúc gọi). Quá `cancel_grace` + đoạn đệm mà lượt chưa xong thì abort.
+    /// Gọi lại khi lượt đã được yêu cầu dừng thì không gửi lại tín hiệu, không đặt lại hạn chót.
     pub async fn cancel_run(&self, id: &str) -> Result<usize> {
-        let mut targets = vec![id.to_string()];
-        let mut i = 0;
-        while i < targets.len() {
-            let children: Vec<String> =
-                sqlx::query_scalar("SELECT id FROM runs WHERE parent_run_id = ? AND status = 'running'")
-                    .bind(&targets[i])
-                    .fetch_all(&self.pool)
-                    .await?;
-            targets.extend(children);
-            i += 1;
-        }
+        let targets = running_tree(&self.pool, id).await?;
         let mut stopped = 0;
+        let mut fresh = false;
         // Dừng con trước để lượt cha không kịp giao thêm việc.
         for run_id in targets.iter().rev() {
-            let handle = self.aborts.lock().unwrap().get(run_id).cloned();
-            if let Some(h) = handle {
-                self.cancelled.lock().unwrap().insert(run_id.clone());
-                h.abort();
+            if let Some(first) = signal_run(&self.active, &self.cancelled, run_id) {
                 stopped += 1;
+                fresh |= first;
             }
         }
         if stopped == 0 {
             bail!("lượt chạy {id} không còn chạy");
+        }
+        if fresh {
+            // Lượt con được giao trong lúc đang dừng nhẹ (đã ghi nhưng chưa đăng ký khi ta gom) có thể lọt khỏi đợt gom đầu:
+            // tới hạn chót thì gom lại cả cây, dừng cứng những lượt còn chạy rồi mới thôi.
+            let (pool, active, cancelled) = (self.pool.clone(), self.active.clone(), self.cancelled.clone());
+            let id = id.to_string();
+            let wait = *self.cancel_grace.lock().unwrap() + CANCEL_MARGIN;
+            tokio::spawn(async move {
+                tokio::time::sleep(wait).await;
+                let Ok(tree) = running_tree(&pool, &id).await else { return };
+                for run_id in tree.iter().rev() {
+                    let abort = active.lock().unwrap().get(run_id).map(|r| r.abort.clone());
+                    if let Some(abort) = abort {
+                        cancelled.lock().unwrap().insert(run_id.clone());
+                        abort.abort();
+                    }
+                }
+            });
         }
         Ok(stopped)
     }

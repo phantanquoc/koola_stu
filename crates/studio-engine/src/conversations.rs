@@ -20,6 +20,9 @@ use crate::{Caller, Engine, RunExtras, StartRun, StartedRun, StudioEvent, Worksp
 
 const DEFAULT_TITLE: &str = "Hội thoại mới";
 
+/// Lỗi khi hội thoại đã có một lượt lead đang chạy.
+pub(crate) const BUSY_MESSAGE: &str = "lead đang làm trong hội thoại này; chờ xong hoặc bấm Dừng";
+
 /// Tool studio của lượt chat: chỉ đọc và đề xuất kế hoạch.
 const CHAT_TOOLS: &[&str] = &["list_team", "list_workspaces", "workspace_diff", "propose_plan"];
 /// Tool studio của lượt thực hiện. Không có `create_workspace`: engine đã tạo việc theo kế hoạch.
@@ -114,9 +117,22 @@ pub struct TurnRow {
     pub status: String,
     pub result: Option<String>,
     pub error: Option<String>,
+    /// Chi phí riêng của lượt lead (bằng `lead_cost_usd`); NULL khi không rõ.
     pub cost_usd: Option<f64>,
     pub started_at: String,
     pub finished_at: Option<String>,
+    /// Chi phí riêng của lượt lead (không phải tổng tích luỹ của phiên SDK); NULL khi không rõ.
+    #[sqlx(skip)]
+    pub lead_cost_usd: Option<f64>,
+    /// Tổng chi phí của mọi lượt chạy con cháu của lượt lead (qua `parent_run_id`), bỏ qua lượt không rõ chi phí.
+    #[sqlx(skip)]
+    pub members_cost_usd: f64,
+    /// `lead_cost_usd` + `members_cost_usd`: chi phí của cả team cho lượt này.
+    #[sqlx(skip)]
+    pub team_cost_usd: f64,
+    /// Số lượt đã kết thúc (kể cả lead) trong cây mà chi phí NULL: tổng trên là cận dưới khi số này > 0.
+    #[sqlx(skip)]
+    pub unknown_cost_runs: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -228,7 +244,7 @@ impl Engine {
         Ok(row)
     }
 
-    async fn conversation_row(&self, id: &str) -> Result<Option<ConversationRow>> {
+    pub(crate) async fn conversation_row(&self, id: &str) -> Result<Option<ConversationRow>> {
         Ok(sqlx::query_as::<_, ConversationRow>(&format!("SELECT {CONVERSATION_COLUMNS} FROM conversations WHERE id = ?"))
             .bind(id)
             .fetch_optional(&self.pool)
@@ -248,13 +264,29 @@ impl Engine {
         let Some(conversation) = self.conversation_row(id).await? else {
             return Ok(None);
         };
-        let turns = sqlx::query_as::<_, TurnRow>(
+        let mut turns = sqlx::query_as::<_, TurnRow>(
             "SELECT id, turn, user_message, status, result, error, cost_usd, started_at, finished_at \
              FROM runs WHERE conversation_id = ? ORDER BY started_at, rowid",
         )
         .bind(id)
         .fetch_all(&self.pool)
         .await?;
+        for t in &mut turns {
+            // Cả cây của lượt lead: chính nó và mọi lượt con cháu (lượt con không có conversation_id nên đi theo parent_run_id).
+            let (members, unknown): (f64, i64) = sqlx::query_as(
+                "WITH RECURSIVE tree(id) AS (SELECT ?1 UNION ALL SELECT r.id FROM runs r JOIN tree t ON r.parent_run_id = t.id) \
+                 SELECT COALESCE(SUM(CASE WHEN r.id <> ?1 THEN r.cost_usd END), 0.0), \
+                        COALESCE(SUM(CASE WHEN r.status <> 'running' AND r.cost_usd IS NULL THEN 1 ELSE 0 END), 0) \
+                 FROM runs r WHERE r.id IN (SELECT id FROM tree)",
+            )
+            .bind(&t.id)
+            .fetch_one(&self.pool)
+            .await?;
+            t.lead_cost_usd = t.cost_usd;
+            t.members_cost_usd = members;
+            t.team_cost_usd = t.cost_usd.unwrap_or(0.0) + members;
+            t.unknown_cost_runs = unknown;
+        }
         let plans = sqlx::query_as::<_, PlanRow>(&format!(
             "SELECT {PLAN_COLUMNS} FROM plans WHERE conversation_id = ? ORDER BY version"
         ))
@@ -287,7 +319,7 @@ impl Engine {
                 .fetch_one(&self.pool)
                 .await?;
         if running > 0 {
-            bail!("lead đang làm trong hội thoại này; chờ xong hoặc bấm Dừng");
+            bail!("{BUSY_MESSAGE}");
         }
         Ok(())
     }
@@ -315,6 +347,19 @@ impl Engine {
         let id = uuid::Uuid::new_v4().to_string();
         sqlx::query("UPDATE conversations SET session_id = ? WHERE id = ?").bind(&id).bind(&conv.id).execute(&self.pool).await?;
         Ok(SessionSpec { id, resume: false })
+    }
+
+    /// Mở một lượt của lead trong hội thoại một cách NGUYÊN TỬ: kiểm hội thoại đang rảnh, chọn phiên SDK và ghi dòng lượt chạy
+    /// trong cùng một khoá, để hai lượt cùng hội thoại không chồng nhau (chồng thì chi phí theo hiệu giữa các lượt của phiên sai).
+    /// Chỉ mục duy nhất `runs_one_running_turn` là chốt chặn cuối (xem `spawn_run_with`).
+    pub(crate) async fn spawn_turn(self: &Arc<Self>, conv: &ConversationRow, req: StartRun, mut extras: RunExtras) -> Result<StartedRun> {
+        let _guard = self.turn_lock.lock().await;
+        self.ensure_turn_idle(&conv.id).await?;
+        // Đọc lại hội thoại TRONG khoá: người gọi đã đọc `conv` từ trước (duyệt kế hoạch còn có thể mất hàng phút tạo worktree và
+        // chạy setup_command), trong lúc đó một lượt khác có thể đã đổi hoặc tạo phiên SDK; chọn phiên theo `conv` cũ là nối nhầm phiên.
+        let fresh = self.conversation_row(&conv.id).await?.context("không có hội thoại này")?;
+        extras.session = Some(self.next_session(&fresh).await?);
+        self.spawn_run_with(req, None, extras).await
     }
 
     /// Người dùng gửi một tin trong hội thoại: lead trả lời ở chế độ trao đổi và lập kế hoạch.
@@ -361,8 +406,8 @@ impl Engine {
             preamble.push_str("- Team đang ở nấc tự động 2: kế hoạch bạn đề xuất sẽ tự được duyệt và team bắt đầu ngay khi lượt này kết thúc.\n");
         }
 
-        let session = self.next_session(&conv).await?;
-        self.spawn_run_with(
+        self.spawn_turn(
+            &conv,
             StartRun {
                 agent: team.lead.clone(),
                 prompt: text.into(),
@@ -372,16 +417,15 @@ impl Engine {
                 max_budget_usd: Some(CHAT_BUDGET_USD),
                 workspace: None,
             },
-            None,
             RunExtras {
                 tools: Some(turn_tools(&lead, CHAT_TOOLS)),
-                session: Some(session),
                 conversation_id: Some(conv.id.clone()),
                 turn: Some("chat"),
                 user_message: Some(text.into()),
                 preamble: Some(preamble.trim_end().to_string()),
                 team_template: Some(team.slug.clone()),
                 lead_workspace: None,
+                ..Default::default()
             },
         )
         .await
@@ -582,9 +626,9 @@ impl Engine {
             format!("Đã duyệt kế hoạch v{}", plan.version)
         };
 
-        let session = self.next_session(&conv).await?;
         let started = self
-            .spawn_run_with(
+            .spawn_turn(
+                &conv,
                 StartRun {
                     agent: team.lead.clone(),
                     prompt: "Bắt đầu thực hiện kế hoạch đã duyệt.".into(),
@@ -594,16 +638,15 @@ impl Engine {
                     max_budget_usd: Some(EXECUTE_BUDGET_USD),
                     workspace: None,
                 },
-                None,
                 RunExtras {
                     tools: Some(turn_tools(&lead, &self.execute_tools(&team)?)),
-                    session: Some(session),
                     conversation_id: Some(conv.id.clone()),
                     turn: Some("execute"),
                     user_message: Some(label),
                     preamble: Some(preamble),
                     team_template: Some(team.slug.clone()),
                     lead_workspace: Some(ws.id.clone()),
+                    ..Default::default()
                 },
             )
             .await;
@@ -700,34 +743,29 @@ impl Engine {
                 serde_json::to_string_pretty(&plan.body.0).unwrap_or_default()
             ));
         }
-        let session = match &conv {
-            Some(c) => Some(self.next_session(c).await?),
-            None => None,
+        let request = StartRun {
+            agent: team.lead.clone(),
+            prompt: format!("Bắt đầu chế độ {mode}."),
+            team: Some(ws.team.clone()),
+            team_template: None,
+            runtime: None,
+            max_budget_usd: Some(EXECUTE_BUDGET_USD),
+            workspace: None,
         };
-        let started = self
-            .spawn_run_with(
-                StartRun {
-                    agent: team.lead.clone(),
-                    prompt: format!("Bắt đầu chế độ {mode}."),
-                    team: Some(ws.team.clone()),
-                    team_template: None,
-                    runtime: None,
-                    max_budget_usd: Some(EXECUTE_BUDGET_USD),
-                    workspace: None,
-                },
-                None,
-                RunExtras {
-                    tools: Some(turn_tools(&lead, &self.execute_tools(&team)?)),
-                    session,
-                    conversation_id: conv.as_ref().map(|c| c.id.clone()),
-                    turn: conv.as_ref().map(|_| "execute"),
-                    user_message: conv.as_ref().map(|_| label.to_string()),
-                    preamble: Some(preamble),
-                    team_template: Some(team.slug.clone()),
-                    lead_workspace: Some(ws.id.clone()),
-                },
-            )
-            .await?;
+        let extras = RunExtras {
+            tools: Some(turn_tools(&lead, &self.execute_tools(&team)?)),
+            session: None,
+            conversation_id: conv.as_ref().map(|c| c.id.clone()),
+            turn: conv.as_ref().map(|_| "execute"),
+            user_message: conv.as_ref().map(|_| label.to_string()),
+            preamble: Some(preamble),
+            team_template: Some(team.slug.clone()),
+            lead_workspace: Some(ws.id.clone()),
+        };
+        let started = match &conv {
+            Some(c) => self.spawn_turn(c, request, extras).await?,
+            None => self.spawn_run_with(request, None, extras).await?,
+        };
         if let Some(c) = &conv {
             self.touch(&c.id).await?;
             if let Some(row) = self.conversation_row(&c.id).await? {

@@ -83,6 +83,14 @@ pub(super) async fn ready_ws(f: &Fixture, name: &str) -> WorkspaceRow {
 }
 
 /// Giả lập một lượt đang chạy gắn với việc: lượt con (`workspace_id`) hoặc lượt lead mở riêng (`lead_workspace_id`).
+/// Đăng ký một lượt cha giả (dòng 'running' do test ghi) là đang chạy trong engine, như lượt cha thật: engine từ chối giao việc
+/// cho lượt cha không còn chạy.
+pub(super) fn register_active(e: &Engine, id: &str) {
+    let task = tokio::spawn(std::future::pending::<()>());
+    let (tx, _rx) = tokio::sync::watch::channel(false);
+    e.active.lock().unwrap().insert(id.into(), ActiveRun { cancel: tx, abort: task.abort_handle(), grace: Duration::from_secs(1), signalled: false });
+}
+
 pub(super) async fn insert_running(e: &Engine, id: &str, ws: &WorkspaceRow, lead: bool) {
     let column = if lead { "lead_workspace_id" } else { "workspace_id" };
     sqlx::query(&format!(
@@ -349,6 +357,7 @@ async fn review_rounds_are_enforced_per_lead_turn() {
     .unwrap();
     let ws = new_ws(&f, "viec-1").await;
     insert_running(&f.engine, "lead-run", &ws, true).await;
+    register_active(&f.engine, "lead-run");
     let mut lead = caller_of("lead");
     lead.run_id = "lead-run".into();
     let assign = |agent: &str, lead: Caller| {
@@ -374,6 +383,7 @@ async fn review_rounds_are_enforced_per_lead_turn() {
 
     // Lượt lead mới đếm lại từ đầu.
     insert_running(&f.engine, "lead-run-2", &ws, true).await;
+    register_active(&f.engine, "lead-run-2");
     lead.run_id = "lead-run-2".into();
     assert_eq!(finish(assign("coder", lead).await.unwrap()).await.status, "done");
 }

@@ -152,7 +152,16 @@ export interface TurnRow {
   status: "running" | "done" | "error" | "cancelled";
   result: string | null;
   error: string | null;
+  /** Chi phí riêng của lượt lead (bằng lead_cost_usd). */
   cost_usd: number | null;
+  /** Chi phí riêng của lượt lead, không phải tổng tích luỹ của phiên SDK; null khi không rõ. */
+  lead_cost_usd: number | null;
+  /** Tổng chi phí mọi lượt con cháu của lượt lead (bỏ qua lượt không rõ chi phí). */
+  members_cost_usd: number;
+  /** lead + thành viên: chi phí của cả team cho lượt này. */
+  team_cost_usd: number;
+  /** Số lượt đã kết thúc trong cây (kể cả lead) không rõ chi phí; > 0 thì tổng là cận dưới. */
+  unknown_cost_runs: number;
   started_at: string;
   finished_at: string | null;
 }
@@ -224,7 +233,7 @@ type RunEventBody =
   | { type: "tool_result"; tool_use_id: string; is_error: boolean; content: string }
   | { type: "usage"; usage: Record<string, number> }
   | { type: "done"; result: string; num_turns: number; cost_usd: number | null; duration_ms: number }
-  | { type: "error"; message: string };
+  | { type: "error"; message: string; cost_usd?: number | null; usage?: Record<string, number>; num_turns?: number; subtype?: string };
 
 export type RunEvent = { run_id: string; agent: string; parent_run_id: string | null; seq: number } & RunEventBody;
 

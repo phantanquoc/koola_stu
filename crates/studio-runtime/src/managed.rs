@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use studio_core::{AgentDef, RunEvent, RunRequest, Usage};
 use tokio::sync::{Mutex, mpsc};
 
-use crate::{AgentRuntime, sse};
+use crate::{AgentRuntime, CancelSignal, sse};
 
 const API_VERSION: &str = "2026-10-21";
 const BETA: &str = "managed-agents-2026-04-01";
@@ -208,7 +208,20 @@ impl AgentRuntime for ManagedAgentsRuntime {
         "managed-agents"
     }
 
-    async fn run(&self, req: RunRequest, events: mpsc::Sender<RunEvent>) -> Result<()> {
+    /// Managed Agents không có dừng nhẹ kèm chi phí: nhận tín hiệu dừng thì bỏ stream ngay (như khi engine abort).
+    async fn run_with_cancel(&self, req: RunRequest, events: mpsc::Sender<RunEvent>, mut cancel: CancelSignal) -> Result<()> {
+        tokio::select! {
+            r = self.run_session(req, events.clone()) => r,
+            _ = cancel.cancelled() => {
+                let _ = events.send(RunEvent::error("người dùng đã dừng lượt chạy")).await;
+                Ok(())
+            }
+        }
+    }
+}
+
+impl ManagedAgentsRuntime {
+    async fn run_session(&self, req: RunRequest, events: mpsc::Sender<RunEvent>) -> Result<()> {
         let started = Instant::now();
         let env_id = self.ensure_environment().await?;
         let agent_id = self.ensure_agent(&req.agent).await?;
@@ -326,14 +339,14 @@ impl AgentRuntime for ManagedAgentsRuntime {
                     return Ok(());
                 }
                 "session.status_terminated" => {
-                    send(RunEvent::Error { message: format!("session {sid} đã kết thúc trước khi xong lượt") }).await;
+                    send(RunEvent::error(format!("session {sid} đã kết thúc trước khi xong lượt"))).await;
                     return Ok(());
                 }
                 "session.error" => tracing::warn!(session = %sid, "session.error: {ev}"),
                 _ => {}
             }
         }
-        send(RunEvent::Error { message: "stream SSE đóng trước khi lượt chạy kết thúc".into() }).await;
+        send(RunEvent::error("stream SSE đóng trước khi lượt chạy kết thúc")).await;
         Ok(())
     }
 }

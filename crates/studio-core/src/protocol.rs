@@ -1,7 +1,12 @@
 //! Giao thức giữa Rust và mọi runtime agent.
 //!
-//! Runner TS (`runner-claude/src/protocol.ts`) đọc `RunRequest` từ stdin và ghi
-//! `RunEvent` ra stdout, mỗi dòng một JSON. Sửa file này thì sửa cả file TS.
+//! Bắt tay: ngay khi chạy, runner ghi dòng `{"type":"ready","protocol":2}` (không phải `RunEvent`); Rust chờ dòng này trước khi
+//! gửi yêu cầu (xem `PROTOCOL_VERSION` trong studio-runtime và protocol.ts).
+//!
+//! Runner TS (`runner-claude/src/protocol.ts`) đọc `RunRequest` từ DÒNG ĐẦU của stdin và ghi
+//! `RunEvent` ra stdout, mỗi dòng một JSON. Rust giữ stdin mở suốt lượt chạy để gửi thêm lệnh
+//! điều khiển (`RunControl`, hiện chỉ có `cancel`); đóng stdin khi lượt chạy đã xong, hoặc đóng sớm
+//! để báo runner dừng. Sửa file này thì sửa cả file TS.
 
 use std::path::PathBuf;
 
@@ -88,13 +93,40 @@ pub enum RunEvent {
         usage: Usage,
         duration_ms: u64,
     },
-    Error { message: String },
+    /// Lượt chạy kết thúc không thành công (hoặc bị dừng). Các trường sau `message` chỉ có khi runtime biết chi phí
+    /// (kết quả lỗi của SDK: hết ngân sách, hết lượt, bị dừng nhẹ...); vắng mặt ở Managed Agents và runner cũ.
+    Error {
+        message: String,
+        /// Chi phí tích luỹ của PHIÊN SDK tới lúc lượt kết thúc (xem `cost_usd` của `Done`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cost_usd: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<Usage>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        num_turns: Option<u32>,
+        /// Subtype kết quả của SDK, ví dụ `error_max_budget_usd`, `error_during_execution`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subtype: Option<String>,
+    },
 }
 
 impl RunEvent {
+    /// Lỗi chỉ có thông điệp, không kèm chi phí.
+    pub fn error(message: impl Into<String>) -> Self {
+        RunEvent::Error { message: message.into(), cost_usd: None, usage: None, num_turns: None, subtype: None }
+    }
+
     pub fn is_terminal(&self) -> bool {
         matches!(self, RunEvent::Done { .. } | RunEvent::Error { .. })
     }
+}
+
+/// Lệnh điều khiển Rust gửi cho runner qua stdin, sau dòng `RunRequest` (mỗi dòng một JSON).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RunControl {
+    /// Dừng nhẹ: runner interrupt SDK, rồi trả sự kiện `Error` kèm chi phí đã tiêu.
+    Cancel,
 }
 
 #[cfg(test)]
@@ -116,6 +148,29 @@ mod tests {
         let on: RunRequest = serde_json::from_value(on).unwrap();
         assert!(on.git_read_only);
         assert_eq!(serde_json::to_value(&on).unwrap()["git_read_only"], true);
+    }
+
+    /// `Error` thêm chi phí là tuỳ chọn: runner cũ/Managed Agents không có thì vẫn đọc được, và không ghi ra khi trống.
+    #[test]
+    fn error_event_cost_fields_are_optional() {
+        let old: RunEvent = serde_json::from_str(r#"{"type":"error","message":"hỏng"}"#).unwrap();
+        assert_eq!(old, RunEvent::error("hỏng"));
+        assert_eq!(serde_json::to_value(&old).unwrap(), serde_json::json!({ "type": "error", "message": "hỏng" }));
+
+        let full: RunEvent = serde_json::from_str(
+            r#"{"type":"error","message":"đã dừng theo yêu cầu","cost_usd":0.42,"usage":{"input_tokens":7,"output_tokens":3},"num_turns":1,"subtype":"error_during_execution"}"#,
+        )
+        .unwrap();
+        match full {
+            RunEvent::Error { cost_usd, usage, num_turns, subtype, .. } => {
+                assert_eq!(cost_usd, Some(0.42));
+                assert_eq!(usage.unwrap().input_tokens, 7);
+                assert_eq!(num_turns, Some(1));
+                assert_eq!(subtype.as_deref(), Some("error_during_execution"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(serde_json::to_string(&RunControl::Cancel).unwrap(), r#"{"type":"cancel"}"#);
     }
 
     /// Các dòng mẫu đúng như runner TS ghi ra: giữ hai bên khớp nhau.

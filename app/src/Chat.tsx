@@ -160,6 +160,13 @@ function PlanCard({ plan, canApprove, canDirect, baseBranch, existing, error, on
   );
 }
 
+/** Tooltip chi phí của lượt: tách lead và thành viên, báo số lượt không rõ chi phí. */
+function costTitle(turn: TurnRow): string {
+  const lead = turn.lead_cost_usd != null ? `$${turn.lead_cost_usd.toFixed(3)}` : "không rõ";
+  const base = `lead ${lead} + thành viên $${turn.members_cost_usd.toFixed(3)}`;
+  return turn.unknown_cost_runs > 0 ? `${base}; ${turn.unknown_cost_runs} lượt không rõ chi phí` : base;
+}
+
 function Turn({ turn, lead, live, running }: { turn: TurnRow; lead: string; live: RunEvent[]; running: boolean }) {
   const [showLog, setShowLog] = useState(false);
   const [log, setLog] = useState<RunEvent[] | null>(null);
@@ -187,7 +194,7 @@ function Turn({ turn, lead, live, running }: { turn: TurnRow; lead: string; live
         {!running && (
           <div className="turn-foot">
             <button className="link" onClick={() => setShowLog(!showLog)}>{showLog ? "Ẩn hoạt động" : "Xem hoạt động"}</button>
-            {turn.cost_usd != null && <span className="muted">${turn.cost_usd.toFixed(3)}</span>}
+            <span className="muted" title={costTitle(turn)}>{turn.unknown_cost_runs > 0 ? "≥ " : ""}${turn.team_cost_usd.toFixed(3)}</span>
           </div>
         )}
         {showLog && log && <EventList events={log} lead={lead} />}
@@ -211,6 +218,8 @@ export function Chat({ project, templates, sidebarTop, sidebarBottom, onActiveTe
   activeRef.current = activeId;
   const runningRef = useRef<string | null>(null);
   const family = useRef<Set<string>>(new Set());
+  // Lượt đã bấm Dừng nhưng chưa kết thúc: runtime còn đang dừng nhẹ (có thể mất vài giây) và trả chi phí đã tiêu.
+  const [stoppingId, setStoppingId] = useState<string | null>(null);
   const bottom = useRef<HTMLDivElement>(null);
 
   const running = detail?.turns.find((t) => t.status === "running") ?? null;
@@ -289,7 +298,12 @@ export function Chat({ project, templates, sidebarTop, sidebarBottom, onActiveTe
         case "status":
           if (ev.parent_run_id && family.current.has(ev.parent_run_id)) family.current.add(ev.run_id);
           // Lượt của lead bắt đầu (kể cả khi kế hoạch tự duyệt) hoặc lượt đang theo dõi kết thúc.
-          if ((ev.status === "running" && ev.agent === leadRef.current && !ev.parent_run_id) || ev.run_id === runningRef.current) reload();
+          // Lượt con của lượt vừa theo dõi kết thúc sau lead (hoặc sau khi dừng) cũng làm đổi tổng chi phí của team: tải lại.
+          if (
+            (ev.status === "running" && ev.agent === leadRef.current && !ev.parent_run_id) ||
+            ev.run_id === runningRef.current ||
+            (ev.status !== "running" && family.current.has(ev.run_id))
+          ) reload();
           return;
         case "run":
           if (ev.parent_run_id && family.current.has(ev.parent_run_id)) family.current.add(ev.run_id);
@@ -365,9 +379,11 @@ export function Chat({ project, templates, sidebarTop, sidebarBottom, onActiveTe
 
   async function stop() {
     if (!running) return;
+    setStoppingId(running.id);
     try {
       await api.cancelRun(running.id);
     } catch (e) {
+      setStoppingId(null);
       setError(String(e));
     }
   }
@@ -459,7 +475,11 @@ export function Chat({ project, templates, sidebarTop, sidebarBottom, onActiveTe
           />
           <div className="row">
             <span className="muted" style={{ flex: 1 }}>{project.test_command && team?.kind !== "report" ? `Test: ${project.test_command}` : ""}</span>
-            {running && <button className="stop" onClick={stop}>Dừng</button>}
+            {running && (
+              <button className="stop" onClick={stop} disabled={stoppingId === running.id}>
+                {stoppingId === running.id ? "đang dừng…" : "Dừng"}
+              </button>
+            )}
             <button className="primary" onClick={() => send()} disabled={busy || removed || !text.trim()}>Gửi</button>
           </div>
         </div>

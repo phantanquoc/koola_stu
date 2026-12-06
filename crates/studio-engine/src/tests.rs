@@ -12,14 +12,56 @@ use super::*;
 
 /// Runner giả. Không có MCP: chào rồi xong. Có MCP: đóng vai Orchestrator, gọi tool studio qua HTTP.
 const FAKE_RUNNER: &str = r##"
-let s = ""; process.stdin.on("data", d => s += d); process.stdin.on("end", async () => {
-  const r = JSON.parse(s);
+// Giao thức mới: dòng đầu của stdin là RunRequest, stdin GIỮ MỞ; các dòng sau là lệnh điều khiển (`cancel`).
+// Bắt tay: báo sẵn sàng ngay khi chạy (HELLO_MODE=none: không chào như runner cũ; =wrong: sai phiên bản giao thức).
+if (process.env.HELLO_MODE !== "none") process.stdout.write(JSON.stringify({ type: "ready", protocol: process.env.HELLO_MODE === "wrong" ? 1 : 2 }) + "\n");
+let buf = "", started = false, onCancel = null;
+process.stdin.on("data", d => {
+  buf += d;
+  let i;
+  while ((i = buf.indexOf("\n")) >= 0) {
+    const line = buf.slice(0, i); buf = buf.slice(i + 1);
+    if (!line.trim()) continue;
+    if (!started) { started = true; main(JSON.parse(line)); continue; }
+    let m; try { m = JSON.parse(line); } catch { continue; }
+    if (m.type === "cancel" && onCancel) onCancel();
+  }
+});
+async function main(r) {
   const out = e => process.stdout.write(JSON.stringify(e) + "\n");
   const usage = { input_tokens: 10, output_tokens: 4, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 };
   // Gọi tool studio qua MCP (chỉ khi lượt chạy có MCP).
   const mcpCall = async (name, args) => (await (await fetch(r.mcp.url, { method: "POST",
     headers: { "content-type": "application/json", accept: "application/json, text/event-stream", authorization: "Bearer " + r.mcp.token },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }) })).json()).result;
+  // Chi phí do prompt chỉ định: DONE_COST=<tổng> → done; ERR_COST=<tổng> → lỗi có chi phí (hết ngân sách).
+  const doneCost = (r.prompt.match(/DONE_COST=([0-9.]+)/) || [])[1];
+  if (doneCost !== undefined) { out({ type: "done", result: "xong", num_turns: 1, cost_usd: Number(doneCost), usage, duration_ms: 5 }); return; }
+  const errCost = (r.prompt.match(/ERR_COST=([0-9.]+)/) || [])[1];
+  if (errCost !== undefined) {
+    out({ type: "error", message: "error_max_budget_usd (chi phí $" + errCost + ")", cost_usd: Number(errCost), usage, num_turns: 4, subtype: "error_max_budget_usd" });
+    return;
+  }
+  if (r.prompt.includes("BEFORE_START")) {
+    out({ type: "error", message: "đã dừng theo yêu cầu", usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }, num_turns: 0, subtype: "cancelled_before_start" });
+    return;
+  }
+  if (r.agent.name === "graceful") {
+    // Như runner thật: nhận lệnh cancel thì interrupt rồi trả lỗi có cấu trúc kèm chi phí đã tiêu.
+    out({ type: "text", text: "đang chạy, chờ lệnh dừng" });
+    onCancel = () => { out({ type: "error", message: "đã dừng theo yêu cầu", cost_usd: 0.42, usage, num_turns: 1, subtype: "error_during_execution" }); setTimeout(() => process.exit(0), 100); };
+    return;
+  }
+  if (r.agent.name === "lateassign") {
+    // Nhận lệnh dừng rồi cố giao thêm việc trong thời gian chờ dừng nhẹ: engine phải từ chối.
+    out({ type: "text", text: "đang chạy, chờ lệnh dừng" });
+    onCancel = async () => {
+      const res = await mcpCall("assign_task", { agent: "echo", task: "giao muộn" });
+      out({ type: "error", message: "assign: " + JSON.stringify(res), cost_usd: 0.1, usage, num_turns: 1, subtype: "error_during_execution" });
+      setTimeout(() => process.exit(0), 100);
+    };
+    return;
+  }
   if (r.agent.name === "scribe") {
     // Vai chỉ đọc nhưng làm rơi một file: lượt chỉ đọc không được commit nó.
     require("fs").writeFileSync(require("path").join(r.cwd, "zz.txt"), "rơi\n");
@@ -144,7 +186,7 @@ let s = ""; process.stdin.on("data", d => s += d); process.stdin.on("end", async
   out({ type: "done", num_turns: 1, cost_usd: 0.002, usage, duration_ms: 5, result: JSON.stringify({
     version: init.result.protocolVersion, noteStatus: note.status, list, waited,
     selfAssignError: selfAssign.isError, notAllowedError: notAllowed.isError }) });
-});
+}
 "##;
 
 struct Fixture {
@@ -217,6 +259,8 @@ async fn fixture(tag: &str) -> Fixture {
     let events = Arc::new(Mutex::new(Vec::new()));
     let sink_events = events.clone();
     let engine = Engine::open(config(&root), Arc::new(move |e| sink_events.lock().unwrap().push(e))).await.unwrap();
+    // Runner giả không chịu dừng nhẹ (slow) bị tắt cứng sau thời gian này: ngắn để test nhanh, đủ dài để runner giả kịp trả lời.
+    engine.set_cancel_grace(Duration::from_secs(2));
     Fixture { root, engine, events }
 }
 
@@ -1615,4 +1659,5 @@ async fn reset_custom_has_distinct_message_and_capability_and_tools() {
 }
 
 mod direct;
+mod cost;
 mod lifecycle;

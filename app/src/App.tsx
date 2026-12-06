@@ -61,6 +61,8 @@ export function App() {
   const settingsOpener = useRef<HTMLElement | null>(null);
   const [projectForm, setProjectForm] = useState<FormMode | null>(null);
   const [rootId, setRootId] = useState<string | null>(null);
+  // Lượt gốc đã bấm Dừng nhưng chưa kết thúc (runtime còn đang dừng nhẹ): nút hiện "đang dừng…" và bị vô hiệu.
+  const [stoppingRoot, setStoppingRoot] = useState<string | null>(null);
   // Tab tệp mở ở cột giữa; activeFile null nghĩa là đang xem Chat.
   const [fileTabs, setFileTabs] = useState<OpenFile[]>([]);
   const [activeFile, setActiveFile] = useState<string | null>(null);
@@ -288,9 +290,11 @@ export function App() {
 
   async function stop() {
     if (!rootId) return;
+    setStoppingRoot(rootId);
     try {
       await api.cancelRun(rootId);
     } catch (e) {
+      setStoppingRoot(null);
       setError(String(e));
     }
   }
@@ -429,7 +433,11 @@ export function App() {
                   <textarea value={prompt} onChange={(e) => setPrompt(e.target.value)} rows={3} placeholder="Việc giao trực tiếp cho agent này…" />
                   <div className="row">
                     <span style={{ flex: 1 }} />
-                    {rootRunning && <button className="stop" onClick={stop}>Dừng</button>}
+                    {rootRunning && (
+                      <button className="stop" onClick={stop} disabled={stoppingRoot === rootId}>
+                        {stoppingRoot === rootId ? "đang dừng…" : "Dừng"}
+                      </button>
+                    )}
                     <button onClick={start} disabled={busy.has(agent.name) || !prompt.trim()}>Chạy</button>
                   </div>
                   <ol className="events">

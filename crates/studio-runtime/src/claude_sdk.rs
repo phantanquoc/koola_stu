@@ -1,22 +1,29 @@
 //! Adapter chạy `runner-claude` (TypeScript + Claude Agent SDK) như tiến trình con.
 //!
-//! Rust ghi `RunRequest` vào stdin rồi đóng stdin; runner ghi `RunEvent` ra
-//! stdout, mỗi dòng một JSON. Giai đoạn 1 sẽ bọc lệnh này trong `docker run`.
+//! Giao thức: Rust ghi `RunRequest` thành MỘT dòng JSON vào stdin và GIỮ stdin mở; runner ghi `RunEvent` ra
+//! stdout, mỗi dòng một JSON. Khi người dùng dừng lượt chạy, Rust ghi thêm dòng `{"type":"cancel"}`: runner
+//! interrupt SDK và trả sự kiện `error` kèm chi phí đã tiêu. Runner không phản hồi trong `CancelSignal::grace`
+//! thì tắt cả cây tiến trình (chi phí của lượt đó thành không rõ). Xong lượt, Rust đóng stdin; đóng stdin sớm hơn
+//! (Rust chết) cũng làm runner dừng. Giai đoạn 1 sẽ bọc lệnh này trong `docker run`.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use studio_core::{RunEvent, RunRequest};
+use serde::Deserialize;
+use studio_core::{RunControl, RunEvent, RunRequest, Usage};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 
-use crate::AgentRuntime;
+use crate::{AgentRuntime, CancelSignal};
 
 #[derive(Debug, Clone)]
 pub struct ClaudeSdkRuntime {
@@ -28,12 +35,54 @@ pub struct ClaudeSdkRuntime {
     pub api_key: Option<String>,
     /// Đường dẫn `claude.exe` cho runner bản đóng gói (không có node_modules bên cạnh).
     pub claude_exe: Option<PathBuf>,
+    /// Thời gian tối đa chờ dòng `ready` đầu tiên của runner (bắt tay giao thức).
+    pub ready_timeout: Duration,
+}
+
+/// Phiên bản giao thức runner mà bản Rust này nói. Giữ khớp `PROTOCOL_VERSION` trong `runner-claude/src/protocol.ts`.
+pub const PROTOCOL_VERSION: u32 = 2;
+
+/// Thời gian chờ dòng `ready` mặc định.
+pub const READY_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Dòng đầu tiên runner ghi ra stdout: `{"type":"ready","protocol":2}`. Không phải `RunEvent`, không chuyển tiếp.
+#[derive(Debug, Deserialize)]
+struct Hello {
+    #[serde(rename = "type")]
+    kind: String,
+    protocol: Option<u32>,
+}
+
+/// Số dòng stderr cuối giữ lại để đưa vào lỗi "runner thoát trước khi báo sẵn sàng".
+const STDERR_TAIL_LINES: usize = 5;
+
+/// Dừng trước khi tin người dùng tới runner: chưa tiêu gì. Giữ khớp subtype `cancelled_before_start` của runner (engine ghi chi phí 0).
+fn cancelled_before_start() -> RunEvent {
+    RunEvent::Error {
+        message: "đã dừng theo yêu cầu".into(),
+        cost_usd: None,
+        usage: Some(Usage::default()),
+        num_turns: Some(0),
+        subtype: Some("cancelled_before_start".into()),
+    }
+}
+
+fn mismatch_message() -> String {
+    format!(
+        "runner không đúng phiên bản giao thức (cần protocol {PROTOCOL_VERSION}); build lại runner-claude (npm run build) \
+         hoặc đóng gói lại (npm run package)"
+    )
 }
 
 impl ClaudeSdkRuntime {
     /// `entry` là `main.js` (chạy bằng node, khi dev) hoặc file runner đã đóng gói (chạy thẳng).
     pub fn new(entry: impl Into<PathBuf>) -> Self {
-        Self { node: PathBuf::from("node"), entry: entry.into(), api_key: None, claude_exe: None }
+        Self { node: PathBuf::from("node"), entry: entry.into(), api_key: None, claude_exe: None, ready_timeout: READY_TIMEOUT }
+    }
+
+    pub fn with_ready_timeout(mut self, timeout: Duration) -> Self {
+        self.ready_timeout = timeout;
+        self
     }
 
     pub fn with_api_key(mut self, key: Option<String>) -> Self {
@@ -61,7 +110,11 @@ impl AgentRuntime for ClaudeSdkRuntime {
         "claude-sdk"
     }
 
-    async fn run(&self, req: RunRequest, events: mpsc::Sender<RunEvent>) -> Result<()> {
+    fn reports_session_total(&self) -> bool {
+        true
+    }
+
+    async fn run_with_cancel(&self, req: RunRequest, events: mpsc::Sender<RunEvent>, mut cancel: CancelSignal) -> Result<()> {
         let mut cmd = if self.is_script() {
             let mut c = Command::new(&self.node);
             c.arg(&self.entry);
@@ -91,47 +144,159 @@ impl AgentRuntime for ClaudeSdkRuntime {
         // Huỷ lượt chạy (future bị drop) phải tắt cả claude.exe con của runner, không chỉ runner.
         let mut tree = TreeKill(child.id());
 
-        let mut stdin = child.stdin.take().context("thiếu stdin")?;
-        stdin.write_all(&serde_json::to_vec(&req)?).await?;
-        stdin.shutdown().await?;
-        drop(stdin);
-
+        // Một dòng JSON, và GIỮ stdin mở: đó là kênh gửi lệnh `cancel`. Đóng stdin sớm là báo runner dừng.
+        let mut stdin = Some(child.stdin.take().context("thiếu stdin")?);
         let stderr = child.stderr.take().context("thiếu stderr")?;
         let run_id = req.run_id;
-        tokio::spawn(async move {
+        // Giữ vài dòng stderr cuối: lỗi "runner thoát trước khi báo sẵn sàng" cần cho người dùng thấy runner đã kêu gì.
+        let stderr_tail: Arc<Mutex<VecDeque<String>>> = Arc::default();
+        let tail = stderr_tail.clone();
+        let stderr_task = tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 tracing::debug!(%run_id, "runner: {line}");
+                let mut t = tail.lock().unwrap();
+                if t.len() >= STDERR_TAIL_LINES {
+                    t.pop_front();
+                }
+                t.push_back(line);
             }
         });
 
         let stdout = child.stdout.take().context("thiếu stdout")?;
         let mut lines = BufReader::new(stdout).lines();
+
+        // Bắt tay: runner ghi `ready` ngay khi chạy, trước khi chờ yêu cầu. Runner cũ (đợi stdin đóng mới làm việc) hay runner
+        // sai phiên bản giao thức thì không gửi đúng dòng này: báo lỗi rõ và tắt cả cây (return sớm làm `tree` bị drop) thay vì treo.
+        let handshake = tokio::select! {
+            r = tokio::time::timeout(self.ready_timeout, lines.next_line()) => Some(r),
+            _ = cancel.cancelled() => None,
+        };
+        match handshake {
+            None => {
+                // Dừng khi chưa gửi yêu cầu: chưa tiêu gì, báo như dừng trước khi tin tới SDK để engine ghi chi phí 0.
+                let _ = events.send(cancelled_before_start()).await;
+                return Ok(());
+            }
+            Some(Ok(Ok(Some(line)))) => {
+                let ok = serde_json::from_str::<Hello>(line.trim()).is_ok_and(|h| h.kind == "ready" && h.protocol == Some(PROTOCOL_VERSION));
+                if !ok {
+                    tracing::warn!(%run_id, "runner chào sai: {line}");
+                    let _ = events.send(RunEvent::error(mismatch_message())).await;
+                    return Ok(());
+                }
+            }
+            Some(Ok(Ok(None))) => {
+                // stdout đóng trước khi chào: runner chết sớm (thiếu file, lỗi nạp...). Cho stderr kịp về rồi báo mã thoát và các dòng cuối.
+                let status = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                let _ = tokio::time::timeout(Duration::from_secs(1), stderr_task).await;
+                let status = match status {
+                    Ok(Ok(st)) => st.to_string(),
+                    _ => "không rõ mã thoát".to_string(),
+                };
+                let tail = stderr_tail.lock().unwrap().iter().cloned().collect::<Vec<_>>().join(" | ");
+                let detail = if tail.is_empty() { String::new() } else { format!("; stderr: {tail}") };
+                let _ = events.send(RunEvent::error(format!("runner thoát trước khi báo sẵn sàng ({status}){detail}"))).await;
+                tree.disarm();
+                return Ok(());
+            }
+            Some(Ok(Err(e))) => return Err(e.into()),
+            Some(Err(_elapsed)) => {
+                let _ = events
+                    .send(RunEvent::error(format!(
+                        "runner không phản hồi sau {} giây (chưa báo sẵn sàng); nếu đang dùng bản runner cũ, build lại runner-claude (npm run build) hoặc đóng gói lại (npm run package)",
+                        self.ready_timeout.as_secs_f32().ceil() as u64
+                    )))
+                    .await;
+                return Ok(());
+            }
+        }
+
+        // Yêu cầu là MỘT dòng JSON, và stdin được GIỮ MỞ: đó là kênh gửi lệnh `cancel`. Đóng stdin sớm là báo runner dừng.
+        let mut request = serde_json::to_vec(&req)?;
+        request.push(b'\n');
+        {
+            let w = stdin.as_mut().expect("stdin vừa lấy");
+            w.write_all(&request).await.context("không gửi được yêu cầu cho runner")?;
+            w.flush().await.context("không gửi được yêu cầu cho runner")?;
+        }
         let mut finished = false;
-        while let Some(line) = lines.next_line().await? {
+        // Có giá trị khi đã xin dừng nhẹ: hết hạn này mà runner chưa báo kết thúc thì tắt cả cây tiến trình.
+        let grace = cancel.grace;
+        let mut kill_at: Option<tokio::time::Instant> = None;
+        let mut killed = false;
+        loop {
+            // `biased`: dòng stdout đi trước hạn tắt cứng, để dòng kết thúc mang chi phí không bao giờ bị bỏ vì hết hạn.
+            let next = tokio::select! {
+                biased;
+                line = lines.next_line() => line?,
+                _ = cancel.cancelled(), if kill_at.is_none() => {
+                    if !finished {
+                        if let Some(w) = stdin.as_mut() {
+                            let mut msg = serde_json::to_vec(&RunControl::Cancel)?;
+                            msg.push(b'\n');
+                            // Runner đã chết thì ghi lỗi: bỏ qua, vòng đọc sẽ thấy EOF.
+                            let _ = w.write_all(&msg).await;
+                            let _ = w.flush().await;
+                        }
+                    }
+                    kill_at = Some(tokio::time::Instant::now() + grace);
+                    continue;
+                }
+                _ = sleep_until_opt(kill_at), if kill_at.is_some() => {
+                    killed = true;
+                    break;
+                }
+            };
+            let Some(line) = next else { break };
             let line = line.trim();
             if line.is_empty() {
                 continue;
             }
             match serde_json::from_str::<RunEvent>(line) {
                 Ok(ev) => {
-                    finished |= ev.is_terminal();
+                    let terminal = ev.is_terminal();
+                    finished |= terminal;
                     if events.send(ev).await.is_err() {
                         break; // bên nhận đã bỏ đi
+                    }
+                    if terminal {
+                        // Xong lượt: runner tự thoát sau sự kiện kết thúc của nó. Đóng stdin ở đây là bình thường,
+                        // không phải lỗi: runner chỉ coi stdin đóng là "dừng" khi chưa có kết quả.
+                        stdin = None;
                     }
                 }
                 Err(e) => tracing::warn!(%run_id, "dòng không hợp lệ từ runner ({e}): {line}"),
             }
         }
 
+        if killed {
+            // Quá hạn dừng nhẹ: không biết chi phí đã tiêu (NULL). Trả về làm `tree` bị drop, tắt cả cây tiến trình.
+            if !finished {
+                let _ = events
+                    .send(RunEvent::error(format!(
+                        "người dùng đã dừng lượt chạy (runner không phản hồi sau {} giây nên bị tắt, chi phí không rõ)",
+                        grace.as_secs_f32().ceil() as u64
+                    )))
+                    .await;
+            }
+            return Ok(());
+        }
+        drop(stdin);
         let status = child.wait().await?;
         tree.disarm();
         if !finished {
-            let _ = events
-                .send(RunEvent::Error { message: format!("runner thoát mà không báo kết thúc ({status})") })
-                .await;
+            let _ = events.send(RunEvent::error(format!("runner thoát mà không báo kết thúc ({status})"))).await;
         }
         Ok(())
+    }
+}
+
+/// Chờ tới `at`; không có hạn thì chờ mãi (nhánh `select!` tương ứng bị tắt bằng điều kiện).
+async fn sleep_until_opt(at: Option<tokio::time::Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending::<()>().await,
     }
 }
 
@@ -168,5 +333,163 @@ impl Drop for TreeKill {
         if let Err(e) = result {
             tracing::warn!("không tắt được cây tiến trình runner {pid}: {e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::run_collect;
+
+    fn request() -> RunRequest {
+        serde_json::from_value(serde_json::json!({
+            "run_id": "00000000-0000-0000-0000-000000000000",
+            "agent": { "name": "a", "description": "d", "model": "m", "runtime": "claude-sdk", "tools": [], "prompt": "p" },
+            "prompt": "x",
+            "cwd": ".",
+        }))
+        .unwrap()
+    }
+
+    fn script(tag: &str, body: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("studio-runtime-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("fake-runner.cjs");
+        let prelude = "require('fs').writeFileSync(require('path').join(__dirname, 'pid'), String(process.pid));\n";
+        std::fs::write(&entry, format!("{prelude}{body}")).unwrap();
+        (dir, entry)
+    }
+
+    fn process_alive(pid: u32) -> bool {
+        #[cfg(windows)]
+        {
+            let out = std::process::Command::new("tasklist").args(["/FI", &format!("PID eq {pid}"), "/NH"]).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).contains(&pid.to_string())
+        }
+        #[cfg(unix)]
+        {
+            std::process::Command::new("kill").args(["-0", &pid.to_string()]).status().map(|s| s.success()).unwrap_or(false)
+        }
+    }
+
+    async fn assert_error_and_killed(tag: &str, body: &str, expect: &[&str]) {
+        let (dir, entry) = script(tag, body);
+        let rt = ClaudeSdkRuntime::new(&entry).with_ready_timeout(Duration::from_millis(1500));
+        let started = std::time::Instant::now();
+        let events = run_collect(&rt, request()).await.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(10), "phải báo lỗi nhanh, không treo: {:?}", started.elapsed());
+        match events.as_slice() {
+            [RunEvent::Error { message, .. }] => {
+                for part in expect {
+                    assert!(message.contains(part), "thiếu {part:?} trong {message:?}");
+                }
+            }
+            other => panic!("{other:?}"),
+        }
+        let pid: u32 = std::fs::read_to_string(dir.join("pid")).unwrap().trim().parse().unwrap();
+        for _ in 0..50 {
+            if !process_alive(pid) {
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("runner sai phiên bản vẫn còn chạy (pid {pid})");
+    }
+
+    /// Runner cũ: không bao giờ chào, chỉ chờ stdin đóng.
+    #[tokio::test]
+    async fn runner_without_hello_fails_fast_and_is_killed() {
+        assert_error_and_killed(
+            "nohello",
+            "process.stdin.resume(); process.stdin.on('end', () => process.exit(0));",
+            &["runner không phản hồi sau 2 giây", "npm run build", "npm run package"],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn runner_with_wrong_protocol_fails_fast_and_is_killed() {
+        assert_error_and_killed(
+            "wrongproto",
+            r#"process.stdout.write(JSON.stringify({type:'ready',protocol:1})+String.fromCharCode(10)); setInterval(() => {}, 1000);"#,
+            &["không đúng phiên bản giao thức (cần protocol 2)", "npm run build", "npm run package"],
+        )
+        .await;
+    }
+
+    /// Runner chết trước khi chào: báo mã thoát và các dòng stderr cuối, không nhầm với sai phiên bản giao thức.
+    #[tokio::test]
+    async fn runner_exiting_before_ready_reports_status_and_stderr() {
+        let (dir, entry) = script("early-exit", "console.error('thiếu module X'); process.exit(3);");
+        let rt = ClaudeSdkRuntime::new(&entry).with_ready_timeout(Duration::from_secs(10));
+        let events = run_collect(&rt, request()).await.unwrap();
+        match events.as_slice() {
+            [RunEvent::Error { message, .. }] => {
+                assert!(message.contains("runner thoát trước khi báo sẵn sàng"), "{message}");
+                assert!(message.contains("3"), "mã thoát: {message}");
+                assert!(message.contains("thiếu module X"), "stderr: {message}");
+                assert!(!message.contains("không đúng phiên bản"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Dừng trong lúc bắt tay (chưa gửi yêu cầu): lỗi có cấu trúc `cancelled_before_start` để engine ghi chi phí 0.
+    #[tokio::test]
+    async fn cancel_during_handshake_reports_cancelled_before_start() {
+        let (dir, entry) = script("cancel-hs", "setInterval(() => {}, 1000);");
+        let rt = ClaudeSdkRuntime::new(&entry).with_ready_timeout(Duration::from_secs(30));
+        let (tx, cancel) = CancelSignal::channel(Duration::from_secs(1));
+        let (etx, mut erx) = mpsc::channel(8);
+        let run = tokio::spawn(async move { rt.run_with_cancel(request(), etx, cancel).await });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        tx.send(true).unwrap();
+        run.await.unwrap().unwrap();
+        match erx.recv().await {
+            Some(RunEvent::Error { message, cost_usd, num_turns, subtype, .. }) => {
+                assert_eq!(message, "đã dừng theo yêu cầu");
+                assert_eq!((cost_usd, num_turns, subtype.as_deref()), (None, Some(0), Some("cancelled_before_start")));
+            }
+            other => panic!("{other:?}"),
+        }
+        let pid: u32 = std::fs::read_to_string(dir.join("pid")).unwrap().trim().parse().unwrap();
+        for _ in 0..50 {
+            if !process_alive(pid) {
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("runner vẫn còn chạy sau khi dừng lúc bắt tay");
+    }
+
+    /// Chào đúng: dòng `ready` không được chuyển tiếp, yêu cầu tới runner như một dòng, sự kiện chảy bình thường.
+    #[tokio::test]
+    async fn runner_with_matching_hello_runs_normally() {
+        let body = r#"
+process.stdout.write(JSON.stringify({type:'ready',protocol:2})+'\n');
+let buf = '';
+process.stdin.on('data', d => {
+  buf += d;
+  const i = buf.indexOf('\n');
+  if (i < 0) return;
+  const req = JSON.parse(buf.slice(0, i));
+  process.stdout.write(JSON.stringify({type:'done',result:'xong '+req.prompt,num_turns:1,cost_usd:0.5,usage:{input_tokens:1,output_tokens:1},duration_ms:1})+'\n');
+});
+"#;
+        let (dir, entry) = script("hello-ok", body);
+        let rt = ClaudeSdkRuntime::new(&entry);
+        let events = run_collect(&rt, request()).await.unwrap();
+        match events.as_slice() {
+            [RunEvent::Done { result, cost_usd, .. }] => {
+                assert_eq!(result, "xong x");
+                assert_eq!(*cost_usd, Some(0.5));
+            }
+            other => panic!("{other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

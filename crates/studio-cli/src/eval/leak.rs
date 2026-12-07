@@ -126,7 +126,7 @@ mod tests {
     #[test]
     fn unrelated_commands_are_not_flagged() {
         let needles = vec!["D:\\Work\\SRC_REPO".to_string()];
-        let lines = [tool("Bash", r#"{"command":"cd C:/Users/x/Temp/koola-eval/r/t/a-1/repo && npm test"}"#), tool("Read", r#"{"file_path":"src/todo.js"}"#)];
+        let lines = [tool("Bash", r#"{"command":"cd C:/Users/x/Temp/ke/1a2b3c4d/repo && npm test"}"#), tool("Read", r#"{"file_path":"src/todo.js"}"#)];
         let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
         let (dir, p) = write_events(&refs);
         assert!(scan_events(&p, &needles).is_empty());

@@ -24,10 +24,18 @@ use crate::Cli;
 
 /// Câu thúc lead lập kế hoạch khi lượt chat đầu chưa có kế hoạch.
 pub const NUDGE: &str = "Cứ làm theo cách bạn thấy hợp lý nhất, không cần hỏi thêm; đề xuất kế hoạch luôn.";
-/// Chờ tối đa bấy nhiêu giây để kế hoạch được duyệt và lượt thực hiện bắt đầu.
-const PLAN_EXECUTION_WAIT: Duration = Duration::from_secs(90);
+/// Trần thời gian engine dành cho `setup_command` khi tạo việc. Phản chiếu `SETUP_TIMEOUT` ở
+/// `crates/studio-engine/src/workspaces.rs:18` (15 phút); đổi bên đó thì đổi cả ở đây.
+const ENGINE_SETUP_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// Đệm thêm cho phần còn lại của giai đoạn tự duyệt (tạo worktree, chép file, ghi DB) ngoài `setup_command`.
+const SETUP_MARGIN: Duration = Duration::from_secs(2 * 60);
+/// Sau khi lượt chat đề xuất kế hoạch xong, chờ bấy lâu cho engine bắt đầu tự duyệt (tạo việc) trước khi coi là không khởi chạy.
+const AUTO_APPROVE_GRACE: Duration = Duration::from_secs(60);
 /// Mã project trong thư mục project riêng của lượt thử.
-const PROJECT_SLUG: &str = "eval";
+pub const PROJECT_SLUG: &str = "e";
+/// Thư mục của engine (`work_dir`) trong gốc làm việc. Tên của hai hằng này cố ý một ký tự: mỗi ký tự là một ký tự đường dẫn
+/// dành cho repo (xem `paths.rs`).
+pub const WORK_DIR_NAME: &str = "w";
 
 pub struct AttemptArgs {
     pub task_dir: PathBuf,
@@ -79,6 +87,8 @@ struct State {
     grade: Option<Grade>,
     metrics: Metrics,
     error: Option<String>,
+    /// Kế hoạch đã đề xuất nhưng engine không khởi chạy được lượt thực hiện (lỗi engine/harness, không phải của agent).
+    start_failure: Option<String>,
 }
 
 #[derive(Default)]
@@ -122,6 +132,7 @@ pub async fn run(cli: &Cli, a: &AttemptArgs) -> Result<()> {
 
     let outcome = decide_outcome(OutcomeInputs {
         error: st.error.is_some(),
+        plan_not_started: st.start_failure.is_some(),
         timeout: st.timeout,
         over_budget: st.over_budget,
         no_plan: st.no_plan,
@@ -162,7 +173,7 @@ pub async fn run(cli: &Cli, a: &AttemptArgs) -> Result<()> {
         insertions: g.insertions,
         deletions: g.deletions,
         grade_exit_code: g.exit_code,
-        error: st.error,
+        error: st.error.or(st.start_failure),
         dir: out.to_string_lossy().into_owned(),
         cost_incomplete: m.runs_without_cost > 0 || (matches!(outcome, "timeout" | "over_budget" | "error") && m.unfinished_runs > 0),
         work_root: a.keep.then(|| work_root.to_string_lossy().into_owned()),
@@ -228,7 +239,10 @@ async fn execute(
     eprintln!("[eval] gửi yêu cầu cho lead (hội thoại {})", conv.id);
     let first = engine.send_chat(&conv.id, &task.prompt).await?;
     let mut plan = None;
+    // Lúc lượt chat cuối (lượt đã đề xuất kế hoạch) kết thúc.
+    let mut chat_done_at = Instant::now();
     if let Some(done) = wait_run(&engine, &first.id, deadline).await? {
+        chat_done_at = Instant::now();
         if done.status == "error" {
             bail!("lượt chat của lead lỗi: {}", done.error.unwrap_or_default());
         }
@@ -243,6 +257,7 @@ async fn execute(
                 match wait_run(&engine, &second.id, deadline).await? {
                     Some(done) if done.status == "error" => bail!("lượt chat thứ hai của lead lỗi: {}", done.error.unwrap_or_default()),
                     Some(_) => {
+                        chat_done_at = Instant::now();
                         if !enforce_cap(&engine, a.attempt_max_usd, st, "sau lượt nhắc").await? {
                             plan = find_plan(&engine, &conv.id).await?;
                         }
@@ -265,17 +280,39 @@ async fn execute(
         st.plan_title = Some(p.body.title.clone());
         // Kế hoạch được duyệt ngay khi lượt chat xong nên lượt thực hiện có thể đã chạy: kiểm trần trước khi chờ.
         if !enforce_cap(&engine, a.attempt_max_usd, st, "trước khi chờ thực hiện").await? {
-            let wait_until = (Instant::now() + PLAN_EXECUTION_WAIT).min(deadline);
-            while Instant::now() < wait_until {
-                if find_plan(&engine, &conv.id).await?.is_some_and(|p| p.execution_run.is_some()) {
-                    break;
+            // Không bao giờ tự duyệt hay khởi chạy gì ở đây: chỉ quan sát, y như app ở nấc 2 (engine tự duyệt khi lượt chat xong).
+            loop {
+                let latest = find_plan(&engine, &conv.id).await?;
+                let obs = match &latest {
+                    Some(lp) => PlanObservation {
+                        chat_done: true,
+                        since_chat_done: chat_done_at.elapsed(),
+                        status: lp.status.clone(),
+                        has_execution_run: lp.execution_run.is_some(),
+                        workspace_exists: plan_workspace_exists(&engine, lp).await?,
+                        past_deadline: Instant::now() >= deadline,
+                    },
+                    None => PlanObservation { chat_done: true, since_chat_done: chat_done_at.elapsed(), status: "proposed".into(), has_execution_run: false, workspace_exists: true, past_deadline: Instant::now() >= deadline },
+                };
+                match decide_plan_wait(&obs) {
+                    PlanWait::Wait => tokio::time::sleep(Duration::from_secs(2)).await,
+                    PlanWait::Started => break,
+                    PlanWait::Timeout => {
+                        st.timeout = true;
+                        break;
+                    }
+                    PlanWait::NeverStarted => {
+                        st.start_failure = Some(unstarted_reason(&engine_warn_detail(&out.join("attempt.log"))));
+                        break;
+                    }
                 }
-                tokio::time::sleep(Duration::from_secs(2)).await;
             }
-            match wait_idle(&engine, deadline, a.attempt_max_usd).await? {
-                WaitEnd::Quiet => {}
-                WaitEnd::OverBudget => st.over_budget = true,
-                WaitEnd::Timeout => st.timeout = true,
+            if st.start_failure.is_none() && !st.timeout {
+                match wait_idle(&engine, deadline, a.attempt_max_usd).await? {
+                    WaitEnd::Quiet => {}
+                    WaitEnd::OverBudget => st.over_budget = true,
+                    WaitEnd::Timeout => st.timeout = true,
+                }
             }
         }
     }
@@ -299,7 +336,7 @@ async fn setup_layout(cli: &Cli, a: &AttemptArgs, task: &Task, arm: &Arm, out: &
         util::ensure_outside(work_root, &cwd)?;
     }
     let repo = work_root.join("repo");
-    let work = work_root.join("work");
+    let work = work_root.join(WORK_DIR_NAME);
     force_remove_dir(work_root)?;
     std::fs::create_dir_all(work_root)?;
     util::prepare_clone(&task.repo_abs()?, &repo, &task.base_branch, &task.commit).await?;
@@ -362,7 +399,7 @@ struct ProjectOut<'a> {
     trust_repo_guidance: bool,
 }
 
-/// Nội dung `projects/eval.toml`: nấc tự động 2 để kế hoạch tự duyệt như luồng thật.
+/// Nội dung `projects/<PROJECT_SLUG>.toml`:nấc tự động 2 để kế hoạch tự duyệt như luồng thật.
 fn project_toml(task: &Task, arm: &Arm, repo: &Path) -> Result<String> {
     let p = ProjectOut {
         name: format!("eval: {}", task.id),
@@ -410,6 +447,108 @@ async fn find_workspace(engine: &Engine, conv_id: &str) -> Result<Option<WsInfo>
         return Ok(by_plan);
     }
     Ok(sqlx::query_as("SELECT status, path, base_commit FROM workspaces ORDER BY created_at DESC LIMIT 1").fetch_optional(engine.pool()).await?)
+}
+
+/// Những gì quan sát được về kế hoạch đang chờ khởi chạy.
+struct PlanObservation {
+    /// Lượt chat đã đề xuất kế hoạch đã kết thúc.
+    chat_done: bool,
+    /// Đã bao lâu kể từ lúc lượt chat đó kết thúc.
+    since_chat_done: Duration,
+    /// `plans.status` của kế hoạch mới nhất.
+    status: String,
+    has_execution_run: bool,
+    /// Đã có dòng `workspaces` cho tên việc của kế hoạch (tạo việc/setup đang chạy hoặc đã xong).
+    workspace_exists: bool,
+    /// Đã tới hạn chót của lượt thử.
+    past_deadline: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PlanWait {
+    Wait,
+    Started,
+    /// Quá hạn chót khi còn đang chờ (kể cả đang setup): `timeout`, không phải `error`.
+    Timeout,
+    /// Engine không bao giờ khởi chạy kế hoạch: lỗi của engine/harness (`error`).
+    NeverStarted,
+}
+
+/// Quyết định chờ tiếp hay kết luận, chỉ từ quan sát (không can thiệp). Engine duyệt kế hoạch trong task nền sau khi lượt chat
+/// xong: tạo việc (worktree + `setup_command`, có thể vài phút) rồi MỚI đánh dấu `approved` và ghi `execution_run`
+/// (`studio-engine/src/conversations.rs` `approve_plan`). Nên có dòng `workspaces` nghĩa là đang/đã setup, phải chờ.
+/// "Không khởi chạy" chỉ khi: chat đã xong, kế hoạch vẫn `proposed`, không có việc nào, và đã quá thời gian ân hạn;
+/// hoặc có việc nhưng setup đã quá trần của engine (+ đệm) mà kế hoạch vẫn `proposed`.
+fn decide_plan_wait(o: &PlanObservation) -> PlanWait {
+    if o.has_execution_run {
+        return PlanWait::Started;
+    }
+    if o.past_deadline {
+        return PlanWait::Timeout;
+    }
+    if !o.chat_done || o.status == "approved" {
+        return PlanWait::Wait;
+    }
+    if o.status != "proposed" {
+        return PlanWait::Wait;
+    }
+    let limit = if o.workspace_exists { ENGINE_SETUP_TIMEOUT + SETUP_MARGIN } else { AUTO_APPROVE_GRACE };
+    if o.since_chat_done >= limit { PlanWait::NeverStarted } else { PlanWait::Wait }
+}
+
+/// Đã có dòng việc cho tên việc của kế hoạch chưa (engine nối kế hoạch với việc theo `(team, name)`: `workspace_by_name`).
+async fn plan_workspace_exists(engine: &Engine, plan: &PlanRow) -> Result<bool> {
+    if plan.workspace_id.is_some() {
+        return Ok(true);
+    }
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM workspaces WHERE team = ? AND name = ?")
+        .bind(PROJECT_SLUG)
+        .bind(&plan.body.workspace)
+        .fetch_one(engine.pool())
+        .await?;
+    Ok(n > 0)
+}
+
+/// Bỏ chuỗi thoát ANSI (CSI `ESC [ ... <chữ cái>`).
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for n in chars.by_ref() {
+                    if ('\u{40}'..='\u{7e}').contains(&n) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Chi tiết lỗi tự duyệt của engine: dòng CUỐI chứa "không tự duyệt được kế hoạch" trong log, bỏ ANSI, giữ tối đa 400 ký tự cuối.
+/// Engine chỉ ghi lỗi này vào log (`tracing::warn`, conversations.rs: `không tự duyệt được kế hoạch`), không lưu DB.
+fn warn_detail_from_log(log: &str) -> String {
+    match log.lines().rev().find(|l| l.contains("không tự duyệt được kế hoạch")) {
+        Some(line) => tail_chars(strip_ansi(line).trim(), 400),
+        None => "xem attempt.log".to_string(),
+    }
+}
+
+fn engine_warn_detail(log_path: &Path) -> String {
+    match std::fs::read(log_path) {
+        Ok(bytes) => warn_detail_from_log(&String::from_utf8_lossy(&bytes)),
+        Err(_) => "xem attempt.log".to_string(),
+    }
+}
+
+/// Lý do ghi vào `error` của kết quả khi kế hoạch không khởi chạy được.
+pub(super) fn unstarted_reason(detail: &str) -> String {
+    format!("kế hoạch không khởi chạy được (engine): {detail}")
 }
 
 enum WaitEnd {
@@ -536,7 +675,7 @@ async fn collect_metrics(engine: &Engine, out: &Path, cli: &Cli) -> Result<Metri
     Ok(m)
 }
 
-/// Team của project eval, đọc lại từ `projects/eval.toml` đã ghi.
+/// Team của project eval, đọc lại từ `projects/<PROJECT_SLUG>.toml` đã ghi.
 fn arms_team(out: &Path) -> String {
     std::fs::read_to_string(out.join("projects").join(format!("{PROJECT_SLUG}.toml")))
         .ok()
@@ -582,6 +721,64 @@ mod tests {
         let writers: HashSet<String> = ["coder".to_string()].into();
         assert_eq!(count_coder_rounds(&runs, &writers), 3);
         assert_eq!(count_coder_rounds(&runs, &HashSet::new()), 0);
+    }
+
+    fn obs(chat_done: bool, since_s: u64, status: &str, exec: bool, ws: bool, past_deadline: bool) -> PlanObservation {
+        PlanObservation { chat_done, since_chat_done: Duration::from_secs(since_s), status: status.into(), has_execution_run: exec, workspace_exists: ws, past_deadline }
+    }
+
+    #[test]
+    fn plan_wait_keeps_waiting_while_chat_runs() {
+        assert_eq!(decide_plan_wait(&obs(false, 600, "proposed", false, false, false)), PlanWait::Wait);
+    }
+
+    #[test]
+    fn plan_wait_does_not_fail_during_setup() {
+        // Việc đã có (setup `npm ci` đang chạy), 5 phút sau lượt chat: vẫn chờ.
+        assert_eq!(decide_plan_wait(&obs(true, 300, "proposed", false, true, false)), PlanWait::Wait);
+        // Quá trần setup của engine + đệm mà vẫn `proposed`: engine bỏ cuộc.
+        assert_eq!(decide_plan_wait(&obs(true, 17 * 60 + 1, "proposed", false, true, false)), PlanWait::NeverStarted);
+    }
+
+    #[test]
+    fn plan_wait_approved_without_execution_run_waits() {
+        assert_eq!(decide_plan_wait(&obs(true, 900, "approved", false, true, false)), PlanWait::Wait);
+        assert_eq!(decide_plan_wait(&obs(true, 900, "approved", true, true, false)), PlanWait::Started);
+    }
+
+    #[test]
+    fn plan_wait_grace_without_workspace() {
+        assert_eq!(decide_plan_wait(&obs(true, 59, "proposed", false, false, false)), PlanWait::Wait);
+        assert_eq!(decide_plan_wait(&obs(true, 60, "proposed", false, false, false)), PlanWait::NeverStarted);
+    }
+
+    #[test]
+    fn plan_wait_deadline_during_setup_is_timeout() {
+        assert_eq!(decide_plan_wait(&obs(true, 300, "proposed", false, true, true)), PlanWait::Timeout);
+        assert_eq!(decide_plan_wait(&obs(true, 900, "proposed", false, false, true)), PlanWait::Timeout);
+    }
+
+    const WARN_LINE: &str = "\u{1b}[2m2026-12-07T08:52:10.471378Z\u{1b}[0m \u{1b}[33m WARN\u{1b}[0m \u{1b}[2mstudio_engine::conversations\u{1b}[0m\u{1b}[2m:\u{1b}[0m không tự duyệt được kế hoạch: git worktree add -b studio/sua-timesheet-summary-excel C:\\Users\\kieth\\AppData\\Local\\Temp\\koola-eval\\pilot-20261207\\erp-eb02-timesheet-summary\\guidance-1\\work\\.tasks\\eval\\sua-timesheet-summary-excel 79bb2f89edb8e7cd587276c4b79ce38fd31c9e19 thất bại: Preparing worktree (new branch 'studio/sua-timesheet-summary-excel')";
+
+    #[test]
+    fn warn_detail_strips_ansi_and_takes_last_line() {
+        let log = format!("[eval] bắt đầu\n{WARN_LINE}\nnhiễu\n\u{1b}[33m WARN\u{1b}[0m không tự duyệt được kế hoạch: lỗi sau cùng\n[eval] xong\n");
+        assert_eq!(warn_detail_from_log(&log), "WARN không tự duyệt được kế hoạch: lỗi sau cùng");
+        let d = warn_detail_from_log(WARN_LINE);
+        assert!(!d.contains('\u{1b}') && !d.contains("[2m"), "{d}");
+        assert!(d.contains("không tự duyệt được kế hoạch: git worktree add"), "{d}");
+        assert!(d.chars().count() <= 400);
+    }
+
+    #[test]
+    fn warn_detail_truncates_on_char_boundary_and_handles_missing() {
+        let long = format!("không tự duyệt được kế hoạch: {}", "ệ".repeat(1000));
+        let d = warn_detail_from_log(&long);
+        assert_eq!(d.chars().count(), 400);
+        assert!(d.ends_with('ệ'));
+        assert_eq!(warn_detail_from_log("không có gì\n"), "xem attempt.log");
+        assert_eq!(engine_warn_detail(Path::new("Z:/không/tồn/tại/attempt.log")), "xem attempt.log");
+        assert!(unstarted_reason("x").starts_with("kế hoạch không khởi chạy được (engine): x"));
     }
 
     #[test]

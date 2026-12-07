@@ -153,13 +153,17 @@ pub struct OutcomeInputs {
     pub timeout: bool,
     pub over_budget: bool,
     pub no_plan: bool,
+    /// Kế hoạch đã đề xuất nhưng engine không khởi chạy được lượt thực hiện (không có `execution_run` sau khi chờ):
+    /// lỗi của engine/harness, tính là `error` chứ không phải lỗi của agent.
+    pub plan_not_started: bool,
     pub has_workspace: bool,
     pub forbidden: bool,
     pub hidden_pass: bool,
     pub ready: bool,
 }
 
-/// Thứ tự ưu tiên: error > timeout > over_budget > no_plan > no_workspace > forbidden > failed_tests > not_ready > passed.
+/// Thứ tự ưu tiên: error (kể cả kế hoạch không khởi chạy được) > timeout > over_budget > no_plan > no_workspace
+/// (lượt thực hiện đã chạy nhưng không có việc) > forbidden > failed_tests > not_ready > passed.
 pub fn decide_outcome(i: OutcomeInputs) -> &'static str {
     if i.error {
         "error"
@@ -169,6 +173,8 @@ pub fn decide_outcome(i: OutcomeInputs) -> &'static str {
         "over_budget"
     } else if i.no_plan {
         "no_plan"
+    } else if i.plan_not_started {
+        "error"
     } else if !i.has_workspace {
         "no_workspace"
     } else if i.forbidden {
@@ -218,6 +224,20 @@ mod tests {
         assert_eq!(decide_outcome(OutcomeInputs { over_budget: true, no_plan: true, ..base() }), "over_budget");
         assert_eq!(decide_outcome(OutcomeInputs { timeout: true, over_budget: true, ..base() }), "timeout");
         assert_eq!(decide_outcome(OutcomeInputs { error: true, timeout: true, ..base() }), "error");
+    }
+
+    #[test]
+    fn unstarted_plan_is_an_engine_error_not_no_workspace() {
+        // Kế hoạch đã đề xuất, lượt thực hiện không bao giờ chạy (nên cũng không có việc): `error`.
+        let unstarted = OutcomeInputs { plan_not_started: true, has_workspace: false, ..Default::default() };
+        assert_eq!(decide_outcome(unstarted), "error");
+        // Lượt thực hiện đã chạy nhưng không có thư mục việc: vẫn là `no_workspace`.
+        assert_eq!(decide_outcome(OutcomeInputs { has_workspace: false, ..Default::default() }), "no_workspace");
+        // Quá hạn/vượt trần/không kế hoạch thắng lý do kế hoạch không khởi chạy.
+        assert_eq!(decide_outcome(OutcomeInputs { timeout: true, ..unstarted }), "timeout");
+        assert_eq!(decide_outcome(OutcomeInputs { over_budget: true, ..unstarted }), "over_budget");
+        assert_eq!(decide_outcome(OutcomeInputs { no_plan: true, ..unstarted }), "no_plan");
+        assert!(super::super::attempt::unstarted_reason("x: Filename too long").starts_with("kế hoạch không khởi chạy được (engine): x: Filename too long"));
     }
 
     #[test]

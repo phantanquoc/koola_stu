@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 
 use super::glob::any_match;
+use super::paths;
 use super::task::{self, Task};
 use super::util::{self, EVALS_RESULTS, changed_files, copy_dir_all, force_remove_dir, git, run_shell};
 
@@ -47,7 +48,49 @@ pub fn solution_cell(v: Option<bool>) -> &'static str {
     }
 }
 
-pub async fn run(filters: &[String]) -> Result<()> {
+/// Kiểm độ dài đường dẫn worktree như `eval run` (lượt 1). Độ dài gốc làm việc không phụ thuộc vòng/arm (mã luôn 8 ký tự),
+/// nên một khoá đại diện là đủ và cũng là trường hợp xấu nhất. `None` ngoài Windows.
+async fn path_report(task: &Task) -> Result<Option<paths::PathReport>> {
+    let root = util::work_root("check", &task.id, "arm", 1);
+    paths::check_task(task, &root, super::attempt::PROJECT_SLUG).await
+}
+
+/// `--paths-only`: chỉ in bảng độ dài đường dẫn (không clone, không chạy test), $0 và vài giây.
+async fn run_paths_only(selected: Vec<(String, Result<Task>)>) -> Result<()> {
+    println!("{:<44} {:>6} {:>7} {:>6} {:>6}  kết quả", "bài", "file", "tiền tố", "tổng", "thư mục");
+    let mut bad = 0usize;
+    let total = selected.len();
+    for (id, t) in selected {
+        let line = match t {
+            Err(e) => {
+                bad += 1;
+                format!("{id:<44} LỖI: {e:#}")
+            }
+            Ok(task) => match path_report(&task).await {
+                Err(e) => {
+                    bad += 1;
+                    format!("{id:<44} LỖI: {e:#}")
+                }
+                Ok(None) => format!("{id:<44} (không áp dụng ngoài Windows)"),
+                Ok(Some(r)) => {
+                    if !r.ok() {
+                        bad += 1;
+                    }
+                    format!("{id:<44} {:>6} {:>7} {:>6} {:>6}  {}", r.longest_file_len, r.prefix_len, r.total_file(), r.total_dir(), if r.ok() { "ok" } else { "QUÁ DÀI" })
+                }
+            },
+        };
+        println!("{line}");
+        flush_stdout();
+    }
+    println!("giới hạn: tổng file ≤ {}, thư mục ≤ {}", paths::MAX_FILE_PATH, paths::MAX_DIR_PATH);
+    if bad > 0 {
+        bail!("{bad}/{total} bài lỗi đường dẫn");
+    }
+    Ok(())
+}
+
+pub async fn run(filters: &[String], paths_only: bool) -> Result<()> {
     let all = task::load_all(Path::new("evals/tasks"))?;
     let missing = task::unmatched_filters(&all, filters);
     if !missing.is_empty() {
@@ -56,6 +99,9 @@ pub async fn run(filters: &[String]) -> Result<()> {
     let selected = task::select(all, filters);
     if selected.is_empty() {
         bail!("không có bài nào trong evals/tasks");
+    }
+    if paths_only {
+        return run_paths_only(selected).await;
     }
     let tmp_root = Path::new(EVALS_RESULTS).join("_check");
     let width = id_width(selected.iter().map(|(id, _)| id.as_str()));
@@ -119,6 +165,12 @@ async fn check_task(task: &Task, tmp_root: &Path) -> Row {
             return row;
         }
     };
+    // Đường dẫn quá dài cho Windows làm worktree của agent lỗi: coi bài là không hợp lệ ngay từ lúc kiểm ($0).
+    match path_report(task).await {
+        Ok(Some(r)) if !r.ok() => row.errors.push(r.failure(&task.id)),
+        Ok(_) => {}
+        Err(e) => row.errors.push(format!("kiểm độ dài đường dẫn: {e:#}")),
+    }
     let _ = force_remove_dir(&dir);
     if let Err(e) = check_inner(task, &dir.join("repo"), &mut row).await {
         row.errors.push(format!("{e:#}"));

@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 
 use super::arms::{self, Arm};
+use super::paths;
 use super::report;
 use super::result::{Aborted, AttemptResult, read_aborted, spent_for_cap};use super::task::{self, Task};
 use super::util::{self, force_remove_dir, tail_chars};
@@ -210,6 +211,9 @@ pub async fn run(cli: &Cli, a: &RunArgs) -> Result<()> {
     }
 
     let round = a.round.clone().unwrap_or_else(|| chrono::Local::now().format("%Y%m%d-%H%M").to_string());
+    // Đường dẫn quá dài cho Windows làm git worktree lỗi sau khi lead đã tiêu tiền: kiểm ($0) trước khi chạy lượt nào.
+    let arm_names_all: Vec<String> = selected_arms.iter().map(|x| x.name.clone()).collect();
+    paths::preflight(&tasks, &round, &arm_names_all).await?;
     let round_dir = std::path::absolute(Path::new(util::EVALS_RESULTS).join(&round))?;
     std::fs::create_dir_all(&round_dir)?;
     let results_path = round_dir.join("results.jsonl");

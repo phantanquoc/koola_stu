@@ -9,6 +9,7 @@ mod check;
 mod glob;
 mod label;
 mod leak;
+mod paths;
 mod report;
 mod result;
 mod run;
@@ -29,6 +30,9 @@ pub enum EvalCmd {
         /// Chỉ kiểm bài này (mã hoặc thẻ); lặp lại được. Bỏ trống = tất cả.
         #[arg(long = "task")]
         task: Vec<String>,
+        /// Chỉ in bảng độ dài đường dẫn worktree (Windows; không clone, không chạy test): cho biết bài nào sẽ gặp `Filename too long`.
+        #[arg(long)]
+        paths_only: bool,
     },
     /// Chạy các bài × arm với team thật (TỐN TIỀN). Mỗi lượt thử là một tiến trình con; làm tiếp được nếu bị ngắt.
     Run {
@@ -98,7 +102,7 @@ pub enum EvalCmd {
 
 pub async fn dispatch(cli: &Cli, cmd: &EvalCmd) -> Result<()> {
     match cmd {
-        EvalCmd::Check { task } => check::run(task).await,
+        EvalCmd::Check { task, paths_only } => check::run(task, *paths_only).await,
         EvalCmd::Run { task, arm, max_usd, attempt_max_usd, rerun_disagreements, round, timeout_min, keep, runner_entry } => {
             run::run(
                 cli,

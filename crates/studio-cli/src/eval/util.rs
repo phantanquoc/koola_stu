@@ -303,6 +303,9 @@ pub async fn prepare_clone(src: &Path, dest: &Path, base_branch: &str, commit: &
     // Không đổi xuống dòng theo cấu hình của máy: mọi lượt thử và bản vá tham chiếu thấy cùng một nội dung (LF như trong git).
     git(dest, &["config", "core.autocrlf", "false"]).await?;
     git(dest, &["config", "gc.auto", "0"]).await?;
+    // Lưới an toàn cho Windows: cấu hình cục bộ của clone (worktree dùng chung) cho git tạo đường dẫn dài hơn MAX_PATH.
+    // Không đụng cấu hình toàn cục/hệ thống. Việc kiểm độ dài trước khi chạy (`paths.rs`) vẫn áp giới hạn cổ điển.
+    git(dest, &["config", "core.longpaths", "true"]).await?;
     fetch_commit(dest, src, &sha).await.context("lấy lịch sử tới commit gốc")?;
     git(dest, &["checkout", "-q", "-B", base_branch, &sha]).await.with_context(|| format!("checkout commit {commit}"))?;
     git(dest, &["config", "user.name", "KOOLA_Studio eval"]).await?;
@@ -328,16 +331,35 @@ pub async fn changed_files(dir: &Path, base: &str) -> Result<Vec<String>> {
     Ok(set.into_iter().collect())
 }
 
-/// Gốc chung của mọi thư mục làm việc của agent: `<thư mục tạm>/koola-eval`.
+/// Gốc chung của mọi thư mục làm việc của agent: `<thư mục tạm>/ke`. Tên cố ý rất ngắn: trên Windows đường dẫn
+/// worktree (`<gốc>\work\.tasks\<project>\<tên việc ≤ 60>\<file trong repo>`) phải nằm trong giới hạn 259/247 ký tự.
 pub fn work_base() -> PathBuf {
-    std::env::temp_dir().join("koola-eval")
+    std::env::temp_dir().join("ke")
 }
 
-/// Thư mục làm việc của agent (clone và worktree): dưới thư mục tạm của hệ điều hành, NGOÀI cây KOOLA_Studio,
-/// để agent đi lên thư mục cha cũng không thấy repo studio, test ẩn hay kết quả.
+/// Mã ngắn (8 ký tự hex) xác định của một lượt thử, suy ra từ (vòng, bài, arm, lần): FNV-1a 64 bit gập về 32 bit.
+/// Không dùng `DefaultHasher` vì nó có thể khác nhau giữa các tiến trình; ở đây cùng khoá luôn ra cùng mã
+/// (để làm tiếp/dọn tìm lại được đúng thư mục) và mã cố định 8 ký tự nên độ dài đường dẫn không phụ thuộc khoá.
+pub fn attempt_id(round: &str, task: &str, arm: &str, attempt: u32) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut feed = |bytes: &[u8]| {
+        for b in bytes.iter().copied().chain(std::iter::once(0u8)) {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    feed(round.as_bytes());
+    feed(task.as_bytes());
+    feed(arm.as_bytes());
+    feed(attempt.to_string().as_bytes());
+    format!("{:08x}", (h >> 32) as u32 ^ h as u32)
+}
+
+/// Thư mục làm việc của agent (clone và worktree): `<thư mục tạm>/ke/<mã ngắn>`, dưới thư mục tạm của hệ điều hành,
+/// NGOÀI cây KOOLA_Studio, để agent đi lên thư mục cha cũng không thấy repo studio, test ẩn hay kết quả.
+/// Cùng khoá (vòng, bài, arm, lần) luôn ra cùng thư mục; thư mục đã có khi lượt bắt đầu là của chính khoá đó và bị xoá trước.
 pub fn work_root(round: &str, task: &str, arm: &str, attempt: u32) -> PathBuf {
-    let clean = |s: &str| -> String { s.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' }).collect() };
-    work_base().join(clean(round)).join(clean(task)).join(format!("{}-{attempt}", clean(arm)))
+    work_base().join(attempt_id(round, task, arm, attempt))
 }
 
 /// Báo lỗi nếu `path` nằm trong `root` (so sánh không phân biệt hoa thường theo thành phần đường dẫn).
@@ -669,6 +691,7 @@ mod tests {
         assert!(git(&dest, &["tag"]).await.unwrap().trim().is_empty());
         assert!(git(&dest, &["stash", "list"]).await.unwrap().trim().is_empty());
         assert_eq!(git(&dest, &["config", "core.autocrlf"]).await.unwrap().trim(), "false");
+        assert_eq!(git(&dest, &["config", "--local", "core.longpaths"]).await.unwrap().trim(), "true");
         assert_eq!(git(&dest, &["config", "user.email"]).await.unwrap().trim(), "eval@localhost");
         assert!(dest.join("b.txt").is_file() && !dest.join("loi-giai.txt").exists());
         // Object được sao chép, không chia sẻ với nguồn.
@@ -724,10 +747,35 @@ mod tests {
     }
 
     #[test]
+    fn work_root_is_short_deterministic_and_distinct() {
+        let a = work_root("pilot-20261207", "erp-eb02-timesheet-summary", "guidance", 1);
+        assert_eq!(a, work_root("pilot-20261207", "erp-eb02-timesheet-summary", "guidance", 1));
+        let mut ids = BTreeSet::new();
+        for round in ["r1", "r2"] {
+            for task in ["a", "b", "ab", "erp-eb02-timesheet-summary"] {
+                for arm in ["baseline", "guidance"] {
+                    for n in 1..=3 {
+                        assert!(ids.insert(attempt_id(round, task, arm, n)), "trùng mã: {round}/{task}/{arm}/{n}");
+                    }
+                }
+            }
+        }
+        // Ranh giới trường được tính: ("a","bc") khác ("ab","c").
+        assert_ne!(attempt_id("r", "a", "bc", 1), attempt_id("r", "ab", "c", 1));
+        // Thư mục tạm của máy này + `ke\<8>` đủ ngắn: in ra để thấy trong output test.
+        let len = a.to_string_lossy().chars().count();
+        println!("work_root mẫu: {} ({len} ký tự)", a.display());
+        assert!(len <= std::env::temp_dir().to_string_lossy().chars().count() + 1 + 2 + 1 + 8);
+    }
+
+    #[test]
     fn work_root_is_outside_the_studio_tree() {
         let p = work_root("vòng 1/x", "todo-reopen", "base:line", 2);
-        assert!(p.starts_with(std::env::temp_dir()));
-        assert!(p.ends_with("koola-eval/v_ng_1_x/todo-reopen/base_line-2") || p.ends_with("koola-eval\\v_ng_1_x\\todo-reopen\\base_line-2"), "{p:?}");
+        assert!(p.starts_with(std::env::temp_dir().join("ke")));
+        let id = attempt_id("vòng 1/x", "todo-reopen", "base:line", 2);
+        assert_eq!(id.len(), 8);
+        assert!(id.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(p, std::env::temp_dir().join("ke").join(&id));
         assert!(ensure_outside(&p, Path::new("D:/Desktop/KOOLA_STU")).is_ok());
         assert!(ensure_outside(&Path::new("D:/Desktop/KOOLA_STU").join(".studio/evals/x"), Path::new("D:/Desktop/KOOLA_STU")).is_err());
     }

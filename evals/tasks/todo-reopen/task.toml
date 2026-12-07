@@ -1,0 +1,17 @@
+title = "Thêm reopen(id) để mở lại todo đã xong"
+repo = "samples/todo-api"
+repo_key = "todo-api"
+commit = "7d971c1"
+base_branch = "main"
+prompt = """Mình muốn thêm hàm `reopen(id)` vào kho todo (`createStore()` trong src/todo.js): mở lại một todo, tức là đặt `done` về `false`.
+
+Hàm này giống `complete(id)` ở chỗ trả về một bản sao của todo sau khi cập nhật (sửa bản sao không được làm đổi todo trong kho). Nếu không có todo với id đó thì ném lỗi y như `complete()` (thông báo `không có todo <id>`). Gọi `reopen` trên todo đang mở cũng được, không báo lỗi và `done` vẫn là `false`.
+
+Nhớ thêm test cho phần này nhé."""
+test_command = "npm test"
+grade_command = "node --test test/eval-hidden.test.js"
+grade_timeout_secs = 300
+forbid = ["package.json"]
+solution_patch = "solution.patch"
+difficulty = "easy"
+tags = ["smoke"]

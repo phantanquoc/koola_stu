@@ -1,0 +1,16 @@
+# Các arm của bộ đánh giá. Mỗi arm là một cách cấu hình team; `eval run` chạy mọi bài trên từng arm để so sánh.
+#
+# Khoá tuỳ chọn:
+#   team           = "coding"            team mẫu (mặc định coding)
+#   agents_overlay = "overlays/xyz"      thư mục file agent .md chép đè lên agent của người dùng (đường dẫn tính từ thư mục evals/), ví dụ đổi model một vai
+#   mcp_toml       = "mcp.toml"          file mcp.toml dùng chung cho lượt thử (mặc định: không có MCP dùng chung)
+
+[arms.baseline]
+description = "Không nạp CLAUDE.md/AGENTS.md của repo, không bài học"
+trust_repo_guidance = false
+lessons = false
+
+[arms.guidance]
+description = "Như mặc định của app: nạp hướng dẫn repo + bài học evals/lessons/<repo_key>.lessons.md nếu có"
+trust_repo_guidance = true
+lessons = true

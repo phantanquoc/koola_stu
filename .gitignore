@@ -12,3 +12,9 @@ opencode.json
 .claude/settings.local.json
 .mcp.json
 *.tsbuildinfo
+# Bài eval mặc định chỉ nằm trên máy (có thể chứa code riêng); chỉ bài mẫu todo-* được commit
+evals/candidates.md
+evals/tasks/*
+!evals/tasks/todo-*/
+evals/lessons/*
+!evals/lessons/.gitkeep

@@ -1,0 +1,19 @@
+diff --git a/src/todo.js b/src/todo.js
+index 945a63d..5772708 100644
+--- a/src/todo.js
++++ b/src/todo.js
+@@ -45,6 +45,14 @@ export function createStore() {
+       return { ...item };
+     },
+ 
++    // Mở lại todo: đặt done về false; gọi trên todo đang mở vẫn hợp lệ.
++    reopen(id) {
++      const item = items.get(id);
++      if (!item) throw new Error(`không có todo ${id}`);
++      item.done = false;
++      return { ...item };
++    },
++
+     remove(id) {
+       const item = items.get(id);
+       if (!item) throw new Error(`không có todo ${id}`);

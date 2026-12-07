@@ -330,6 +330,10 @@ Bản cài đóng sẵn các mẫu team (`teams/`). Project của bạn lưu tro
 
 Bản cài nằm ở `target/release/bundle/nsis/`. Chưa ký số: Windows SmartScreen sẽ cảnh báo, và việc chèn runner vào `node.exe` làm chữ ký gốc của Node mất hiệu lực, nên bản phát hành cần ký lại bằng chứng thư của công ty.
 
+## Bộ đánh giá
+
+`studio eval` chạy team thật trên các bài có test ẩn (mỗi lượt thử có DB, project và bản clone riêng) để đo hướng dẫn repo, bài học và lựa chọn model có giúp không. Kiểm bài miễn phí bằng `cargo run -p studio-cli --bin studio -- eval check`; `eval run` tốn tiền nên bắt buộc có `--max-usd`. Định dạng bài, arm, lệnh và chi phí: xem [evals/README.md](evals/README.md).
+
 ## Chạy spike bằng CLI (Giai đoạn 0)
 
 So sánh hai runtime trên cùng một agent và một prompt. Mỗi lượt có trần chi phí riêng (`--budget`, USD):

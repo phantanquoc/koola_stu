@@ -5,6 +5,8 @@
 //!       --budget 3 --prompt "Viết file hello.md giới thiệu ngắn về KOOLA_Studio"
 //! Mỗi lượt ghi một dòng vào `work/spike-results.jsonl`.
 
+mod eval;
+
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -95,6 +97,11 @@ enum Cmd {
         #[command(subcommand)]
         action: WsCmd,
     },
+    /// Bộ đánh giá: chạy team thật trên các bài có test ẩn để đo hướng dẫn repo, bài học, lựa chọn model.
+    Eval {
+        #[command(subcommand)]
+        action: eval::EvalCmd,
+    },
 }
 
 #[derive(Subcommand)]
@@ -152,6 +159,7 @@ async fn main() -> Result<()> {
             let engine = open_engine(&cli, runner_entry.clone()).await?;
             run_team(engine, agent.clone(), prompt.clone(), team.clone(), team_template.clone(), budget, workspace.clone()).await?;
         }
+        Cmd::Eval { ref action } => eval::dispatch(&cli, action).await?,
         Cmd::Ws { ref action } => {
             let engine = open_engine(&cli, PathBuf::from("runner-claude/dist/main.js")).await?;
             match action {
@@ -179,9 +187,40 @@ async fn main() -> Result<()> {
 }
 
 async fn open_engine(cli: &Cli, runner_entry: PathBuf) -> Result<Arc<studio_engine::Engine>> {
-    use studio_engine::{Engine, EngineConfig, StudioEvent};
+    let sink = Arc::new(|e: studio_engine::StudioEvent| print_event(&e));
+    open_engine_with(engine_config(cli, runner_entry)?, sink).await
+}
 
-    let sink = Arc::new(|e: StudioEvent| match e {
+/// Cấu hình engine từ tham số toàn cục (đường dẫn) và biến môi trường (runner, khoá, claude.exe).
+fn engine_config(cli: &Cli, runner_entry: PathBuf) -> Result<studio_engine::EngineConfig> {
+    Ok(studio_engine::EngineConfig {
+        db_path: cli.db.clone(),
+        agents_dir: cli.agents_dir.clone(),
+        user_agents_dir: cli.user_agents_dir.clone(),
+        teams_dir: cli.teams_dir.clone(),
+        user_teams_dir: cli.user_teams_dir.clone(),
+        projects_dir: cli.projects_dir.clone(),
+        work_dir: cli.work_dir.clone(),
+        runner_entry: std::path::absolute(runner_entry)?,
+        claude_exe: std::env::var_os("STUDIO_CLAUDE_EXE").map(PathBuf::from),
+        anthropic_api_key: std::env::var("ANTHROPIC_API_KEY").ok().filter(|k| !k.is_empty()),
+        anthropic_base_url: std::env::var("ANTHROPIC_BASE_URL").unwrap_or_else(|_| "https://api.anthropic.com".into()),
+        managed_environment_id: std::env::var("MANAGED_ENVIRONMENT_ID").ok(),
+        managed_lock_path: PathBuf::from(".studio/managed-agents.lock.json"),
+    })
+}
+
+async fn open_engine_with(cfg: studio_engine::EngineConfig, sink: studio_engine::Sink) -> Result<Arc<studio_engine::Engine>> {
+    let engine = studio_engine::Engine::open(cfg, sink).await?;
+    // Bí mật MCP nằm trong keyring của hệ điều hành, như app.
+    engine.set_secret_store(Arc::new(studio_engine::KeyringSecretStore));
+    Ok(engine)
+}
+
+/// In một dòng ngắn cho sự kiện của engine ra stderr.
+fn print_event(e: &studio_engine::StudioEvent) {
+    use studio_engine::StudioEvent;
+    match e {
         StudioEvent::Workspace(w) => eprintln!("[việc {}] {}", w.name, w.status),
         StudioEvent::Plan(p) => eprintln!("[kế hoạch v{}] {} ({})", p.version, p.body.title, p.status),
         StudioEvent::Conversation(_) => {}
@@ -208,29 +247,7 @@ async fn open_engine(cli: &Cli, runner_entry: PathBuf) -> Result<Arc<studio_engi
             };
             eprintln!("[{}] {line}", u.agent);
         }
-    });
-    let engine = Engine::open(
-        EngineConfig {
-            db_path: cli.db.clone(),
-            agents_dir: cli.agents_dir.clone(),
-            user_agents_dir: cli.user_agents_dir.clone(),
-            teams_dir: cli.teams_dir.clone(),
-            user_teams_dir: cli.user_teams_dir.clone(),
-            projects_dir: cli.projects_dir.clone(),
-            work_dir: cli.work_dir.clone(),
-            runner_entry: std::path::absolute(runner_entry)?,
-            claude_exe: std::env::var_os("STUDIO_CLAUDE_EXE").map(PathBuf::from),
-            anthropic_api_key: std::env::var("ANTHROPIC_API_KEY").ok().filter(|k| !k.is_empty()),
-            anthropic_base_url: std::env::var("ANTHROPIC_BASE_URL").unwrap_or_else(|_| "https://api.anthropic.com".into()),
-            managed_environment_id: std::env::var("MANAGED_ENVIRONMENT_ID").ok(),
-            managed_lock_path: PathBuf::from(".studio/managed-agents.lock.json"),
-        },
-        sink,
-    )
-    .await?;
-    // Bí mật MCP nằm trong keyring của hệ điều hành, như app.
-    engine.set_secret_store(Arc::new(studio_engine::KeyringSecretStore));
-    Ok(engine)
+    }
 }
 
 async fn run_team(

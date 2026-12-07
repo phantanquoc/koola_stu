@@ -1,0 +1,47 @@
+diff --git a/src/todo.js b/src/todo.js
+index 945a63d..114672f 100644
+--- a/src/todo.js
++++ b/src/todo.js
+@@ -7,18 +7,41 @@ function normalizeTitle(title) {
+   return clean;
+ }
+ 
++// Kiểm ngày dạng YYYY-MM-DD là ngày có thật trong lịch (kể cả năm nhuận); dùng cho due và today.
++function validateDate(value, label) {
++  const m = typeof value === "string" ? /^(\d{4})-(\d{2})-(\d{2})$/.exec(value) : null;
++  if (m) {
++    const [y, mo, d] = [Number(m[1]), Number(m[2]), Number(m[3])];
++    const date = new Date(Date.UTC(y, mo - 1, d));
++    if (date.getUTCFullYear() === y && date.getUTCMonth() === mo - 1 && date.getUTCDate() === d) return value;
++  }
++  throw new Error(`${label} phải là ngày thật dạng YYYY-MM-DD`);
++}
++
+ export function createStore() {
+   const items = new Map();
+   let nextId = 1;
+ 
+   return {
+-    add(title) {
++    add(title, options = {}) {
+       const clean = normalizeTitle(title);
++      const { due } = options ?? {};
++      if (due !== undefined) validateDate(due, "due");
+       const item = { id: nextId++, title: clean, done: false };
++      if (due !== undefined) item.due = due;
+       items.set(item.id, item);
+       return { ...item };
+     },
+ 
++    // Todo chưa xong có due < today, sắp theo due tăng dần rồi id; todo không có due không tính.
++    overdue(today) {
++      validateDate(today, "due (today)");
++      return [...items.values()]
++        .filter((item) => !item.done && item.due !== undefined && item.due < today)
++        .sort((a, b) => (a.due < b.due ? -1 : a.due > b.due ? 1 : a.id - b.id))
++        .map((item) => ({ ...item }));
++    },
++
+     list(filter = {}) {
+       const { done } = filter;
+       if (done !== undefined && typeof done !== "boolean") {

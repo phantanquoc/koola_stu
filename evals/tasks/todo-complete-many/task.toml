@@ -1,0 +1,20 @@
+title = "Thêm completeMany(ids) nguyên tử"
+repo = "samples/todo-api"
+repo_key = "todo-api"
+commit = "7d971c1"
+base_branch = "main"
+prompt = """Mình muốn thêm hàm `completeMany(ids)` vào kho todo (`createStore()` trong src/todo.js) để đánh dấu xong nhiều todo một lần.
+
+- `ids` phải là một mảng thật (Array). Không phải mảng (số, chuỗi, `undefined`, `null`, object thường, object giống mảng...) thì ném lỗi có chữ `mảng` trong thông báo.
+- Hàm là nguyên tử: chỉ cần một id trong mảng không có todo (chưa từng có hoặc đã bị xoá) thì ném lỗi `không có todo <id>` (giống `complete()`) và KHÔNG đổi todo nào, kể cả các id đứng trước id sai.
+- Id trùng nhau trong mảng thì không sao. Mảng rỗng thì trả `0`.
+- Trả về số todo thực sự đổi từ chưa xong sang xong: todo đã xong từ trước, hoặc id lặp lại, không được đếm.
+
+Nhớ thêm test cho phần này nhé."""
+test_command = "npm test"
+grade_command = "node --test test/eval-hidden.test.js"
+grade_timeout_secs = 300
+forbid = ["package.json"]
+solution_patch = "solution.patch"
+difficulty = "medium"
+tags = ["smoke"]

@@ -1,0 +1,29 @@
+diff --git a/src/todo.js b/src/todo.js
+index 945a63d..4116118 100644
+--- a/src/todo.js
++++ b/src/todo.js
+@@ -45,6 +45,24 @@ export function createStore() {
+       return { ...item };
+     },
+ 
++    // Đánh dấu xong nhiều todo một lần, nguyên tử: một id không tồn tại thì không đổi gì.
++    // Trả số todo đổi từ mở sang xong (id trùng hoặc đã xong từ trước không đếm).
++    completeMany(ids) {
++      if (!Array.isArray(ids)) throw new Error("ids phải là mảng");
++      for (const id of ids) {
++        if (!items.has(id)) throw new Error(`không có todo ${id}`);
++      }
++      let changed = 0;
++      for (const id of ids) {
++        const item = items.get(id);
++        if (!item.done) {
++          item.done = true;
++          changed++;
++        }
++      }
++      return changed;
++    },
++
+     remove(id) {
+       const item = items.get(id);
+       if (!item) throw new Error(`không có todo ${id}`);

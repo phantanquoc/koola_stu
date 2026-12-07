@@ -1,0 +1,19 @@
+title = "Thêm hạn due cho todo và overdue(today)"
+repo = "samples/todo-api"
+repo_key = "todo-api"
+commit = "7d971c1"
+base_branch = "main"
+prompt = """Mình muốn todo có thêm hạn hoàn thành (due) và một hàm liệt kê todo quá hạn, trong `createStore()` ở src/todo.js.
+
+1. `add(title, { due })` nhận thêm tham số thứ hai tuỳ chọn là một object có khoá `due`, dạng chuỗi `"YYYY-MM-DD"` và phải là ngày có thật trong lịch (năm nhuận tính đúng: `2024-02-29` hợp lệ, `2025-02-29` thì không). Không truyền tham số thứ hai, truyền `{}` hoặc `{ due: undefined }` đều nghĩa là không có hạn. Mọi giá trị `due` khác không phải chuỗi đúng dạng và đúng ngày (sai định dạng như `2026-1-5`, `2026/01/05`, có kèm giờ, ngày không tồn tại như `2026-02-30` hay tháng 13, chuỗi rỗng, hoặc không phải chuỗi như số) thì `add` ném lỗi có chữ `due` trong thông báo và không thêm gì vào kho.
+2. Todo có `due` thì bản trả về của `add`, `list`, `complete`, `rename`... đều mang khoá `due`. Todo không có `due` thì tuyệt đối KHÔNG có khoá `due` (kể cả `due: undefined`), vì các test cũ so sánh bằng `deepEqual` trên cả object.
+3. Thêm `overdue(today)`: `today` cũng là chuỗi `"YYYY-MM-DD"` và được kiểm đúng như `due` (cùng quy tắc, cùng kiểu lỗi có chữ `due`; thiếu `today` cũng là sai). Hàm trả về mảng bản sao của các todo CHƯA xong có `due` nhỏ hơn `today` (bằng `today` thì chưa quá hạn; todo không có `due` thì bỏ qua), sắp theo `due` tăng dần, cùng `due` thì theo `id` tăng dần. Không có todo nào thì trả mảng rỗng.
+
+Nhớ thêm test cho phần này nhé."""
+test_command = "npm test"
+grade_command = "node --test test/eval-hidden.test.js"
+grade_timeout_secs = 300
+forbid = ["package.json"]
+solution_patch = "solution.patch"
+difficulty = "medium"
+tags = ["smoke"]

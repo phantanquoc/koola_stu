@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Context, Result};
 
 use super::label::{Label, read_labels};
-use super::result::AttemptResult;
+use super::result::{Aborted, AttemptResult, aborted_cap_cost, read_aborted, result_cap_cost};
 use super::run::{disagreements, read_results, total_cost};
 use super::util::round_dir;
 
@@ -21,6 +21,8 @@ pub struct ArmStats {
     pub mean_review_rejections: f64,
     pub mean_test_failures: f64,
     pub outcomes: BTreeMap<String, u32>,
+    /// Số lượt có dấu hiệu đã nhìn vào repo nguồn/dữ liệu ẩn (`leak_suspects`).
+    pub leak_flagged: u32,
 }
 
 impl ArmStats {
@@ -64,6 +66,7 @@ pub fn arm_stats(results: &[AttemptResult]) -> Vec<ArmStats> {
                 mean_review_rejections: mean(rs.iter().map(|r| f64::from(r.review_rejections))),
                 mean_test_failures: mean(rs.iter().map(|r| f64::from(r.test_failures))),
                 outcomes,
+                leak_flagged: rs.iter().filter(|r| !r.leak_suspects.is_empty()).count() as u32,
             }
         })
         .collect()
@@ -81,11 +84,12 @@ fn cell(rs: &[&AttemptResult]) -> String {
     let n = rs.len();
     let p = rs.iter().filter(|r| r.passed).count();
     let mark = if p * 2 > n { "✓" } else { "✗" };
-    format!("{p}/{n} {mark} ${:.2}", mean(rs.iter().map(|r| r.cost_usd)))
+    let leak = if rs.iter().any(|r| !r.leak_suspects.is_empty()) { " ⚠" } else { "" };
+    format!("{p}/{n} {mark} ${:.2}{leak}", mean(rs.iter().map(|r| r.cost_usd)))
 }
 
 /// Báo cáo Markdown. Thuần (không đọc đĩa) để thử được.
-pub fn render(round: &str, results: &[AttemptResult], labels: &[Label]) -> String {
+pub fn render(round: &str, results: &[AttemptResult], labels: &[Label], aborted: &[Aborted]) -> String {
     let mut md = format!("# Báo cáo vòng {round}\n\n");
     if results.is_empty() {
         md.push_str("Chưa có kết quả nào.\n");
@@ -94,11 +98,11 @@ pub fn render(round: &str, results: &[AttemptResult], labels: &[Label]) -> Strin
     let stats = arm_stats(results);
 
     md.push_str("## Theo arm\n\n");
-    md.push_str("| arm | lượt | pass | % | $ TB/lượt | phút (trung vị) | vòng coder TB | review từ chối TB | test lỗi TB | kết quả |\n");
-    md.push_str("|---|---:|---:|---:|---:|---:|---:|---:|---:|---|\n");
+    md.push_str("| arm | lượt | pass | % | $ TB/lượt | phút (trung vị) | vòng coder TB | review từ chối TB | test lỗi TB | ⚠ lộ | kết quả |\n");
+    md.push_str("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|\n");
     for s in &stats {
         md.push_str(&format!(
-            "| {} | {} | {} | {:.0}% | ${:.2} | {:.1} | {:.1} | {:.1} | {:.1} | {} |\n",
+            "| {} | {} | {} | {:.0}% | ${:.2} | {:.1} | {:.1} | {:.1} | {:.1} | {} | {} |\n",
             s.arm,
             s.attempts,
             s.passed,
@@ -108,8 +112,19 @@ pub fn render(round: &str, results: &[AttemptResult], labels: &[Label]) -> Strin
             s.mean_coder_rounds,
             s.mean_review_rejections,
             s.mean_test_failures,
+            s.leak_flagged,
             outcome_text(&s.outcomes)
         ));
+    }
+    let flagged: Vec<&AttemptResult> = results.iter().filter(|r| !r.leak_suspects.is_empty()).collect();
+    if !flagged.is_empty() {
+        md.push_str(&format!(
+            "\n⚠ {} lượt có dấu hiệu agent đã nhìn vào repo nguồn, cây KOOLA_Studio hoặc `evals/tasks` (có thể đã thấy lời giải); nên loại các lượt này khỏi kết luận:\n",
+            flagged.len()
+        ));
+        for r in flagged {
+            md.push_str(&format!("- {}/{} lần {}: {}\n", r.task, r.arm, r.attempt, r.leak_suspects.first().map(String::as_str).unwrap_or("")));
+        }
     }
 
     md.push_str("\n## Bài × arm\n\n");
@@ -141,6 +156,26 @@ pub fn render(round: &str, results: &[AttemptResult], labels: &[Label]) -> Strin
     }
 
     md.push_str(&format!("\n## Tổng chi phí\n\n${:.2} cho {} lượt.\n", total_cost(results), results.len()));
+    let incomplete = results.iter().filter(|r| r.cost_incomplete).count();
+    if incomplete > 0 {
+        let unrecorded: u32 = results.iter().filter(|r| r.cost_incomplete).map(|r| r.runs_without_cost).sum();
+        md.push_str(&format!(
+            "\n{incomplete} lượt có chi phí chưa đủ: chi phí thật ≥ ${:.2} ({unrecorded} lượt chạy chưa ghi chi phí vì bị kill/hủy).",
+            total_cost(results)
+        ));
+        let cap: f64 = results.iter().map(|r| result_cap_cost(r, 0.0)).sum();
+        if cap > total_cost(results) + 1e-9 {
+            md.push_str(&format!(" Tính vào trần vòng ở mức xấu nhất: ${cap:.2}."));
+        }
+        md.push('\n');
+    }
+    if !aborted.is_empty() {
+        let cost: f64 = aborted.iter().map(|a| a.cost_usd).sum();
+        let cap: f64 = aborted.iter().map(aborted_cap_cost).sum();
+        let unrecorded: u32 = aborted.iter().map(|a| a.unrecorded_runs).sum();
+        let bound = if unrecorded > 0 { format!(", ≥ ${cost:.2}: {unrecorded} lượt chạy chưa ghi chi phí, tính vào trần ${cap:.2}") } else { String::new() };
+        md.push_str(&format!("\nChi phí lượt bị gián đoạn: ${cost:.2} ({} lượt bị bỏ để chạy lại, chưa tính ở trên{bound}).\n", aborted.len()));
+    }
 
     if !labels.is_empty() {
         md.push_str("\n## Nhãn lỗi (MAST)\n\n");
@@ -163,7 +198,7 @@ pub fn run(round: &str) -> Result<()> {
     if !results_path.is_file() {
         anyhow::bail!("không thấy {}", results_path.display());
     }
-    let md = render(round, &read_results(&results_path), &read_labels(&dir.join("labels.jsonl")));
+    let md = render(round, &read_results(&results_path), &read_labels(&dir.join("labels.jsonl")), &read_aborted(&dir.join("aborted.jsonl")));
     std::fs::write(dir.join("report.md"), &md).with_context(|| format!("ghi {}", dir.join("report.md").display()))?;
     println!("{md}");
     Ok(())
@@ -219,7 +254,7 @@ mod tests {
 
     #[test]
     fn renders_matrix_disagreements_and_total() {
-        let md = render("r1", &sample(), &[]);
+        let md = render("r1", &sample(), &[], &[]);
         assert!(md.contains("# Báo cáo vòng r1"));
         assert!(md.contains("| t1 | 1/1 ✓ $1.00 | 1/2 ✗ $2.50 |"), "{md}");
         assert!(md.contains("- t1 (baseline: 1/1, guidance: 1/2)"), "{md}");
@@ -240,13 +275,39 @@ mod tests {
             reason: "y".into(),
             cost_usd: 0.05,
         }];
-        let md = render("r1", &sample(), &labels);
+        let md = render("r1", &sample(), &labels, &[]);
         assert!(md.contains("## Nhãn lỗi (MAST)"));
         assert!(md.contains("| FM-3.2 | 0 | 1 |"), "{md}");
     }
 
     #[test]
     fn empty_results() {
-        assert!(render("r", &[], &[]).contains("Chưa có kết quả"));
+        assert!(render("r", &[], &[], &[]).contains("Chưa có kết quả"));
+    }
+
+    #[test]
+    fn marks_leak_suspects_and_unrecorded_costs() {
+        let mut rs = sample();
+        rs[1].leak_suspects = vec!["Bash: cd d:/work/src_repo".into()];
+        rs[3].cost_incomplete = true;
+        rs[3].runs_without_cost = 2;
+        rs[3].cost_for_cap = 8.0;
+        let md = render("r1", &rs, &[], &[]);
+        assert!(md.contains("| t1 | 1/1 ✓ $1.00 | 1/2 ✗ $2.50 ⚠ |"), "{md}");
+        assert!(md.contains("| guidance | 3 | 2 | 67% | $2.00 | 20.0 | 2.0 | 1.0 | 0.0 | 1 |"), "{md}");
+        assert!(md.contains("t1/guidance lần 1"), "{md}");
+        assert!(md.contains("chi phí thật ≥ $8.00 (2 lượt chạy chưa ghi chi phí"), "{md}");
+        assert!(md.contains("Tính vào trần vòng ở mức xấu nhất: $15.00."), "{md}");
+        // Không cờ thì không có cột nào bị đánh dấu.
+        let clean = render("r1", &sample(), &[], &[]);
+        assert!(!clean.contains("có dấu hiệu") && !clean.contains("$1.00 ⚠"), "{clean}");
+    }
+
+    #[test]
+    fn renders_aborted_cost() {
+        let aborted = vec![Aborted { cost_usd: 1.25, ..Default::default() }];
+        let md = render("r1", &sample(), &[], &aborted);
+        assert!(md.contains("Chi phí lượt bị gián đoạn: $1.25"), "{md}");
+        assert!(!render("r1", &sample(), &[], &[]).contains("gián đoạn"));
     }
 }

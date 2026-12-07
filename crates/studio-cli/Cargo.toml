@@ -24,3 +24,7 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# Job Object (KILL_ON_JOB_CLOSE) cho từng lượt thử của `eval run`: chết theo tiến trình điều phối.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }

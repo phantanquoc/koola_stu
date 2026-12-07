@@ -180,6 +180,9 @@ async fn build_digest(r: &AttemptResult, dir: &Path) -> Result<String> {
 }
 
 pub async fn run(round: &str, max_usd: f64, runner_entry: PathBuf) -> Result<()> {
+    if !max_usd.is_finite() || max_usd <= 0.0 {
+        bail!("--max-usd phải là số hữu hạn lớn hơn 0");
+    }
     let dir = round_dir(round);
     let results = read_results(&dir.join("results.jsonl"));
     if results.is_empty() {
@@ -211,14 +214,16 @@ pub async fn run(round: &str, max_usd: f64, runner_entry: PathBuf) -> Result<()>
         let attempt_dir = PathBuf::from(&r.dir);
         let cwd = if attempt_dir.is_dir() { attempt_dir.clone() } else { dir.clone() };
         let digest = build_digest(r, &attempt_dir).await?;
-        let (text, cost) = match ask(rt.clone(), def.clone(), digest, std::path::absolute(&cwd)?).await {
-            Ok(v) => v,
+        let (asked, cost) = ask(rt.clone(), def.clone(), digest, std::path::absolute(&cwd)?).await;
+        // Tiền đã tiêu thì tính vào trần kể cả khi lượt gán nhãn kết thúc bằng lỗi.
+        spent += cost;
+        let text = match asked {
+            Ok(t) => t,
             Err(e) => {
-                eprintln!("[eval] {}/{} lần {}: gán nhãn lỗi: {e:#}", r.task, r.arm, r.attempt);
+                eprintln!("[eval] {}/{} lần {}: gán nhãn lỗi (đã tiêu ${cost:.4}): {e:#}", r.task, r.arm, r.attempt);
                 continue;
             }
         };
-        spent += cost;
         let parsed = parse_label(&text).unwrap_or_else(|| Parsed { mode: "OTHER".into(), category: "không phân tích được".into(), reason: head_chars(&text, 300) });
         eprintln!("[eval] {}/{} lần {} -> {} ({})", r.task, r.arm, r.attempt, parsed.mode, parsed.category);
         let label = Label {
@@ -239,8 +244,8 @@ pub async fn run(round: &str, max_usd: f64, runner_entry: PathBuf) -> Result<()>
     Ok(())
 }
 
-/// Chạy agent gán nhãn một lượt, trả (văn bản, chi phí).
-async fn ask(rt: Arc<dyn AgentRuntime>, def: AgentDef, prompt: String, cwd: PathBuf) -> Result<(String, f64)> {
+/// Chạy agent gán nhãn một lượt, trả (kết quả văn bản hoặc lỗi, chi phí). Chi phí được trả cả khi lượt kết thúc bằng lỗi: tiền đã tiêu thì vẫn tính vào trần.
+async fn ask(rt: Arc<dyn AgentRuntime>, def: AgentDef, prompt: String, cwd: PathBuf) -> (Result<String>, f64) {
     let req = RunRequest {
         run_id: uuid::Uuid::new_v4(),
         agent: def,
@@ -266,11 +271,24 @@ async fn ask(rt: Arc<dyn AgentRuntime>, def: AgentDef, prompt: String, cwd: Path
             _ => {}
         }
     }
-    task.await??;
+    let joined = match task.await {
+        Ok(Ok(())) => None,
+        Ok(Err(e)) => Some(format!("{e:#}")),
+        Err(e) => Some(format!("{e}")),
+    };
+    let (res, cost) = label_outcome(done, error, texts);
+    match (res, joined) {
+        (Ok(_), Some(e)) => (Err(anyhow::anyhow!(e)), cost),
+        (res, _) => (res, cost),
+    }
+}
+
+/// Gộp các sự kiện cuối thành (kết quả, chi phí); lượt kết thúc bằng lỗi vẫn mang chi phí đã báo.
+fn label_outcome(done: Option<(String, f64)>, error: Option<(String, f64)>, texts: String) -> (Result<String>, f64) {
     match (done, error) {
-        (Some((result, cost)), _) => Ok((if result.trim().is_empty() { texts } else { result }, cost)),
-        (None, Some((m, _))) => bail!("{m}"),
-        _ => bail!("không có sự kiện kết thúc"),
+        (Some((result, cost)), _) => (Ok(if result.trim().is_empty() { texts } else { result }), cost),
+        (None, Some((m, cost))) => (Err(anyhow::anyhow!("{m}")), cost),
+        _ => (Err(anyhow::anyhow!("không có sự kiện kết thúc")), 0.0),
     }
 }
 
@@ -315,5 +333,16 @@ mod tests {
         let d = assemble_digest(&[("A", big.clone(), 8000), ("B", "".into(), 10), ("C", big, 8000)], DIGEST_CAP);
         assert!(d.chars().count() <= DIGEST_CAP + 1);
         assert!(d.contains("## A") && !d.contains("## B"));
+    }
+
+    #[test]
+    fn failed_label_run_still_reports_its_cost() {
+        let (res, cost) = label_outcome(None, Some(("hỏng".into(), 0.07)), String::new());
+        assert!(res.is_err());
+        assert!((cost - 0.07).abs() < 1e-9);
+        let (res, cost) = label_outcome(Some(("{}".into(), 0.02)), None, String::new());
+        assert_eq!(res.unwrap(), "{}");
+        assert!((cost - 0.02).abs() < 1e-9);
+        assert_eq!(label_outcome(None, None, String::new()).1, 0.0);
     }
 }

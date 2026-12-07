@@ -332,7 +332,7 @@ Bản cài nằm ở `target/release/bundle/nsis/`. Chưa ký số: Windows Smar
 
 ## Bộ đánh giá
 
-`studio eval` chạy team thật trên các bài có test ẩn (mỗi lượt thử có DB, project và bản clone riêng) để đo hướng dẫn repo, bài học và lựa chọn model có giúp không. Kiểm bài miễn phí bằng `cargo run -p studio-cli --bin studio -- eval check`; `eval run` tốn tiền nên bắt buộc có `--max-usd`. Định dạng bài, arm, lệnh và chi phí: xem [evals/README.md](evals/README.md).
+`studio eval` chạy team thật trên các bài có test ẩn (mỗi lượt thử có DB, project và bản clone riêng; chỉ clone `repo/` và worktree `work/` nằm dưới thư mục tạm, ngoài cây repo này, còn DB, project, log và kết quả ở `.studio/evals`) để đo hướng dẫn repo, bài học và lựa chọn model có giúp không. Kiểm bài miễn phí bằng `cargo run -p studio-cli --bin studio -- eval check`; `eval run` tốn tiền nên bắt buộc có `--max-usd`, và nên chạy bằng `target/debug/studio.exe` (hoặc bản release) chứ không qua `cargo run`. Định dạng bài, arm, lệnh và chi phí: xem [evals/README.md](evals/README.md).
 
 ## Chạy spike bằng CLI (Giai đoạn 0)
 

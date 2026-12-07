@@ -159,7 +159,9 @@ async fn check_inner(task: &Task, repo: &Path, row: &mut Row) -> Result<()> {
     git(repo, &["clean", "-fd"]).await?;
     match (&task.solution, &task.solution_patch) {
         (Some(s), None) => {
-            git(repo, &["checkout", s, "--", "."]).await?;
+            // Lời giải chỉ có trong bản clone của `check` (không agent nào chạy ở đây); clone của lượt thử không bao giờ có nó.
+            let sha = util::add_solution_commit(&task.repo_abs()?, repo, s).await?;
+            git(repo, &["checkout", &sha, "--", "."]).await?;
         }
         (None, Some(p)) => {
             let patch = std::path::absolute(task.dir.join(p))?;
@@ -170,7 +172,7 @@ async fn check_inner(task: &Task, repo: &Path, row: &mut Row) -> Result<()> {
         }
         _ => bail!("cần đúng một trong `solution` hoặc `solution_patch` để chạy check"),
     }
-    let touched: Vec<String> = changed_files(repo, &task.commit).await?.into_iter().filter(|f| any_match(&task.forbid, f)).collect();
+    let touched: Vec<String> = changed_files(repo, &task.base_branch).await?.into_iter().filter(|f| any_match(&task.forbid, f)).collect();
     if !touched.is_empty() {
         row.warnings.push(format!("lời giải đụng file cấm (forbid): {}", touched.join(", ")));
     }

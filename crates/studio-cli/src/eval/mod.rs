@@ -8,6 +8,7 @@ mod attempt;
 mod check;
 mod glob;
 mod label;
+mod leak;
 mod report;
 mod result;
 mod run;
@@ -37,10 +38,10 @@ pub enum EvalCmd {
         /// Chỉ chạy arm này; lặp lại được. Bỏ trống = tất cả arm trong evals/arms.toml.
         #[arg(long = "arm")]
         arm: Vec<String>,
-        /// Trần chi phí của cả vòng, USD (bắt buộc). Chạm trần thì các lượt còn lại bị bỏ qua.
+        /// Trần chi phí của cả vòng, USD (bắt buộc). Lượt mới chỉ bắt đầu khi đã tiêu + trần một lượt vẫn ≤ trần này.
         #[arg(long)]
         max_usd: f64,
-        /// Trần chi phí mỗi lượt thử, USD.
+        /// Trần chi phí mỗi lượt thử, USD (chi phí chỉ biết khi một lượt chạy xong nên có thể vượt đôi chút).
         #[arg(long, default_value_t = 4.0)]
         attempt_max_usd: f64,
         /// Bài mà các arm bất đồng thì chạy thêm bấy nhiêu lượt cho mỗi arm.
@@ -52,7 +53,7 @@ pub enum EvalCmd {
         /// Hạn mỗi lượt thử, phút.
         #[arg(long, default_value_t = 40)]
         timeout_min: u64,
-        /// Giữ lại bản clone và worktree sau khi chấm.
+        /// Giữ lại bản clone và worktree (ở thư mục tạm) sau khi chấm.
         #[arg(long)]
         keep: bool,
         #[arg(long, env = "STUDIO_RUNNER_ENTRY", default_value = "runner-claude/dist/main.js")]

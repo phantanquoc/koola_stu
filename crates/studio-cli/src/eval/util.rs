@@ -50,18 +50,8 @@ pub async fn run_shell(command: &str, cwd: &Path, timeout: Duration) -> Result<S
     cmd.current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     let mut child = cmd.spawn().with_context(|| format!("không chạy được lệnh: {command}"))?;
     let pid = child.id();
-    let mut out = child.stdout.take().context("không mở được stdout")?;
-    let mut err = child.stderr.take().context("không mở được stderr")?;
-    let out_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        let _ = out.read_to_end(&mut buf).await;
-        buf
-    });
-    let err_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        let _ = err.read_to_end(&mut buf).await;
-        buf
-    });
+    let out = Collector::start(child.stdout.take().context("không mở được stdout")?);
+    let err = Collector::start(child.stderr.take().context("không mở được stderr")?);
     let waited = tokio::time::timeout(timeout, child.wait()).await;
     let (code, timed_out) = match waited {
         Ok(status) => (status?.code(), false),
@@ -73,10 +63,9 @@ pub async fn run_shell(command: &str, cwd: &Path, timeout: Duration) -> Result<S
             (None, true)
         }
     };
-    // Cháu còn giữ ống thì không chờ mãi.
-    let grace = Duration::from_secs(5);
-    let stdout = tokio::time::timeout(grace, out_task).await.ok().and_then(|r| r.ok()).unwrap_or_default();
-    let stderr = tokio::time::timeout(grace, err_task).await.ok().and_then(|r| r.ok()).unwrap_or_default();
+    // Cháu còn giữ ống thì không chờ mãi, nhưng giữ phần đã đọc được.
+    let stdout = out.finish(PIPE_GRACE).await;
+    let stderr = err.finish(PIPE_GRACE).await;
     let mut output = String::from_utf8_lossy(&stdout).into_owned();
     output.push_str(&String::from_utf8_lossy(&stderr));
     Ok(ShellOutput { code, output, timed_out })
@@ -92,38 +81,175 @@ pub struct ChildOutput {
     pub timed_out: bool,
 }
 
+/// Thời gian chờ thêm cho đầu đọc ống sau khi tiến trình gốc đã thoát.
+const PIPE_GRACE: Duration = Duration::from_secs(5);
+
+/// Đọc một ống trong nền vào bộ đệm dùng chung: hết hạn chờ thì vẫn lấy được phần đã đọc, không vứt cả đầu ra.
+struct Collector {
+    buf: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Collector {
+    fn start<R: tokio::io::AsyncRead + Unpin + Send + 'static>(mut reader: R) -> Self {
+        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let shared = buf.clone();
+        let task = tokio::spawn(async move {
+            let mut chunk = [0u8; 8192];
+            loop {
+                match reader.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if let Ok(mut b) = shared.lock() {
+                            b.extend_from_slice(&chunk[..n]);
+                        }
+                    }
+                }
+            }
+        });
+        Collector { buf, task }
+    }
+
+    /// Chờ đầu đọc kết thúc tối đa `grace`, rồi lấy mọi byte đã đọc (kể cả khi ống còn bị tiến trình khác giữ mở).
+    async fn finish(mut self, grace: Duration) -> Vec<u8> {
+        if tokio::time::timeout(grace, &mut self.task).await.is_err() {
+            self.task.abort();
+        }
+        self.buf.lock().map(|mut b| std::mem::take(&mut *b)).unwrap_or_default()
+    }
+}
+
 /// Chờ `child` tối đa `timeout`, đọc stdout song song. Quá hạn thì kill cả cây tiến trình
 /// KHI tiến trình gốc còn sống (nếu gốc chết trước, `taskkill /T` không còn tìm được các cháu), rồi mới thu gốc.
-pub async fn wait_kill_tree(mut child: Child, timeout: Duration) -> std::io::Result<ChildOutput> {
+/// Có `job` thì terminate cả job trước (diệt cả cháu mồ côi). Stdout đọc được tới lúc hết hạn chờ ống luôn được giữ lại.
+pub async fn wait_kill_tree(child: Child, timeout: Duration, job: Option<&ProcessJob>) -> std::io::Result<ChildOutput> {
+    wait_kill_tree_grace(child, timeout, job, PIPE_GRACE).await
+}
+
+async fn wait_kill_tree_grace(mut child: Child, timeout: Duration, job: Option<&ProcessJob>, grace: Duration) -> std::io::Result<ChildOutput> {
     let pid = child.id();
-    let out = child.stdout.take();
-    let out_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(mut o) = out {
-            let _ = o.read_to_end(&mut buf).await;
-        }
-        buf
-    });
+    let out = child.stdout.take().map(Collector::start);
     let (status, timed_out) = match tokio::time::timeout(timeout, child.wait()).await {
         Ok(Ok(status)) => (Some(status), false),
         Ok(Err(e)) => {
-            if let Some(pid) = pid {
-                kill_tree(pid).await;
-            }
-            let _ = child.kill().await;
+            kill_everything(&mut child, pid, job).await;
             return Err(e);
         }
         Err(_) => {
-            if let Some(pid) = pid {
-                kill_tree(pid).await;
-            }
-            let _ = child.kill().await;
+            kill_everything(&mut child, pid, job).await;
             (None, true)
         }
     };
-    // Cháu còn giữ ống thì không chờ mãi.
-    let stdout = tokio::time::timeout(Duration::from_secs(5), out_task).await.ok().and_then(|r| r.ok()).unwrap_or_default();
+    let stdout = match out {
+        Some(c) => c.finish(grace).await,
+        None => Vec::new(),
+    };
     Ok(ChildOutput { status, stdout, timed_out })
+}
+
+async fn kill_everything(child: &mut Child, pid: Option<u32>, job: Option<&ProcessJob>) {
+    if let Some(job) = job {
+        job.terminate();
+    }
+    if let Some(pid) = pid {
+        kill_tree(pid).await;
+    }
+    let _ = child.kill().await;
+}
+
+/// Job Object của Windows với `KILL_ON_JOB_CLOSE`: mọi tiến trình trong job (kể cả cháu mồ côi) chết khi job bị
+/// terminate hoặc khi handle cuối đóng, kể cả lúc tiến trình giữ handle bị kill. Nơi khác là khung rỗng.
+#[cfg(windows)]
+pub struct ProcessJob(windows_sys::Win32::Foundation::HANDLE);
+
+// HANDLE của job chỉ là số định danh nhân hệ điều hành, dùng được từ mọi luồng.
+#[cfg(windows)]
+unsafe impl Send for ProcessJob {}
+#[cfg(windows)]
+unsafe impl Sync for ProcessJob {}
+
+#[cfg(windows)]
+impl ProcessJob {
+    pub fn new() -> std::io::Result<Self> {
+        use std::mem::{size_of, zeroed};
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::JobObjects::{
+            CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
+        };
+        // SAFETY: gọi Win32 với con trỏ hợp lệ trong phạm vi hàm; handle được đóng nếu cấu hình thất bại.
+        unsafe {
+            let h = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if h.is_null() {
+                return Err(std::io::Error::last_os_error());
+            }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(h, JobObjectExtendedLimitInformation, (&raw const info).cast(), size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32);
+            if ok == 0 {
+                let e = std::io::Error::last_os_error();
+                CloseHandle(h);
+                return Err(e);
+            }
+            Ok(ProcessJob(h))
+        }
+    }
+
+    /// Đưa tiến trình con (còn sống) vào job.
+    pub fn assign(&self, child: &Child) -> std::io::Result<()> {
+        use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+        let h = child.raw_handle().ok_or_else(|| std::io::Error::other("tiến trình con đã thoát"))?;
+        // SAFETY: cả hai handle còn sống trong lúc gọi.
+        if unsafe { AssignProcessToJobObject(self.0, h.cast()) } == 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+    }
+
+    /// Giết mọi tiến trình trong job ngay.
+    pub fn terminate(&self) {
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+        // SAFETY: handle job còn sống tới khi `drop`.
+        unsafe {
+            TerminateJobObject(self.0, 1);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ProcessJob {
+    fn drop(&mut self) {
+        // SAFETY: đóng đúng một lần; KILL_ON_JOB_CLOSE diệt các tiến trình còn lại.
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub struct ProcessJob;
+
+#[cfg(not(windows))]
+impl ProcessJob {
+    pub fn new() -> std::io::Result<Self> {
+        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "chỉ có trên Windows"))
+    }
+    pub fn assign(&self, _child: &Child) -> std::io::Result<()> {
+        Ok(())
+    }
+    pub fn terminate(&self) {}
+}
+
+/// Tạo job và đưa `child` vào ngay sau khi spawn. Thất bại (ví dụ job lồng không được phép) thì cảnh báo và trả `None`:
+/// khi đó chỉ còn `kill_tree`, như trước.
+pub fn guard_child(child: &Child) -> Option<ProcessJob> {
+    if !cfg!(windows) {
+        return None;
+    }
+    match ProcessJob::new().and_then(|j| j.assign(child).map(|()| j)) {
+        Ok(j) => Some(j),
+        Err(e) => {
+            eprintln!("[eval] cảnh báo: không đưa tiến trình con vào Job Object ({e}); chỉ dùng taskkill khi quá hạn");
+            None
+        }
+    }
 }
 
 /// Kill cả cây tiến trình: `taskkill /T /F` trên Windows, `kill -9` nơi khác (chỉ tiến trình gốc).
@@ -150,28 +276,81 @@ pub async fn git(dir: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// Clone `src` vào `dest`, tạo nhánh `base_branch` tại `commit`, bỏ remote, đặt danh tính git cục bộ.
-pub async fn prepare_clone(src: &Path, dest: &Path, base_branch: &str, commit: &str) -> Result<()> {
-    let parent = dest.parent().context("đích clone không có thư mục cha")?;
-    std::fs::create_dir_all(parent)?;
-    let dest_s = dest.to_string_lossy().into_owned();
+/// Đổi `rev` (commit-ish) trong repo nguồn thành SHA đầy đủ của commit. Chỉ đọc repo nguồn.
+pub async fn resolve_commit(src: &Path, rev: &str) -> Result<String> {
+    let spec = format!("{rev}^{{commit}}");
+    let sha = git(src, &["rev-parse", "--verify", "--quiet", &spec]).await.with_context(|| format!("không thấy commit '{rev}' trong {}", src.display()))?;
+    Ok(sha.trim().to_string())
+}
+
+/// Lấy riêng commit `sha` (và tổ tiên) từ `src` vào repo `dest`, qua `git fetch` nên đối tượng được SAO CHÉP (không hardlink)
+/// và repo nguồn không bị ghi gì. Lấy theo SHA cần upload-pack cho phép: ta bật ở phía mình bằng `-c`
+/// (biến môi trường `GIT_CONFIG_PARAMETERS` đi theo tiến trình upload-pack con), không đụng cấu hình của repo nguồn.
+async fn fetch_commit(dest: &Path, src: &Path, sha: &str) -> Result<()> {
     let src_s = src.to_string_lossy().into_owned();
-    git(parent, &["clone", "--no-checkout", "--quiet", &src_s, &dest_s]).await.context("clone repo nguồn")?;
+    git(dest, &["-c", "uploadpack.allowAnySHA1InWant=true", "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", &src_s, sha])
+        .await
+        .with_context(|| format!("lấy commit {sha} từ {}", src.display()))?;
+    Ok(())
+}
+
+/// Dựng bản clone cho lượt thử: repo mới chỉ chứa `commit` và tổ tiên của nó (không có tag, nhánh, reflog hay commit tương lai,
+/// nên agent không thể `git log --all` ra lời giải), nhánh `base_branch` tại `commit`, không có remote, danh tính git cục bộ.
+pub async fn prepare_clone(src: &Path, dest: &Path, base_branch: &str, commit: &str) -> Result<()> {
+    let sha = resolve_commit(src, commit).await?;
+    std::fs::create_dir_all(dest).with_context(|| format!("tạo {}", dest.display()))?;
+    git(dest, &["init", "--quiet"]).await.context("git init")?;
     // Không đổi xuống dòng theo cấu hình của máy: mọi lượt thử và bản vá tham chiếu thấy cùng một nội dung (LF như trong git).
     git(dest, &["config", "core.autocrlf", "false"]).await?;
-    git(dest, &["checkout", "-q", "-B", base_branch, commit]).await.with_context(|| format!("checkout commit {commit}"))?;
-    git(dest, &["remote", "remove", "origin"]).await?;
+    git(dest, &["config", "gc.auto", "0"]).await?;
+    fetch_commit(dest, src, &sha).await.context("lấy lịch sử tới commit gốc")?;
+    git(dest, &["checkout", "-q", "-B", base_branch, &sha]).await.with_context(|| format!("checkout commit {commit}"))?;
     git(dest, &["config", "user.name", "KOOLA_Studio eval"]).await?;
     git(dest, &["config", "user.email", "eval@localhost"]).await?;
     Ok(())
 }
 
+/// Chỉ cho `eval check`: đưa thêm commit lời giải vào bản clone (không agent nào chạy trong bản này). Trả SHA đầy đủ.
+pub async fn add_solution_commit(src: &Path, dest: &Path, rev: &str) -> Result<String> {
+    let sha = resolve_commit(src, rev).await?;
+    fetch_commit(dest, src, &sha).await?;
+    Ok(sha)
+}
+
 /// Các file đã đổi so với `base`: `git diff --name-only <base>` hợp `git ls-files --others --exclude-standard`.
+/// Dùng `-z` để tên không-ASCII (hoặc có ký tự lạ) trả về nguyên vẹn thay vì bị git bọc nháy và escape,
+/// nếu không glob `forbid` sẽ bị lách. `--no-renames` để đổi tên hiện cả đường dẫn cũ lẫn mới (không thì `--name-only`
+/// chỉ liệt kê đường dẫn mới và một file cấm bị đổi tên đi chỗ khác sẽ không bị phát hiện).
 pub async fn changed_files(dir: &Path, base: &str) -> Result<Vec<String>> {
-    let tracked = git(dir, &["diff", "--name-only", base]).await?;
-    let untracked = git(dir, &["ls-files", "--others", "--exclude-standard"]).await?;
-    let set: BTreeSet<String> = tracked.lines().chain(untracked.lines()).map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect();
+    let tracked = git(dir, &["-c", "core.quotePath=false", "diff", "--name-only", "--no-renames", "-z", base]).await?;
+    let untracked = git(dir, &["-c", "core.quotePath=false", "ls-files", "--others", "--exclude-standard", "-z"]).await?;
+    let set: BTreeSet<String> = tracked.split('\0').chain(untracked.split('\0')).filter(|l| !l.is_empty()).map(String::from).collect();
     Ok(set.into_iter().collect())
+}
+
+/// Gốc chung của mọi thư mục làm việc của agent: `<thư mục tạm>/koola-eval`.
+pub fn work_base() -> PathBuf {
+    std::env::temp_dir().join("koola-eval")
+}
+
+/// Thư mục làm việc của agent (clone và worktree): dưới thư mục tạm của hệ điều hành, NGOÀI cây KOOLA_Studio,
+/// để agent đi lên thư mục cha cũng không thấy repo studio, test ẩn hay kết quả.
+pub fn work_root(round: &str, task: &str, arm: &str, attempt: u32) -> PathBuf {
+    let clean = |s: &str| -> String { s.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' }).collect() };
+    work_base().join(clean(round)).join(clean(task)).join(format!("{}-{attempt}", clean(arm)))
+}
+
+/// Báo lỗi nếu `path` nằm trong `root` (so sánh không phân biệt hoa thường theo thành phần đường dẫn).
+pub fn ensure_outside(path: &Path, root: &Path) -> Result<()> {
+    let norm = |p: &Path| -> Vec<String> {
+        let p = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+        p.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect()
+    };
+    let (p, r) = (norm(path), norm(root));
+    if !r.is_empty() && p.starts_with(&r) {
+        bail!("thư mục làm việc của agent {} nằm trong cây {}; đặt biến TEMP/TMP ra ngoài", path.display(), root.display());
+    }
+    Ok(())
 }
 
 /// Chép đệ quy nội dung `src` vào `dst` (tạo thư mục thiếu, đè file trùng).
@@ -288,6 +467,8 @@ pub fn round_dir(round: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
+    use std::time::Instant;
 
     #[test]
     fn tail_and_head() {
@@ -341,7 +522,7 @@ mod tests {
         let mut cmd = shell_command(&format!("ping {MARKER} > nul"));
         cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
         let child = cmd.spawn().unwrap();
-        let out = wait_kill_tree(child, Duration::from_secs(3)).await.unwrap();
+        let out = wait_kill_tree(child, Duration::from_secs(3), None).await.unwrap();
         assert!(out.timed_out);
         assert!(out.status.is_none());
         // Cho Windows thời gian dọn xong rồi mới đếm.
@@ -353,10 +534,202 @@ mod tests {
     async fn wait_kill_tree_collects_stdout() {
         let mut cmd = shell_command("echo xin-chao");
         cmd.stdin(Stdio::null()).stdout(Stdio::piped()).kill_on_drop(true);
-        let out = wait_kill_tree(cmd.spawn().unwrap(), Duration::from_secs(20)).await.unwrap();
+        let out = wait_kill_tree(cmd.spawn().unwrap(), Duration::from_secs(20), None).await.unwrap();
         assert!(!out.timed_out);
         assert_eq!(out.status.and_then(|s| s.code()), Some(0));
         assert!(String::from_utf8_lossy(&out.stdout).contains("xin-chao"));
+    }
+
+    /// Đầu ra còn giữ ống mở bởi một cháu: gốc đã thoát và đã in kết quả thì kết quả vẫn phải lấy được.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn partial_stdout_survives_pipe_held_by_grandchild() {
+        const MARKER: &str = "-n 4175 127.0.0.1";
+        let _guard = PingGuard(MARKER);
+        // ping chạy nền thừa kế stdout nên giữ ống mở dài sau khi cmd thoát.
+        let mut cmd = shell_command(&format!("echo ket-qua-cuoi& start /B ping {MARKER}"));
+        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
+        let started = Instant::now();
+        let out = wait_kill_tree_grace(cmd.spawn().unwrap(), Duration::from_secs(30), None, Duration::from_millis(800)).await.unwrap();
+        assert!(!out.timed_out);
+        assert!(started.elapsed() < Duration::from_secs(20), "không được chờ hết đời ống");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("ket-qua-cuoi"), "đã mất đầu ra: {:?}", String::from_utf8_lossy(&out.stdout));
+    }
+
+    /// Đợi tới khi có đúng `n` ping mang dấu hiệu (tối đa ~15 giây).
+    #[cfg(windows)]
+    async fn wait_ping_count(marker: &str, n: usize) -> bool {
+        for _ in 0..15 {
+            if count_ping(marker) == n {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        false
+    }
+
+    /// Cháu mồ côi (cha đã thoát) vẫn chết khi job bị terminate.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn job_terminate_kills_orphaned_grandchild() {
+        const MARKER: &str = "-n 4174 127.0.0.1";
+        let _guard = PingGuard(MARKER);
+        // ping đầu chờ ~1 giây để kịp đưa vào job trước khi cha sinh cháu; rồi cha thoát, ping dài thành mồ côi.
+        let mut cmd = shell_command(&format!("ping -n 2 127.0.0.1 > nul & start /B ping {MARKER} > nul"));
+        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
+        let child = cmd.spawn().unwrap();
+        let job = guard_child(&child).expect("đưa vào job");
+        let out = wait_kill_tree(child, Duration::from_secs(30), None).await.unwrap();
+        assert!(!out.timed_out);
+        assert!(wait_ping_count(MARKER, 1).await, "cháu mồ côi phải còn sống trước khi terminate");
+        job.terminate();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(count_ping(MARKER), 0, "cháu mồ côi vẫn sống sau khi terminate job");
+    }
+
+    /// Đóng handle job (như khi `eval run` bị kill) cũng diệt cháu mồ côi.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn job_close_kills_orphaned_grandchild() {
+        const MARKER: &str = "-n 4176 127.0.0.1";
+        let _guard = PingGuard(MARKER);
+        let mut cmd = shell_command(&format!("ping -n 2 127.0.0.1 > nul & start /B ping {MARKER} > nul"));
+        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
+        let child = cmd.spawn().unwrap();
+        let job = guard_child(&child).expect("đưa vào job");
+        wait_kill_tree(child, Duration::from_secs(30), None).await.unwrap();
+        assert!(wait_ping_count(MARKER, 1).await, "cháu mồ côi phải còn sống trước khi đóng job");
+        drop(job);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(count_ping(MARKER), 0, "cháu mồ côi vẫn sống sau khi đóng job");
+    }
+
+    /// Ảnh chụp mọi file dưới `dir`: đường dẫn, kích thước, thời điểm sửa.
+    fn snapshot(dir: &Path) -> BTreeMap<String, (u64, std::time::SystemTime)> {
+        fn walk(d: &Path, root: &Path, out: &mut BTreeMap<String, (u64, std::time::SystemTime)>) {
+            for e in std::fs::read_dir(d).unwrap().flatten() {
+                let p = e.path();
+                let meta = e.metadata().unwrap();
+                if meta.is_dir() {
+                    walk(&p, root, out);
+                } else {
+                    out.insert(p.strip_prefix(root).unwrap().to_string_lossy().into_owned(), (meta.len(), meta.modified().unwrap()));
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk(dir, dir, &mut out);
+        out
+    }
+
+    async fn commit_file(repo: &Path, name: &str, body: &str) -> String {
+        std::fs::write(repo.join(name), body).unwrap();
+        git(repo, &["add", "."]).await.unwrap();
+        git(repo, &["commit", "-q", "-m", name]).await.unwrap();
+        git(repo, &["rev-parse", "HEAD"]).await.unwrap().trim().to_string()
+    }
+
+    /// Bản clone không có lịch sử tương lai và repo nguồn không bị ghi gì.
+    #[tokio::test]
+    async fn clone_has_no_future_history_and_source_is_untouched() {
+        let base = std::env::temp_dir().join(format!("eval-clone-{}", uuid::Uuid::new_v4()));
+        let src = base.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        for args in [vec!["init", "-q", "-b", "main"], vec!["config", "user.name", "t"], vec!["config", "user.email", "t@t"]] {
+            git(&src, &args).await.unwrap();
+        }
+        let c1 = commit_file(&src, "a.txt", "một\n").await;
+        let c2 = commit_file(&src, "b.txt", "hai\n").await;
+        git(&src, &["branch", "old-side", &c1]).await.unwrap();
+        let c3 = commit_file(&src, "loi-giai.txt", "lời giải duy nhất\n").await;
+        git(&src, &["tag", "v-future"]).await.unwrap();
+        git(&src, &["branch", "extra"]).await.unwrap();
+        // Kho nguồn có cả gói đã nén lẫn reflog/stash.
+        git(&src, &["gc", "-q"]).await.unwrap();
+        std::fs::write(src.join("a.txt"), "đổi\n").unwrap();
+        git(&src, &["stash", "-q"]).await.unwrap();
+        let blob3 = git(&src, &["rev-parse", &format!("{c3}:loi-giai.txt")]).await.unwrap().trim().to_string();
+
+        let before_git = snapshot(&src.join(".git"));
+        let before_config = std::fs::read_to_string(src.join(".git/config")).unwrap();
+        let before_refs = git(&src, &["for-each-ref"]).await.unwrap();
+
+        let dest = base.join("clone");
+        prepare_clone(&src, &dest, "eval-base", &c2).await.unwrap();
+
+        let all = git(&dest, &["rev-list", "--all", "--reflog"]).await.unwrap();
+        let reach: BTreeSet<&str> = all.lines().collect();
+        assert_eq!(reach, BTreeSet::from([c1.as_str(), c2.as_str()]), "chỉ được thấy commit gốc và tổ tiên");
+        assert!(git(&dest, &["cat-file", "-e", &c3]).await.is_err(), "commit tương lai không được có trong clone");
+        let objects = git(&dest, &["cat-file", "--batch-all-objects", "--batch-check"]).await.unwrap();
+        assert!(!objects.contains(&blob3), "blob của lời giải lọt vào clone");
+        assert_eq!(git(&dest, &["rev-parse", "eval-base"]).await.unwrap().trim(), c2);
+        assert_eq!(git(&dest, &["branch", "--show-current"]).await.unwrap().trim(), "eval-base");
+        assert!(git(&dest, &["remote"]).await.unwrap().trim().is_empty(), "không còn remote");
+        assert!(git(&dest, &["tag"]).await.unwrap().trim().is_empty());
+        assert!(git(&dest, &["stash", "list"]).await.unwrap().trim().is_empty());
+        assert_eq!(git(&dest, &["config", "core.autocrlf"]).await.unwrap().trim(), "false");
+        assert_eq!(git(&dest, &["config", "user.email"]).await.unwrap().trim(), "eval@localhost");
+        assert!(dest.join("b.txt").is_file() && !dest.join("loi-giai.txt").exists());
+        // Object được sao chép, không chia sẻ với nguồn.
+        assert!(!dest.join(".git/objects/info/alternates").exists());
+
+        // Nguồn y nguyên từng byte metadata: refs, cấu hình, kích thước và thời điểm sửa của mọi file trong .git.
+        assert_eq!(git(&src, &["for-each-ref"]).await.unwrap(), before_refs);
+        assert_eq!(std::fs::read_to_string(src.join(".git/config")).unwrap(), before_config);
+        assert_eq!(snapshot(&src.join(".git")), before_git, "repo nguồn bị ghi");
+
+        // Chỉ `eval check` mới thêm lời giải vào clone của nó.
+        let sha = add_solution_commit(&src, &dest, &c3).await.unwrap();
+        assert_eq!(sha, c3);
+        assert!(git(&dest, &["cat-file", "-e", &c3]).await.is_ok());
+        assert_eq!(snapshot(&src.join(".git")), before_git, "repo nguồn bị ghi khi lấy lời giải");
+        force_remove_dir(&base).unwrap();
+    }
+
+    /// Tên không-ASCII phải ra đúng tên thật (không bị bọc nháy + escape) để glob `forbid` khớp.
+    #[tokio::test]
+    async fn changed_files_returns_real_non_ascii_names() {
+        let base = std::env::temp_dir().join(format!("eval-nonascii-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(base.join("bí mật")).unwrap();
+        for args in [vec!["init", "-q", "-b", "main"], vec!["config", "user.name", "t"], vec!["config", "user.email", "t@t"]] {
+            git(&base, &args).await.unwrap();
+        }
+        std::fs::write(base.join("bí mật/khoá.txt"), "x\n").unwrap();
+        let sha = commit_file(&base, "a.txt", "một\n").await;
+        std::fs::write(base.join("bí mật/khoá.txt"), "y\n").unwrap();
+        std::fs::write(base.join("tệp-mới-đặc-biệt.txt"), "z\n").unwrap();
+        let files = changed_files(&base, &sha).await.unwrap();
+        assert_eq!(files, vec!["bí mật/khoá.txt".to_string(), "tệp-mới-đặc-biệt.txt".to_string()]);
+        assert!(super::super::glob::any_match(&["bí mật/**".to_string()], &files[0]));
+        force_remove_dir(&base).unwrap();
+    }
+
+    /// Đổi tên file cấm sang chỗ khác không được lách `forbid`: đường dẫn cũ vẫn phải hiện trong danh sách.
+    #[tokio::test]
+    async fn changed_files_lists_both_sides_of_a_rename() {
+        let base = std::env::temp_dir().join(format!("eval-rename-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        for args in [vec!["init", "-q", "-b", "main"], vec!["config", "user.name", "t"], vec!["config", "user.email", "t@t"], vec!["config", "core.autocrlf", "false"]] {
+            git(&base, &args).await.unwrap();
+        }
+        let content = "một nội dung đủ dài để git nhận ra đây là đổi tên chứ không phải xoá rồi tạo\n".repeat(5);
+        let sha = commit_file(&base, "package.json", &content).await;
+        git(&base, &["mv", "package.json", "ban-sao.json"]).await.unwrap();
+        git(&base, &["commit", "-q", "-m", "đổi tên"]).await.unwrap();
+        let files = changed_files(&base, &sha).await.unwrap();
+        assert_eq!(files, vec!["ban-sao.json".to_string(), "package.json".to_string()]);
+        assert!(super::super::glob::any_match(&["package.json".to_string()], "package.json"));
+        force_remove_dir(&base).unwrap();
+    }
+
+    #[test]
+    fn work_root_is_outside_the_studio_tree() {
+        let p = work_root("vòng 1/x", "todo-reopen", "base:line", 2);
+        assert!(p.starts_with(std::env::temp_dir()));
+        assert!(p.ends_with("koola-eval/v_ng_1_x/todo-reopen/base_line-2") || p.ends_with("koola-eval\\v_ng_1_x\\todo-reopen\\base_line-2"), "{p:?}");
+        assert!(ensure_outside(&p, Path::new("D:/Desktop/KOOLA_STU")).is_ok());
+        assert!(ensure_outside(&Path::new("D:/Desktop/KOOLA_STU").join(".studio/evals/x"), Path::new("D:/Desktop/KOOLA_STU")).is_err());
     }
 
     #[test]

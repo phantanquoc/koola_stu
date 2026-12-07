@@ -38,6 +38,16 @@ pub struct AttemptResult {
     pub grade_exit_code: Option<i32>,
     pub error: Option<String>,
     pub dir: String,
+    /// Chi phí chỉ là cận dưới: có lượt chạy chưa báo chi phí (bị hủy/kill) hoặc lượt thử bị kill nên chỉ có số trong DB.
+    pub cost_incomplete: bool,
+    /// Thư mục clone/worktree dưới thư mục tạm; chỉ có khi giữ lại bằng `--keep`.
+    pub work_root: Option<String>,
+    /// Số tiền tính vào trần vòng: `cost_usd` (đã ghi) cộng ngân sách tối đa của từng lượt chạy chưa ghi chi phí.
+    /// 0 ở kết quả cũ (chưa có trường này); khi đó xem `spent_for_cap`.
+    pub cost_for_cap: f64,
+    /// Dấu hiệu lượt thử đã tìm tới lời giải/dữ liệu ẩn (đường dẫn repo nguồn, cây KOOLA_Studio, `evals/tasks`) trong
+    /// lệnh tool của agent. Chỉ là phát hiện, không đổi `outcome`; nên loại các lượt có cờ này khỏi kết luận.
+    pub leak_suspects: Vec<String>,
 }
 
 impl AttemptResult {
@@ -55,6 +65,85 @@ impl AttemptResult {
             ..Default::default()
         }
     }
+}
+
+/// Một lượt thử bị gián đoạn (còn thư mục dở, chưa có kết quả) bị bỏ đi để chạy lại: chi phí đã tiêu vẫn phải được tính.
+/// Ghi trong `<vòng>/aborted.jsonl`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Aborted {
+    pub task: String,
+    pub arm: String,
+    pub attempt: u32,
+    /// Tổng `runs.cost_usd` trong DB của lượt bị bỏ (cận dưới: lượt đang chạy khi bị kill chưa báo chi phí).
+    pub cost_usd: f64,
+    /// Số tiền tính vào trần: `cost_usd` cộng ngân sách tối đa của các lượt chạy chưa ghi chi phí. 0 ở dòng cũ.
+    pub cost_for_cap: f64,
+    /// Số lượt chạy chưa ghi chi phí trong DB của lượt bị bỏ.
+    pub unrecorded_runs: u32,
+    pub reason: String,
+    pub at: String,
+}
+
+/// Ngân sách tối đa của một lượt chạy của engine, phản chiếu hằng số bên engine (không sửa engine):
+/// `CHAT_BUDGET_USD` ($3, lượt chat của lead) và `EXECUTE_BUDGET_USD` ($5, lượt thực hiện của lead) trong
+/// `studio-engine/src/conversations.rs`, `CHILD_BUDGET_USD` ($2, lượt con) trong `studio-engine/src/tools.rs`.
+pub const CHAT_RUN_BUDGET_USD: f64 = 3.0;
+pub const EXECUTE_RUN_BUDGET_USD: f64 = 5.0;
+pub const CHILD_RUN_BUDGET_USD: f64 = 2.0;
+
+/// Ngân sách của một lượt chạy theo loại: có `parent_run_id` là lượt con; không thì xem `turn` (`chat`/`execute`);
+/// không xác định được (ví dụ chạy trực tiếp không qua hội thoại) thì lấy mức lớn nhất.
+pub fn run_budget_usd(has_parent: bool, turn: Option<&str>) -> f64 {
+    if has_parent {
+        CHILD_RUN_BUDGET_USD
+    } else {
+        match turn {
+            Some("chat") => CHAT_RUN_BUDGET_USD,
+            _ => EXECUTE_RUN_BUDGET_USD,
+        }
+    }
+}
+
+/// Số lượt chạy chưa ghi chi phí (`cost_usd IS NULL`: bị hủy cứng, kill giữa chừng, còn `running` trong DB của lượt đã chết)
+/// và tổng ngân sách tối đa của chúng.
+pub async fn unrecorded_runs<'e, E>(ex: E) -> Result<(u32, f64), sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    let rows: Vec<(bool, Option<String>)> = sqlx::query_as("SELECT parent_run_id IS NOT NULL, turn FROM runs WHERE cost_usd IS NULL").fetch_all(ex).await?;
+    let budget = rows.iter().map(|(p, t)| run_budget_usd(*p, t.as_deref())).sum();
+    Ok((rows.len() as u32, budget))
+}
+
+/// Đọc `aborted.jsonl`; dòng hỏng bị bỏ qua. File chưa có thì rỗng.
+pub fn read_aborted(path: &std::path::Path) -> Vec<Aborted> {
+    let Ok(text) = std::fs::read_to_string(path) else { return Vec::new() };
+    text.lines().filter_map(|l| serde_json::from_str::<Aborted>(l.trim()).ok()).collect()
+}
+
+/// Số tiền một kết quả được tính vào trần vòng. Đủ chi phí thì là `cost_usd`. Chưa đủ thì là `cost_for_cap`
+/// (đã ghi + ngân sách tối đa của từng lượt chạy chưa ghi), không bao giờ thấp hơn `cost_usd`.
+/// Kết quả cũ chưa có `cost_for_cap` (0) thì lấy `max(cost_usd, trần mỗi lượt)` như trước vì không biết gì hơn.
+pub fn result_cap_cost(r: &AttemptResult, attempt_max_usd: f64) -> f64 {
+    if !r.cost_incomplete {
+        r.cost_usd
+    } else if r.cost_for_cap > 0.0 {
+        r.cost_for_cap.max(r.cost_usd)
+    } else {
+        r.cost_usd.max(attempt_max_usd)
+    }
+}
+
+/// Như `result_cap_cost` cho một lượt bị gián đoạn (dòng cũ chỉ có `cost_usd`).
+pub fn aborted_cap_cost(a: &Aborted) -> f64 {
+    a.cost_for_cap.max(a.cost_usd)
+}
+
+/// Số tiền tính vào trần cả vòng: mọi lượt chạy chưa ghi chi phí được tính ở ngân sách tối đa của loại lượt đó
+/// (chat $3, thực hiện $5, con $2) cộng phần đã ghi; cộng cả các lượt bị gián đoạn.
+pub fn spent_for_cap(results: &[AttemptResult], aborted: &[Aborted], attempt_max_usd: f64) -> f64 {
+    results.iter().map(|r| result_cap_cost(r, attempt_max_usd)).sum::<f64>() + aborted.iter().map(aborted_cap_cost).sum::<f64>()
 }
 
 /// Các điều kiện quyết định `outcome`.
@@ -129,6 +218,55 @@ mod tests {
         assert_eq!(decide_outcome(OutcomeInputs { over_budget: true, no_plan: true, ..base() }), "over_budget");
         assert_eq!(decide_outcome(OutcomeInputs { timeout: true, over_budget: true, ..base() }), "timeout");
         assert_eq!(decide_outcome(OutcomeInputs { error: true, timeout: true, ..base() }), "error");
+    }
+
+    #[test]
+    fn run_budget_by_kind() {
+        assert_eq!(run_budget_usd(false, Some("chat")), 3.0);
+        assert_eq!(run_budget_usd(false, Some("execute")), 5.0);
+        assert_eq!(run_budget_usd(true, Some("execute")), 2.0);
+        assert_eq!(run_budget_usd(true, None), 2.0);
+        // Không xác định được loại: mức lớn nhất.
+        assert_eq!(run_budget_usd(false, None), 5.0);
+        assert_eq!(run_budget_usd(false, Some("khác")), 5.0);
+    }
+
+    #[tokio::test]
+    async fn unrecorded_runs_are_budgeted_by_kind() {
+        use sqlx::Connection;
+        let mut conn = sqlx::sqlite::SqliteConnection::connect("sqlite::memory:").await.unwrap();
+        sqlx::query("CREATE TABLE runs (id TEXT, parent_run_id TEXT, turn TEXT, status TEXT, cost_usd REAL)").execute(&mut conn).await.unwrap();
+        sqlx::query(
+            "INSERT INTO runs VALUES \
+             ('c1', NULL, 'chat', 'cancelled', NULL), ('e1', NULL, 'execute', 'running', NULL), ('k1', 'e1', NULL, 'running', NULL), \
+             ('k2', 'e1', NULL, 'error', NULL), ('d1', NULL, NULL, 'running', NULL), ('ok', NULL, 'chat', 'done', 1.5)",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        // chat 3 + execute 5 + 2 con (2 + 2) + không rõ loại 5; lượt đã ghi chi phí không tính.
+        let (n, budget) = unrecorded_runs(&mut conn).await.unwrap();
+        assert_eq!(n, 5);
+        assert!((budget - 17.0).abs() < 1e-9, "{budget}");
+    }
+
+    #[test]
+    fn cap_cost_counts_unrecorded_runs_at_worst_case() {
+        let incomplete = AttemptResult { cost_usd: 1.0, cost_for_cap: 8.0, cost_incomplete: true, runs_without_cost: 1, ..Default::default() };
+        assert!((result_cap_cost(&incomplete, 4.0) - 8.0).abs() < 1e-9);
+        // Không bao giờ thấp hơn phần đã ghi.
+        let odd = AttemptResult { cost_usd: 9.0, cost_for_cap: 3.0, cost_incomplete: true, ..Default::default() };
+        assert!((result_cap_cost(&odd, 4.0) - 9.0).abs() < 1e-9);
+        // Kết quả đủ chi phí: chỉ phần đã ghi.
+        let full = AttemptResult { cost_usd: 1.0, cost_for_cap: 8.0, ..Default::default() };
+        assert!((result_cap_cost(&full, 4.0) - 1.0).abs() < 1e-9);
+        // Kết quả cũ thiếu trường: quay về max(chi phí, trần mỗi lượt).
+        let legacy = AttemptResult { cost_usd: 1.0, cost_incomplete: true, ..Default::default() };
+        assert!((result_cap_cost(&legacy, 4.0) - 4.0).abs() < 1e-9);
+        // Lượt bị gián đoạn kèm một lượt chạy chưa ghi.
+        let a = Aborted { cost_usd: 0.5, cost_for_cap: 5.5, unrecorded_runs: 1, ..Default::default() };
+        assert!((spent_for_cap(&[incomplete], &[a], 4.0) - 13.5).abs() < 1e-9);
+        assert!((aborted_cap_cost(&Aborted { cost_usd: 0.75, ..Default::default() }) - 0.75).abs() < 1e-9);
     }
 
     #[test]

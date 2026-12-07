@@ -1,7 +1,8 @@
 //! Một lượt thử: chạy team thật trên một bài trong clone riêng, rồi chấm bằng test ẩn.
 //!
-//! Chạy như tiến trình con của `eval run` (để lượt treo thì kill được). Mọi thứ nằm trong `--out-dir`:
-//! clone, DB, thư mục project/agent/team riêng, nên không đụng `.studio/cli.db`, `projects/` hay repo nguồn.
+//! Chạy như tiến trình con của `eval run` (để lượt treo thì kill được). Kết quả, log, DB, thư mục project/agent/team riêng
+//! nằm trong `--out-dir`; chỉ clone và worktree của agent nằm dưới thư mục tạm (ngoài cây KOOLA_Studio). Nên không đụng
+//! `.studio/cli.db`, `projects/` hay repo nguồn.
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
@@ -15,7 +16,8 @@ use studio_engine::{Engine, PlanRow, StudioEvent};
 
 use super::arms::{self, Arm};
 use super::glob::any_match;
-use super::result::{AttemptResult, OutcomeInputs, decide_outcome, parse_shortstat};
+use super::leak;
+use super::result::{AttemptResult, OutcomeInputs, decide_outcome, parse_shortstat, unrecorded_runs};
 use super::task::Task;
 use super::util::{self, changed_files, copy_dir_all, copy_files_flat, force_remove_dir, git, run_shell, tail_chars};
 use crate::Cli;
@@ -47,6 +49,10 @@ pub struct Metrics {
     pub cost_by_agent: BTreeMap<String, f64>,
     pub runs_by_agent: BTreeMap<String, u32>,
     pub runs_without_cost: u32,
+    /// Tổng ngân sách tối đa của các lượt chạy chưa ghi chi phí (xem `result::unrecorded_runs`).
+    pub unrecorded_budget_usd: f64,
+    /// Lượt chạy còn `running` hoặc đã bị `cancelled` (chi phí có thể chưa được chốt đủ).
+    pub unfinished_runs: u32,
     pub coder_rounds: u32,
     pub review_rejections: u32,
     pub test_failures: u32,
@@ -59,6 +65,8 @@ pub fn count_coder_rounds(runs_by_agent: &BTreeMap<String, u32>, writers: &HashS
 
 #[derive(Default)]
 struct State {
+    /// Clone và worktree của agent, dưới thư mục tạm (ngoài cây KOOLA_Studio).
+    work_root: PathBuf,
     nudged: bool,
     plan_title: Option<String>,
     no_plan: bool,
@@ -66,6 +74,8 @@ struct State {
     over_budget: bool,
     ready: bool,
     has_workspace: bool,
+    /// Đường dẫn cần canh trong lệnh tool của agent (repo nguồn, cây KOOLA_Studio, `evals/tasks`).
+    leak_needles: Vec<String>,
     grade: Option<Grade>,
     metrics: Metrics,
     error: Option<String>,
@@ -87,9 +97,10 @@ pub async fn run(cli: &Cli, a: &AttemptArgs) -> Result<()> {
     let out = std::path::absolute(&a.out_dir)?;
     std::fs::create_dir_all(&out)?;
 
-    let mut st = State::default();
-    let mut engine: Option<Arc<Engine>> = None;
     let mut task_id = a.task_dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let work_root = util::work_root(&a.round, &task_id, &a.arm, a.attempt);
+    let mut st = State { work_root: work_root.clone(), ..State::default() };
+    let mut engine: Option<Arc<Engine>> = None;
     if let Err(e) = execute(cli, a, &out, started, &mut st, &mut engine, &mut task_id).await {
         eprintln!("[eval] lỗi: {e:#}");
         st.error = Some(format!("{e:#}"));
@@ -98,9 +109,15 @@ pub async fn run(cli: &Cli, a: &AttemptArgs) -> Result<()> {
     if let Some(engine) = &engine {
         cancel_all(engine).await;
         settle(engine, Duration::from_secs(60)).await;
-        if st.metrics.cost_usd == 0.0 && st.metrics.runs_by_agent.is_empty() {
-            st.metrics = collect_metrics(engine, &out, cli).await.unwrap_or_default();
+        // Đo lại sau khi dừng hẳn: lượt vừa bị hủy có thể đã chốt thêm chi phí sau lần đo trong `execute`.
+        match collect_metrics(engine, &out, cli).await {
+            Ok(m) => st.metrics = m,
+            Err(e) => eprintln!("[eval] cảnh báo: không đo lại được số liệu cuối: {e:#}"),
         }
+    }
+    // Lượt đã kết thúc vẫn có thể làm tổng vượt trần (chi phí chỉ biết khi lượt xong): chấm là over_budget.
+    if st.metrics.cost_usd > a.attempt_max_usd {
+        st.over_budget = true;
     }
 
     let outcome = decide_outcome(OutcomeInputs {
@@ -115,6 +132,10 @@ pub async fn run(cli: &Cli, a: &AttemptArgs) -> Result<()> {
     });
     let g = st.grade.unwrap_or_default();
     let m = st.metrics;
+    let leak_suspects = leak::scan_events(&out.join("events.jsonl"), &st.leak_needles);
+    if !leak_suspects.is_empty() {
+        eprintln!("[eval] cảnh báo: {} dấu hiệu agent đã nhìn vào repo nguồn/dữ liệu ẩn (xem leak_suspects trong result.json)", leak_suspects.len());
+    }
     let result = AttemptResult {
         round: a.round.clone(),
         task: task_id,
@@ -143,17 +164,22 @@ pub async fn run(cli: &Cli, a: &AttemptArgs) -> Result<()> {
         grade_exit_code: g.exit_code,
         error: st.error,
         dir: out.to_string_lossy().into_owned(),
+        cost_incomplete: m.runs_without_cost > 0 || (matches!(outcome, "timeout" | "over_budget" | "error") && m.unfinished_runs > 0),
+        work_root: a.keep.then(|| work_root.to_string_lossy().into_owned()),
+        cost_for_cap: ((m.cost_usd + m.unrecorded_budget_usd) * 1e6).round() / 1e6,
+        leak_suspects,
     };
-    std::fs::write(out.join("result.json"), serde_json::to_string_pretty(&result)?)?;
+    // Ghi nguyên tử: `eval run` đọc file này làm nguồn kết quả chính, không bao giờ được thấy bản ghi dở.
+    let tmp = out.join("result.json.tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(&result)?)?;
+    std::fs::rename(&tmp, out.join("result.json"))?;
 
-    if !a.keep {
-        for sub in ["repo", "work"] {
-            if let Err(e) = force_remove_dir(&out.join(sub)) {
-                eprintln!("[eval] cảnh báo: {e:#}");
-            }
-        }
+    if a.keep {
+        eprintln!("[eval] giữ lại clone và worktree tại {}", work_root.display());
+    } else if let Err(e) = force_remove_dir(&work_root) {
+        eprintln!("[eval] cảnh báo: {e:#}");
     }
-    // Dòng cuối của stdout là JSON kết quả để `eval run` đọc.
+    // Dòng cuối của stdout là JSON kết quả để `eval run` đọc (dự phòng cho result.json).
     println!("{}", serde_json::to_string(&result)?);
     Ok(())
 }
@@ -169,11 +195,19 @@ async fn execute(
 ) -> Result<()> {
     let task = Task::load(&a.task_dir)?;
     *task_id = task.id.clone();
+    // Đường dẫn mà agent không có lý do gì phải đụng tới: repo nguồn của bài, cây KOOLA_Studio (chứa evals/tasks) và evals/tasks.
+    st.leak_needles = vec!["evals/tasks".to_string()];
+    if let Ok(src) = task.repo_abs() {
+        st.leak_needles.push(src.to_string_lossy().into_owned());
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        st.leak_needles.push(cwd.to_string_lossy().into_owned());
+    }
     let arm = arms::load(&a.arms_file)?.into_iter().find(|x| x.name == a.arm).with_context(|| format!("không có arm '{}'", a.arm))?;
     arms::check_paths(&arm)?;
     let deadline = started + Duration::from_secs(a.timeout_min * 60);
 
-    let cfg = setup_layout(cli, a, &task, &arm, out).await?;
+    let cfg = setup_layout(cli, a, &task, &arm, out, &st.work_root).await?;
     let events = Arc::new(Mutex::new(std::fs::File::create(out.join("events.jsonl"))?));
     let sink: studio_engine::Sink = {
         let events = events.clone();
@@ -189,7 +223,7 @@ async fn execute(
     let engine = crate::open_engine_with(cfg, sink).await?;
     *engine_slot = Some(engine.clone());
 
-    // 1) Chat và kế hoạch.
+    // 1) Chat và kế hoạch. Chi phí chỉ biết khi một lượt chạy kết thúc, nên kiểm trần sau MỖI lượt chat xong.
     let conv = engine.create_conversation(PROJECT_SLUG, None).await?;
     eprintln!("[eval] gửi yêu cầu cho lead (hội thoại {})", conv.id);
     let first = engine.send_chat(&conv.id, &task.prompt).await?;
@@ -198,15 +232,23 @@ async fn execute(
         if done.status == "error" {
             bail!("lượt chat của lead lỗi: {}", done.error.unwrap_or_default());
         }
-        plan = find_plan(&engine, &conv.id).await?;
-        if plan.is_none() {
-            st.nudged = true;
-            eprintln!("[eval] lead chưa đề xuất kế hoạch, nhắc một lần");
-            let second = engine.send_chat(&conv.id, NUDGE).await?;
-            match wait_run(&engine, &second.id, deadline).await? {
-                Some(done) if done.status == "error" => bail!("lượt chat thứ hai của lead lỗi: {}", done.error.unwrap_or_default()),
-                Some(_) => plan = find_plan(&engine, &conv.id).await?,
-                None => st.timeout = true,
+        if enforce_cap(&engine, a.attempt_max_usd, st, "sau lượt chat đầu").await? {
+            // Vượt trần: không nhắc, không chờ kế hoạch.
+        } else {
+            plan = find_plan(&engine, &conv.id).await?;
+            if plan.is_none() {
+                st.nudged = true;
+                eprintln!("[eval] lead chưa đề xuất kế hoạch, nhắc một lần");
+                let second = engine.send_chat(&conv.id, NUDGE).await?;
+                match wait_run(&engine, &second.id, deadline).await? {
+                    Some(done) if done.status == "error" => bail!("lượt chat thứ hai của lead lỗi: {}", done.error.unwrap_or_default()),
+                    Some(_) => {
+                        if !enforce_cap(&engine, a.attempt_max_usd, st, "sau lượt nhắc").await? {
+                            plan = find_plan(&engine, &conv.id).await?;
+                        }
+                    }
+                    None => st.timeout = true,
+                }
             }
         }
     } else {
@@ -214,24 +256,27 @@ async fn execute(
     }
     if st.timeout {
         cancel_all(&engine).await;
-    } else if plan.is_none() {
+    } else if plan.is_none() && !st.over_budget {
         st.no_plan = true;
     }
 
     // 2) Chờ kế hoạch được duyệt (nấc 2 tự duyệt khi lượt chat kết thúc) và team làm xong.
-    if let Some(p) = &plan {
+    if let Some(p) = plan.as_ref().filter(|_| !st.over_budget && !st.timeout) {
         st.plan_title = Some(p.body.title.clone());
-        let wait_until = (Instant::now() + PLAN_EXECUTION_WAIT).min(deadline);
-        while Instant::now() < wait_until {
-            if find_plan(&engine, &conv.id).await?.is_some_and(|p| p.execution_run.is_some()) {
-                break;
+        // Kế hoạch được duyệt ngay khi lượt chat xong nên lượt thực hiện có thể đã chạy: kiểm trần trước khi chờ.
+        if !enforce_cap(&engine, a.attempt_max_usd, st, "trước khi chờ thực hiện").await? {
+            let wait_until = (Instant::now() + PLAN_EXECUTION_WAIT).min(deadline);
+            while Instant::now() < wait_until {
+                if find_plan(&engine, &conv.id).await?.is_some_and(|p| p.execution_run.is_some()) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
             }
-            tokio::time::sleep(Duration::from_secs(2)).await;
-        }
-        match wait_idle(&engine, deadline, a.attempt_max_usd).await? {
-            WaitEnd::Quiet => {}
-            WaitEnd::OverBudget => st.over_budget = true,
-            WaitEnd::Timeout => st.timeout = true,
+            match wait_idle(&engine, deadline, a.attempt_max_usd).await? {
+                WaitEnd::Quiet => {}
+                WaitEnd::OverBudget => st.over_budget = true,
+                WaitEnd::Timeout => st.timeout = true,
+            }
         }
     }
 
@@ -247,11 +292,19 @@ async fn execute(
     Ok(())
 }
 
-/// Dựng thư mục của lượt thử và cấu hình engine trỏ vào đó.
-async fn setup_layout(cli: &Cli, a: &AttemptArgs, task: &Task, arm: &Arm, out: &Path) -> Result<studio_engine::EngineConfig> {
-    let repo = out.join("repo");
-    force_remove_dir(&repo)?;
+/// Dựng thư mục của lượt thử và cấu hình engine trỏ vào đó. Clone và worktree của agent nằm ở `work_root`
+/// (thư mục tạm, ngoài cây KOOLA_Studio); kết quả, log, DB, projects/ và user/ nằm ở `out`.
+async fn setup_layout(cli: &Cli, a: &AttemptArgs, task: &Task, arm: &Arm, out: &Path, work_root: &Path) -> Result<studio_engine::EngineConfig> {
+    if let Ok(cwd) = std::env::current_dir() {
+        util::ensure_outside(work_root, &cwd)?;
+    }
+    let repo = work_root.join("repo");
+    let work = work_root.join("work");
+    force_remove_dir(work_root)?;
+    std::fs::create_dir_all(work_root)?;
     util::prepare_clone(&task.repo_abs()?, &repo, &task.base_branch, &task.commit).await?;
+    eprintln!("[eval] clone và worktree của agent nằm ở {}", work_root.display());
+
 
     let projects = out.join("projects");
     let user = out.join("user");
@@ -259,7 +312,7 @@ async fn setup_layout(cli: &Cli, a: &AttemptArgs, task: &Task, arm: &Arm, out: &
     std::fs::create_dir_all(&projects)?;
     std::fs::create_dir_all(&user_agents)?;
     std::fs::create_dir_all(&user_teams)?;
-    std::fs::create_dir_all(out.join("work"))?;
+    std::fs::create_dir_all(&work)?;
 
     std::fs::write(projects.join(format!("{PROJECT_SLUG}.toml")), project_toml(task, arm, &repo)?)?;
     if arm.lessons {
@@ -285,7 +338,7 @@ async fn setup_layout(cli: &Cli, a: &AttemptArgs, task: &Task, arm: &Arm, out: &
     cfg.user_agents_dir = user_agents;
     cfg.user_teams_dir = user_teams;
     cfg.projects_dir = projects;
-    cfg.work_dir = out.join("work");
+    cfg.work_dir = work;
     cfg.managed_lock_path = user.join("managed-agents.lock.json");
     Ok(cfg)
 }
@@ -405,6 +458,23 @@ async fn wait_idle(engine: &Arc<Engine>, deadline: Instant, max_usd: f64) -> Res
     }
 }
 
+/// Kiểm trần chi phí của lượt thử ngay sau khi một lượt chạy xong. Vượt trần thì dừng mọi lượt đang chạy
+/// (kể cả lượt thực hiện vừa được tự duyệt), đặt `over_budget` và trả `true`.
+async fn enforce_cap(engine: &Arc<Engine>, max_usd: f64, st: &mut State, when: &str) -> Result<bool> {
+    let (_, cost) = running_and_cost(engine).await?;
+    if cost <= max_usd {
+        return Ok(false);
+    }
+    eprintln!("[eval] vượt trần ${max_usd:.2} của lượt thử {when} (đã ${cost:.2}), dừng");
+    st.over_budget = true;
+    cancel_all(engine).await;
+    settle(engine, Duration::from_secs(90)).await;
+    // Lượt thực hiện có thể vừa bắt đầu trong lúc dừng: dừng thêm một vòng cho chắc.
+    cancel_all(engine).await;
+    settle(engine, Duration::from_secs(30)).await;
+    Ok(true)
+}
+
 /// Dừng mọi lượt đang chạy (lỗi "không còn chạy" bỏ qua).
 async fn cancel_all(engine: &Arc<Engine>) {
     let ids: Vec<String> = sqlx::query_scalar("SELECT id FROM runs WHERE status = 'running'").fetch_all(engine.pool()).await.unwrap_or_default();
@@ -449,6 +519,9 @@ async fn collect_metrics(engine: &Engine, out: &Path, cli: &Cli) -> Result<Metri
         m.runs_without_cost += no_cost as u32;
     }
     m.cost_usd = (m.cost_usd * 1e6).round() / 1e6;
+    m.unrecorded_budget_usd = unrecorded_runs(pool).await?.1;
+    let unfinished: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM runs WHERE status IN ('running', 'cancelled')").fetch_one(pool).await?;
+    m.unfinished_runs = unfinished as u32;
     let verdicts: Vec<(String, i64)> = sqlx::query_as("SELECT kind, COUNT(*) FROM verdicts WHERE passed = 0 GROUP BY kind").fetch_all(pool).await?;
     for (kind, n) in verdicts {
         match kind.as_str() {
@@ -476,7 +549,7 @@ fn arms_team(out: &Path) -> String {
 async fn grade(task: &Task, wp: &Path, base: &str, out: &Path) -> Result<Grade> {
     // Danh sách file đổi trước khi chép test ẩn vào.
     let changed = changed_files(wp, base).await?;
-    let untracked = git(wp, &["ls-files", "--others", "--exclude-standard"]).await?;
+    let untracked = git(wp, &["-c", "core.quotePath=false", "ls-files", "--others", "--exclude-standard"]).await?;
     // `add -N` để file mới cũng vào diff và shortstat (không đổi nội dung file).
     let _ = git(wp, &["add", "-N", "."]).await;
     let patch = git(wp, &["diff", base]).await?;

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { api, type MergeCheck, type TestRun, type Verdict, type WorkspaceDiff, type WorkspaceView } from "./api";
+import { api, type MergeCheck, type RemovedTest, type TestRun, type Verdict, type WorkspaceDiff, type WorkspaceView } from "./api";
 import { Patch } from "./Patch";
 import { askConfirm } from "./confirm";
 
@@ -33,15 +33,27 @@ const TEST_STATUS: Record<TestRun["status"], { text: string; cls: string }> = {
   cancelled: { text: "ĐÃ HUỶ", cls: "gate-bad" },
 };
 
+/** Lần chạy chỉ bị chặn vì test bị mất, và mọi test bị mất đều đã khai báo (cùng điều kiện với cổng của engine). */
+function isWaived(run: TestRun, declared: RemovedTest[]): boolean {
+  return run.current && run.status === "failed" && run.new_failures.length === 0 && !run.block_reason && run.missing.length > 0
+    && run.missing.every((m) => declared.some((d) => d.test === m));
+}
+
 /** Dòng "Test": test do engine tự chạy cho HEAD, so với baseline của commit gốc (test hỏng sẵn từ trước không tính). */
-function TestLine({ run }: { run: TestRun | null }) {
+function TestLine({ run, declared }: { run: TestRun | null; declared: RemovedTest[] }) {
   if (!run) return <li><strong>Test:</strong> <span className="muted">chưa có kết quả</span></li>;
-  const s = TEST_STATUS[run.status];
+  // Việc còn mở chỉ có kết quả theo cách đặt mã cũ: không dùng được, engine đang chạy lại. Việc đã merge/huỷ không vào nhánh này (giữ dòng cũ làm lịch sử).
+  if (run.stale_scheme) {
+    const note = run.rerunning ? "kết quả theo cách đặt mã cũ, đang chạy lại" : "kết quả theo cách đặt mã cũ, cần chạy lại test (gọi request_merge hoặc làm tiếp việc)";
+    return <li><strong>Test:</strong> <span className="muted">{note}</span></li>;
+  }
+  const waived = isWaived(run, declared);
+  const s = waived ? { text: "QUA (test bị mất đã khai báo)", cls: "gate-ok" } : TEST_STATUS[run.status];
   return (
     <li>
       <strong>Test:</strong> <span className={`badge ${s.cls}`}>{s.text}</span>{" "}
       <span className="muted">{run.current ? "áp dụng cho bản hiện tại" : "cũ, code đã đổi sau đó"}</span>
-      {run.status === "failed" && run.block_text && <div className="muted">{run.block_text}</div>}
+      {run.status === "failed" && !waived && run.block_text && <div className="muted">{run.block_text}</div>}
       {run.status === "passed" && (
         <div className="muted">
           {run.new_failures.length} test hỏng mới · {run.missing.length} test bị mất
@@ -277,10 +289,18 @@ export function Workspaces({
               <h4>Cổng kiểm tra: {current.gate.ok ? "đã qua" : "chưa qua"}</h4>
               <ul>
                 {current.gate.test_required
-                  ? <TestLine run={current.gate.test_run} />
+                  ? <TestLine run={current.gate.test_run} declared={current.gate.removed_tests} />
                   : <li><strong>Test:</strong> <span className="muted">Project chưa có lệnh test</span></li>}
                 <VerdictLine label="Review" v={current.gate.review} pass="DUYỆT" fail="CẦN SỬA" />
               </ul>
+              {current.gate.removed_tests.length > 0 && (
+                <>
+                  <p className="muted"><strong>Test bị xoá/đổi tên ({current.gate.removed_tests.length})</strong> (lead khai báo, đã tính vào cổng; kiểm lại trong diff trước khi merge):</p>
+                  <ul className="removed-tests">
+                    {current.gate.removed_tests.map((r) => <li key={r.test}><code>{r.test}</code> — {r.reason}</li>)}
+                  </ul>
+                </>
+              )}
               {!current.gate.ok && current.gate.missing.length > 0 && (
                 <>
                   <p className="muted">Còn thiếu:</p>

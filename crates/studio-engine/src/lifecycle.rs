@@ -14,7 +14,7 @@ use sqlx::types::Json;
 use studio_workspace as sw;
 
 use crate::gate::Gate;
-use crate::workspaces::ensure_not_legacy_direct;
+use crate::workspaces::{RemovedTest, ensure_not_legacy_direct};
 use crate::{Engine, StudioEvent, WorkspaceRow};
 
 /// Chờ tối đa bấy nhiêu để các lượt đang chạy của một việc dừng hẳn khi huỷ việc.
@@ -24,10 +24,11 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 const DISCARD_ATTEMPTS: usize = 3;
 
 /// Lời nhắn của commit gộp: `(tiêu đề, nội dung)`. Tiêu đề = `commit_title` của việc, không có thì tiêu đề kế hoạch đã duyệt, không có
-/// nữa thì `Việc '<tên>'`. Nội dung = tóm tắt, rồi "Tiêu chí nghiệm thu:" (khi có kế hoạch), rồi dòng cuối `KOOLA-Task: <mã việc>`:
-/// dòng cuối là dấu để nhận ra việc đã merge dù trạng thái chưa kịp ghi (xem `merge_workspace`).
-pub(crate) fn squash_message(ws: &WorkspaceRow, plan: Option<&crate::conversations::PlanBody>) -> (String, String) {
-    squash_message_of(&ws.id, &ws.name, ws.commit_title.as_deref(), ws.summary.as_deref(), plan)
+/// nữa thì `Việc '<tên>'`. Nội dung = tóm tắt, rồi "Tiêu chí nghiệm thu:" (khi có kế hoạch), rồi "Test bị xoá/đổi tên:" (khi `removed` không
+/// rỗng: chỉ truyền khai báo đang có hiệu lực ở HEAD được merge), rồi dòng cuối `KOOLA-Task: <mã việc>`: dòng cuối là dấu để nhận ra việc
+/// đã merge dù trạng thái chưa kịp ghi (xem `merge_workspace`).
+pub(crate) fn squash_message(ws: &WorkspaceRow, plan: Option<&crate::conversations::PlanBody>, removed: &[RemovedTest]) -> (String, String) {
+    squash_message_of(&ws.id, &ws.name, ws.commit_title.as_deref(), ws.summary.as_deref(), plan, removed)
 }
 
 /// Phần thuần của `squash_message` (không cần dòng `workspaces`, để kiểm riêng).
@@ -37,6 +38,7 @@ pub(crate) fn squash_message_of(
     commit_title: Option<&str>,
     summary: Option<&str>,
     plan: Option<&crate::conversations::PlanBody>,
+    removed: &[RemovedTest],
 ) -> (String, String) {
     let one_line = |s: &str| s.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default().to_string();
     let subject = Some(commit_title.map(one_line).unwrap_or_default())
@@ -57,6 +59,10 @@ pub(crate) fn squash_message_of(
         if !criteria.is_empty() {
             parts.push(format!("Tiêu chí nghiệm thu:\n{}", criteria.join("\n")));
         }
+    }
+    if !removed.is_empty() {
+        let lines: Vec<String> = removed.iter().map(|r| format!("- {} — {}", r.test.replace(['\n', '\r'], " "), r.reason)).collect();
+        parts.push(format!("Test bị xoá/đổi tên:\n{}", lines.join("\n")));
     }
     parts.push(format!("{}: {id}", sw::TASK_TRAILER));
     (subject, parts.join("\n\n"))
@@ -143,11 +149,11 @@ impl Engine {
     pub async fn workspace_view(&self, ws: WorkspaceRow) -> Result<WorkspaceView> {
         // Việc cũ chế độ sửa trực tiếp chỉ là lịch sử: không có cổng để tính (và không được chạm vào repo của người dùng).
         let gate = if ws.mode == "direct" {
-            Gate { ok: false, missing: Vec::new(), test_run: None, review: None, test_required: false }
+            Gate { ok: false, missing: Vec::new(), test_run: None, review: None, test_required: false, removed_tests: Vec::new(), head: None }
         } else {
             match self.gate(&ws, None).await {
                 Ok(g) => g,
-                Err(e) => Gate { ok: false, missing: vec![format!("không tính được cổng merge: {e:#}")], test_run: None, review: None, test_required: false },
+                Err(e) => Gate { ok: false, missing: vec![format!("không tính được cổng merge: {e:#}")], test_run: None, review: None, test_required: false, removed_tests: Vec::new(), head: None },
             }
         };
         let running = self.workspace_running(&ws.id, None).await? > 0;
@@ -249,7 +255,9 @@ impl Engine {
             None
         } else {
             let plan = self.approved_plan_of(&ws.id).await?;
-            let (subject, body) = squash_message(&ws, plan.as_ref().map(|p| &p.body.0));
+            // Khai báo test bị xoá/đổi tên chỉ ghi vào commit khi đúng HEAD đang được merge (commit mới thì khai báo hết hiệu lực).
+            let removed = ws.declared_at(gate.head.as_deref());
+            let (subject, body) = squash_message(&ws, plan.as_ref().map(|p| &p.body.0), &removed);
             Some(repo.squash_task(&ws.branch, &ws.base_branch, &subject, &body).await?)
         };
         sqlx::query(

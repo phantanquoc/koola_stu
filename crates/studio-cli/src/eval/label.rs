@@ -129,16 +129,27 @@ fn json_array_len(json: Option<&str>) -> usize {
     json.and_then(|j| serde_json::from_str::<Vec<Value>>(j).ok()).map_or(0, |v| v.len())
 }
 
+/// Phần của dòng `test_runs` chỉ DB mới có (cột `block_reason`, `exit_code`), để dựng đúng câu của cổng.
+#[derive(Clone, Copy)]
+struct HeadBlock<'a> {
+    reason: Option<&'a str>,
+    exit_code: Option<i64>,
+    /// `tests_json` của lần chạy: cho biết test bị mất nào vẫn còn mà bị bỏ qua ở HEAD (`studio_engine::skipped_in_missing`).
+    tests_json: Option<&'a str>,
+}
+
 /// Một dòng cho lần engine chạy test trên HEAD: trạng thái, commit ngắn, số test mới hỏng và số test biến mất so với baseline.
 /// Lần `failed` của DB mới (có `block_reason`) dùng đúng câu của cổng (`studio_engine::block_message`): chặn chỉ vì mã thoát thì nêu lý do
-/// thật, không còn "0 test mới hỏng, 0 test mất". `block` = `Some((block_reason, exit_code))` chỉ khi DB có cột `block_reason`; DB của các
-/// vòng cũ (không có cột) và lần `passed` giữ dòng đếm số test.
-fn format_head_run(status: &str, commit_sha: &str, new_failures_json: Option<&str>, missing_json: Option<&str>, block: Option<(Option<&str>, Option<i64>)>) -> String {
+/// thật, không còn "0 test mới hỏng, 0 test mất", và test bị bỏ qua ở HEAD được gọi đúng là "bị bỏ qua". `block` chỉ có khi DB có cột
+/// `block_reason`; DB của các vòng cũ (không có cột) và lần `passed` giữ dòng đếm số test.
+fn format_head_run(status: &str, commit_sha: &str, new_failures_json: Option<&str>, missing_json: Option<&str>, block: Option<HeadBlock>) -> String {
     let short: String = commit_sha.chars().take(8).collect();
     let (new_failures, missing) = (json_array_len(new_failures_json), json_array_len(missing_json));
     match block {
-        Some((reason, exit_code)) if status == "failed" => {
-            format!("- {status} @ {short}: {}", studio_engine::block_message(reason, exit_code, new_failures, missing))
+        Some(b) if status == "failed" => {
+            let missing_ids: Vec<String> = missing_json.and_then(|j| serde_json::from_str(j).ok()).unwrap_or_default();
+            let skipped = studio_engine::skipped_in_missing(b.tests_json, &missing_ids).len();
+            format!("- {status} @ {short}: {}", studio_engine::block_message(b.reason, b.exit_code, new_failures, missing, skipped))
         }
         _ => format!("- {status} @ {short}: {new_failures} test mới hỏng, {missing} test mất"),
     }
@@ -152,14 +163,27 @@ async fn head_test_runs_text(pool: &sqlx::SqlitePool) -> String {
         .await
         .unwrap_or(0);
     if has_reason == 2 {
-        let runs: Vec<(String, String, Option<String>, Option<String>, Option<String>, Option<i64>)> = sqlx::query_as(
-            "SELECT status, commit_sha, new_failures_json, missing_json, block_reason, exit_code FROM test_runs WHERE kind = 'head' \
-             ORDER BY started_at, rowid",
-        )
+        // `tests_json` chỉ dùng để gọi đúng "bị bỏ qua"; thiếu cột thì đọc NULL (coi như biến mất), không bỏ dòng nào.
+        let has_tests: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pragma_table_info('test_runs') WHERE name = 'tests_json'")
+            .fetch_one(pool)
+            .await
+            .unwrap_or(0);
+        let tests_col = if has_tests == 1 { "tests_json" } else { "NULL" };
+        type Row = (String, String, Option<String>, Option<String>, Option<String>, Option<i64>, Option<String>);
+        let runs: Vec<Row> = sqlx::query_as(&format!(
+            "SELECT status, commit_sha, new_failures_json, missing_json, block_reason, exit_code, {tests_col} FROM test_runs WHERE kind = 'head' \
+             ORDER BY started_at, rowid"
+        ))
         .fetch_all(pool)
         .await
         .unwrap_or_default();
-        return runs.iter().map(|(s, c, n, m, r, e)| format_head_run(s, c, n.as_deref(), m.as_deref(), Some((r.as_deref(), *e))) + "\n").collect();
+        return runs
+            .iter()
+            .map(|(s, c, n, m, r, e, t)| {
+                let block = HeadBlock { reason: r.as_deref(), exit_code: *e, tests_json: t.as_deref() };
+                format_head_run(s, c, n.as_deref(), m.as_deref(), Some(block)) + "\n"
+            })
+            .collect();
     }
     let runs: Vec<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
         "SELECT status, commit_sha, new_failures_json, missing_json FROM test_runs WHERE kind = 'head' ORDER BY started_at, rowid",
@@ -168,6 +192,30 @@ async fn head_test_runs_text(pool: &sqlx::SqlitePool) -> String {
     .await
     .unwrap_or_default();
     runs.iter().map(|(s, c, n, m)| format_head_run(s, c, n.as_deref(), m.as_deref(), None) + "\n").collect()
+}
+
+/// Test bị xoá/đổi tên mà lead khai báo lúc request_merge (cột `workspaces.removed_tests_*` của việc mới nhất). DB của vòng cũ không có hai
+/// cột này (phát hiện bằng `pragma_table_info`): trả chuỗi rỗng nên mục bị bỏ khỏi bản tóm tắt. Mỗi dòng ghi commit ngắn lúc khai báo.
+async fn removed_tests_text(pool: &sqlx::SqlitePool) -> String {
+    let has: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pragma_table_info('workspaces') WHERE name IN ('removed_tests_json', 'removed_tests_commit')")
+        .fetch_one(pool)
+        .await
+        .unwrap_or(0);
+    if has != 2 {
+        return String::new();
+    }
+    let row: Option<(Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT removed_tests_json, removed_tests_commit FROM workspaces ORDER BY created_at DESC, rowid DESC LIMIT 1")
+            .fetch_optional(pool)
+            .await
+            .unwrap_or(None);
+    let Some((Some(json), commit)) = row else { return String::new() };
+    let items: Vec<Value> = serde_json::from_str(&json).unwrap_or_default();
+    let short: String = commit.as_deref().unwrap_or("?").chars().take(8).collect();
+    items
+        .iter()
+        .filter_map(|v| Some(format!("- @ {short}: {} — {}\n", v.get("test")?.as_str()?, head_chars(v.get("reason")?.as_str()?, 200))))
+        .collect()
 }
 
 /// Phán quyết review của lead (`verdicts`, `kind = 'review'`).
@@ -184,10 +232,10 @@ async fn build_digest(r: &AttemptResult, dir: &Path) -> Result<String> {
     let result_json = serde_json::to_string(&json!({
         "task": r.task, "arm": r.arm, "attempt": r.attempt, "outcome": r.outcome, "ready": r.ready, "hidden_pass": r.hidden_pass,
         "forbidden_touched": r.forbidden_touched, "out_of_scope_files": r.out_of_scope_files, "nudged": r.nudged, "cost_usd": r.cost_usd, "runs_by_agent": r.runs_by_agent,
-        "coder_rounds": r.coder_rounds, "review_rejections": r.review_rejections, "test_failures": r.test_failures,
+        "coder_rounds": r.coder_rounds, "review_rejections": r.review_rejections, "test_failures": r.test_failures, "removed_tests": r.removed_tests,
         "grade_exit_code": r.grade_exit_code, "error": r.error, "duration_s": r.duration_s,
     }))?;
-    let (mut plan, mut turns, mut verdicts, mut test_runs) = (String::new(), String::new(), String::new(), String::new());
+    let (mut plan, mut turns, mut verdicts, mut test_runs, mut removed) = (String::new(), String::new(), String::new(), String::new(), String::new());
     let db = dir.join("studio.db");
     if db.is_file() {
         let pool = SqlitePoolOptions::new()
@@ -212,6 +260,7 @@ async fn build_digest(r: &AttemptResult, dir: &Path) -> Result<String> {
         }
         verdicts = review_verdicts_text(&pool).await;
         test_runs = head_test_runs_text(&pool).await;
+        removed = removed_tests_text(&pool).await;
         pool.close().await;
     }
     let grade = std::fs::read_to_string(dir.join("grade.log")).map(|s| tail_chars(&s, 2500)).unwrap_or_default();
@@ -224,6 +273,7 @@ async fn build_digest(r: &AttemptResult, dir: &Path) -> Result<String> {
             ("Kế hoạch của lead", plan, 1800),
             ("Các lượt của lead (câu trả lời cuối)", turns, 3600),
             ("Engine chạy test trên HEAD", test_runs, 800),
+            ("Test khai báo xoá/đổi tên", removed, 800),
             ("Phán quyết review", verdicts, 1500),
             ("Đuôi grade.log", grade, 2500),
             ("File bị cấm đã đụng", forbidden, 300),
@@ -407,16 +457,34 @@ mod tests {
             ("no_baseline", "không có kết quả baseline"),
             ("outside_tests", "ngoài từng test"),
         ] {
-            let line = format_head_run("failed", "0123456789abcdef", Some("[]"), Some("[]"), Some((Some(reason), Some(3))));
+            let line = format_head_run("failed", "0123456789abcdef", Some("[]"), Some("[]"), Some(block(Some(reason), Some(3), None)));
             assert!(line.starts_with("- failed @ 01234567: test HỎNG: ") && line.contains(needle) && line.contains("mã thoát 3"), "{line}");
             assert!(!line.contains("0 test mới hỏng"), "{line}");
         }
         // Có test mới hỏng: câu của cổng nêu số; lần qua: vẫn là dòng đếm.
         assert_eq!(
-            format_head_run("failed", "0123456789abcdef", Some(r#"["a"]"#), Some("[]"), Some((None, Some(1)))),
+            format_head_run("failed", "0123456789abcdef", Some(r#"["a"]"#), Some("[]"), Some(block(None, Some(1), None))),
             "- failed @ 01234567: test HỎNG: 1 test mới hỏng, 0 test đang qua ở nhánh gốc nay biến mất"
         );
-        assert_eq!(format_head_run("passed", "abc", Some("[]"), Some("[]"), Some((None, Some(0)))), "- passed @ abc: 0 test mới hỏng, 0 test mất");
+        assert_eq!(format_head_run("passed", "abc", Some("[]"), Some("[]"), Some(block(None, Some(0), None))), "- passed @ abc: 0 test mới hỏng, 0 test mất");
+    }
+
+    fn block<'a>(reason: Option<&'a str>, exit_code: Option<i64>, tests_json: Option<&'a str>) -> HeadBlock<'a> {
+        HeadBlock { reason, exit_code, tests_json }
+    }
+
+    /// Test bị mất mà vẫn còn ở HEAD ở trạng thái bị bỏ qua (`skipped_base` trong `tests_json`) được gọi đúng là "bị bỏ qua", như câu của cổng.
+    #[test]
+    fn head_run_line_names_tests_skipped_at_head() {
+        let tests = r#"{"t.test.js::b":{"status":"skipped","norm":"t.test.js::b","seq":1,"skipped_base":"t.test.js::b"}}"#;
+        let only_skipped = format_head_run("failed", "0123456789abcdef", Some("[]"), Some(r#"["t.test.js::b"]"#), Some(block(None, Some(0), Some(tests))));
+        assert!(only_skipped.contains("1 test đang qua ở nhánh gốc nay bị bỏ qua (skip/xit/todo) ở HEAD"), "{only_skipped}");
+        let mixed =
+            format_head_run("failed", "0123456789abcdef", Some("[]"), Some(r#"["t.test.js::a","t.test.js::b"]"#), Some(block(None, Some(0), Some(tests))));
+        assert!(mixed.contains("2 test đang qua ở nhánh gốc nay biến mất hoặc bị bỏ qua (1 test bị bỏ qua ở HEAD)"), "{mixed}");
+        // `tests_json` NULL (hay dòng cũ không có `skipped_base`): coi như biến mất.
+        let unknown = format_head_run("failed", "0123456789abcdef", Some("[]"), Some(r#"["t.test.js::b"]"#), Some(block(None, Some(0), None)));
+        assert!(unknown.contains("1 test đang qua ở nhánh gốc nay biến mất"), "{unknown}");
     }
 
     #[tokio::test]
@@ -468,6 +536,29 @@ mod tests {
         assert_eq!(runs, "- failed @ aaaaaaaa: 1 test mới hỏng, 0 test mất\n- passed @ bbbbbbbb: 0 test mới hỏng, 0 test mất\n");
         let verdicts = review_verdicts_text(&pool).await;
         assert_eq!(verdicts, "- review KHÔNG đạt (tech-lead): thiếu test\n");
+    }
+
+    #[tokio::test]
+    async fn digest_lists_declared_removed_tests_and_skips_old_schema() {
+        let pool = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        // DB cũ: không có hai cột => không có mục.
+        sqlx::query("CREATE TABLE workspaces (id TEXT, created_at TEXT)").execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO workspaces VALUES ('w', '1')").execute(&pool).await.unwrap();
+        assert_eq!(removed_tests_text(&pool).await, "");
+        assert!(!assemble_digest(&[("Test khai báo xoá/đổi tên", removed_tests_text(&pool).await, 800)], 1000).contains("Test khai báo"));
+        // DB mới: liệt kê từng khai báo kèm lý do; NULL thì không có mục.
+        sqlx::query("ALTER TABLE workspaces ADD COLUMN removed_tests_json TEXT").execute(&pool).await.unwrap();
+        sqlx::query("ALTER TABLE workspaces ADD COLUMN removed_tests_commit TEXT").execute(&pool).await.unwrap();
+        assert_eq!(removed_tests_text(&pool).await, "");
+        sqlx::query("UPDATE workspaces SET removed_tests_json = ?, removed_tests_commit = 'abcdef0123456789'")
+            .bind(r#"[{"test":"a.test.js::cũ","reason":"luật đổi"}]"#)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let text = removed_tests_text(&pool).await;
+        assert_eq!(text, "- @ abcdef01: a.test.js::cũ — luật đổi\n");
+        let digest = assemble_digest(&[("Test khai báo xoá/đổi tên", text, 800)], 1000);
+        assert!(digest.starts_with("## Test khai báo xoá/đổi tên\n- @ abcdef01"), "{digest}");
     }
 
     #[test]

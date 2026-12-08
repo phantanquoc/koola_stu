@@ -13,8 +13,8 @@ use serde_json::Value;
 use studio_core::{TeamKind, TeamTemplate};
 use studio_workspace as sw;
 
-use crate::testrun::TestRunView;
-use crate::workspaces::ensure_not_legacy_direct;
+use crate::testrun::{TestRunView, missing_phrase, waive_missing};
+use crate::workspaces::{RemovedTest, ensure_not_legacy_direct};
 use crate::{Caller, Engine, StudioEvent, WorkspaceRow};
 
 #[derive(Debug, Clone, Serialize)]
@@ -37,6 +37,64 @@ pub struct Gate {
     pub review: Option<Verdict>,
     /// Project có lệnh test (và team là team code) nên cần kết quả test.
     pub test_required: bool,
+    /// Khai báo test bị xoá/đổi tên đang có hiệu lực ở HEAD hiện tại (đúng commit); giao diện hiển thị cho người duyệt.
+    pub removed_tests: Vec<RemovedTest>,
+    /// HEAD lúc xét cổng (để `mark_ready` lưu khai báo đúng commit đã được xét).
+    #[serde(skip)]
+    pub head: Option<String>,
+}
+
+/// Khai báo test bị xoá/đổi tên mà cổng dùng.
+pub(crate) enum Declared<'a> {
+    /// Khai báo đã lưu trên việc, chỉ tính khi đúng HEAD hiện tại (cổng của giao diện và của lần merge).
+    Stored,
+    /// Khai báo ứng viên của lần `request_merge` đang xét, coi như đưa ra ở HEAD hiện tại (chưa lưu).
+    Candidate(&'a [RemovedTest]),
+}
+
+/// Hướng dẫn cố định khi có test biến mất mà chưa khai báo: đúng hai lựa chọn. Luật không đặt lại tên cũ nằm ở `OLD_TITLE_RULE`, `blocked_line` nối một lần.
+pub(crate) const UNDECLARED_HELP: &str = "Chỉ có hai cách: (1) khôi phục test đó; hoặc (2) nếu việc cố ý xoá hay đổi tên nó, khai báo trong \
+     `removed_tests` của request_merge kèm lý do (chép mã test đúng từng ký tự từ danh sách).";
+
+/// Luật luôn đi kèm hướng dẫn test bị mất (biến mất hay bị bỏ qua), chỉ nêu một lần dù có cả hai loại.
+pub(crate) const OLD_TITLE_RULE: &str = "Không bao giờ đặt lại tên cũ cho một test đã đổi ý nghĩa.";
+
+/// Hướng dẫn cho test đang qua ở nhánh gốc mà ở HEAD vẫn còn nhưng bị BỎ QUA. Khác test biến mất: "bỏ dấu skip" không phải lúc nào cũng đúng,
+/// vì test có thể bị bỏ qua do điều kiện lúc chạy (môi trường), không phải do code của việc.
+pub(crate) const SKIPPED_HELP: &str = "Với test bị bỏ qua: (1) nếu việc thêm skip/xit/todo cho nó để né lỗi hay không cố ý, khôi phục bằng cách bỏ dấu \
+     skip và sửa cho test qua; (2) nếu việc CỐ Ý bỏ qua nó vì đổi hành vi, khai báo trong `removed_tests` của request_merge kèm lý do (chép mã test \
+     đúng từng ký tự từ danh sách); (3) nếu nó bị bỏ qua do điều kiện lúc chạy (môi trường, ví dụ DB không kết nối được làm `skipIf` bỏ qua) thì \
+     đó KHÔNG phải thay đổi của việc: đừng khai báo và đừng sửa code test, dừng và báo người dùng sửa môi trường (`.env`, `copy_files`, \
+     `setup_command` của team) rồi chạy lại test.";
+
+/// Tách test bị mất chưa khai báo thành (biến mất hẳn, còn nhưng bị bỏ qua ở HEAD), giữ thứ tự.
+pub(crate) fn split_skipped(t: &TestRunView, undeclared: &[String]) -> (Vec<String>, Vec<String>) {
+    undeclared.iter().cloned().partition(|m| !t.skipped_at_head.contains(m))
+}
+
+/// Dòng cổng khi lần chạy test HEAD bị chặn và khai báo không miễn được hết. Nói đúng loại: test biến mất hẳn thì khôi phục hoặc khai báo; test
+/// vẫn còn mà bị bỏ qua thì khai báo nếu cố ý, còn nếu do môi trường thì sửa môi trường (xem `SKIPPED_HELP`).
+fn blocked_line(t: &TestRunView, undeclared: &[String], stale_declarations: bool) -> String {
+    let only_missing = t.new_failures.is_empty() && t.block_reason.is_none() && !t.missing.is_empty();
+    if !only_missing {
+        // Test mới hỏng hoặc lý do chỉ-vì-mã-thoát: khai báo không bao giờ miễn được, giữ câu gốc.
+        return t.block_text.clone().unwrap_or_else(|| "test HỎNG".to_string());
+    }
+    let why = if stale_declarations {
+        "chưa khai báo cho bản code hiện tại (khai báo cũ ở commit khác không còn hiệu lực)"
+    } else {
+        "mà chưa khai báo"
+    };
+    let (absent, skipped) = split_skipped(t, undeclared);
+    let mut helps = Vec::new();
+    if !absent.is_empty() {
+        helps.push(UNDECLARED_HELP);
+    }
+    if !skipped.is_empty() {
+        helps.push(SKIPPED_HELP);
+    }
+    helps.push(OLD_TITLE_RULE);
+    format!("test HỎNG: {} {why}. {}", missing_phrase(undeclared.len(), skipped.len()), helps.join(" "))
 }
 
 #[derive(sqlx::FromRow)]
@@ -96,6 +154,12 @@ impl Engine {
     /// Cổng trước khi xin merge, và là thứ giao diện hiển thị cạnh mỗi việc.
     /// `except_run`: lượt của lead đang gọi `request_merge` (không tính là "còn lượt đang chạy").
     pub(crate) async fn gate(&self, ws: &WorkspaceRow, except_run: Option<&str>) -> Result<Gate> {
+        self.gate_with(ws, except_run, Declared::Stored).await
+    }
+
+    /// Như `gate`, với tập khai báo test bị xoá/đổi tên chọn rõ (xem `Declared`): chỉ MỘT đường tính cổng cho `request_merge`,
+    /// lần merge của người dùng và giao diện.
+    pub(crate) async fn gate_with(&self, ws: &WorkspaceRow, except_run: Option<&str>, declared: Declared<'_>) -> Result<Gate> {
         ensure_not_legacy_direct(ws)?;
         let (project, template) = self.workspace_context(ws).await?;
         let test_required = template.kind == TeamKind::Code && project.test_command.is_some();
@@ -109,7 +173,7 @@ impl Engine {
                 vec![format!("worktree của việc không còn ở {}", ws.path)]
             };
             let test_run = if test_required { self.latest_test_run(&ws.id, None).await? } else { None };
-            return Ok(Gate { ok: false, missing, test_run, review: review.map(|v| v.view(None)), test_required });
+            return Ok(Gate { ok: false, missing, test_run, review: review.map(|v| v.view(None)), test_required, removed_tests: Vec::new(), head: None });
         }
 
         let mut missing = Vec::new();
@@ -142,17 +206,37 @@ impl Engine {
             Err(e) => missing.push(format!("không đọc được diff: {e:#}")),
         }
 
+        let head_owned = head.clone();
         let head = head.as_deref();
         let review = review.map(|v| v.view(head));
         let test_run = if test_required { self.latest_test_run(&ws.id, head).await? } else { None };
+        // Khai báo chỉ có hiệu lực ở đúng commit đã khai báo: khai báo đã lưu ở commit khác bị bỏ qua.
+        let (removed_tests, stale_declarations) = match declared {
+            Declared::Stored => {
+                let stored = ws.declared_at(head);
+                let stale = stored.is_empty() && head.is_some() && ws.has_stored_declarations();
+                (stored, stale)
+            }
+            Declared::Candidate(c) => (c.to_vec(), false),
+        };
         if test_required {
             match &test_run {
                 Some(t) if t.current && t.status == "passed" => {}
                 Some(t) if t.current && t.status == "running" => missing.push("test đang chạy".to_string()),
                 // Một nguồn câu chữ duy nhất (`TestRunView::block_text`, dựng từ `block_message`): nêu đúng lý do bị chặn và việc cần làm.
-                Some(t) if t.current && t.status == "failed" => missing.push(
-                    t.block_text.clone().unwrap_or_else(|| "test HỎNG".to_string()),
-                ),
+                // Khai báo chỉ miễn được test BỊ MẤT; test mới hỏng và mọi lý do mã thoát vẫn chặn.
+                Some(t) if t.current && t.status == "failed" => {
+                    let waiver = waive_missing(t, &removed_tests);
+                    if !waiver.waived {
+                        missing.push(blocked_line(t, &waiver.undeclared, stale_declarations));
+                    }
+                }
+                // Chỉ có kết quả theo cách đặt mã cũ cho HEAD này: không dùng được để qua cổng. Chỉ nói "đang chạy lại" khi thật sự có lần
+                // chạy cho việc này đang chạy/đã đặt lịch; nếu không thì nói đúng là cần chạy lại (`request_merge` hay lượt làm tiếp sẽ chạy).
+                Some(t) if t.stale_scheme && t.rerunning => missing.push("kết quả theo cách đặt mã cũ, đang chạy lại".to_string()),
+                Some(t) if t.stale_scheme => {
+                    missing.push("kết quả theo cách đặt mã cũ, cần chạy lại test (gọi request_merge hoặc làm tiếp việc)".to_string())
+                }
                 Some(t) if t.current && t.status == "error" => missing.push("không chạy được test (xem đầu ra test)".to_string()),
                 _ => missing.push("chưa có kết quả test cho bản code hiện tại".to_string()),
             }
@@ -162,7 +246,8 @@ impl Engine {
             Some(r) if r.current => missing.push("reviewer yêu cầu sửa".to_string()),
             _ => missing.push("chưa có review duyệt bản code hiện tại".to_string()),
         }
-        Ok(Gate { ok: missing.is_empty(), missing, test_run, review, test_required })
+        // Giao diện chỉ hiện khai báo khi chúng đang là thứ cổng dùng (đúng HEAD).
+        Ok(Gate { ok: missing.is_empty(), missing, test_run, review, test_required, removed_tests, head: head_owned })
     }
 
     /// Ai được báo review: vai chỉ đọc trong team; lead chỉ khi team không có vai chỉ đọc nào khác.
@@ -313,5 +398,77 @@ impl Engine {
             "đã ghi kết luận review của việc '{name}': {verdict}, áp dụng cho bản code {}. Sửa code sau đó thì kết luận này hết hiệu lực.",
             &commit_sha[..commit_sha.len().min(10)]
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(missing: &[&str], skipped_at_head: &[&str]) -> TestRunView {
+        TestRunView {
+            id: "r".into(),
+            status: "failed".into(),
+            commit_sha: "h".into(),
+            current: true,
+            new_failures: Vec::new(),
+            missing: missing.iter().map(|s| s.to_string()).collect(),
+            skipped_at_head: skipped_at_head.iter().map(|s| s.to_string()).collect(),
+            report_format: None,
+            block_reason: None,
+            block_text: None,
+            output_tail: None,
+            started_at: String::new(),
+            finished_at: None,
+            stale_scheme: false,
+            rerunning: false,
+        }
+    }
+
+    fn undeclared(t: &TestRunView) -> Vec<String> {
+        t.missing.clone()
+    }
+
+    /// Câu cổng nói đúng loại test bị mất: biến mất hẳn thì hai lựa chọn (khôi phục / khai báo); bị bỏ qua thì ba trường hợp (bỏ dấu skip /
+    /// khai báo / môi trường); lẫn cả hai thì cả hai hướng dẫn. Luật "không đặt lại tên cũ" luôn có.
+    #[test]
+    fn blocked_line_names_absent_and_skipped_tests_with_their_own_help() {
+        let absent = run(&["a"], &[]);
+        let line = blocked_line(&absent, &undeclared(&absent), false);
+        assert!(line.contains("1 test đang qua ở nhánh gốc nay biến mất mà chưa khai báo"), "{line}");
+        assert!(line.contains(UNDECLARED_HELP) && !line.contains(SKIPPED_HELP), "{line}");
+
+        let skipped = run(&["s"], &["s"]);
+        let line = blocked_line(&skipped, &undeclared(&skipped), false);
+        assert!(line.contains("1 test đang qua ở nhánh gốc nay bị bỏ qua (skip/xit/todo) ở HEAD mà chưa khai báo"), "{line}");
+        assert!(line.contains(SKIPPED_HELP) && !line.contains(UNDECLARED_HELP), "{line}");
+        assert!(line.contains("bỏ dấu skip") && line.contains("báo người dùng sửa môi trường"), "{line}");
+
+        let mixed = run(&["a", "s"], &["s"]);
+        let line = blocked_line(&mixed, &undeclared(&mixed), true);
+        assert!(line.contains("2 test đang qua ở nhánh gốc nay biến mất hoặc bị bỏ qua (1 test bị bỏ qua ở HEAD)"), "{line}");
+        assert!(line.contains(UNDECLARED_HELP) && line.contains(SKIPPED_HELP), "{line}");
+        assert!(line.contains("khai báo cũ ở commit khác không còn hiệu lực"), "{line}");
+
+        for l in [&absent, &skipped, &mixed].map(|t| blocked_line(t, &undeclared(t), false)) {
+            assert_eq!(l.matches(OLD_TITLE_RULE).count(), 1, "nêu đúng một lần: {l}");
+        }
+    }
+
+    /// Đếm theo test CHƯA khai báo: test bị bỏ qua đã khai báo không làm câu chữ nói "bị bỏ qua".
+    #[test]
+    fn blocked_line_counts_only_undeclared_tests() {
+        let t = run(&["a", "s"], &["s"]);
+        let line = blocked_line(&t, &["a".to_string()], false);
+        assert!(line.contains("1 test đang qua ở nhánh gốc nay biến mất mà chưa khai báo") && !line.contains(SKIPPED_HELP), "{line}");
+    }
+
+    /// Có test mới hỏng hay lý do mã thoát: giữ nguyên câu gốc của lần chạy (khai báo không giúp được gì).
+    #[test]
+    fn blocked_line_keeps_the_run_text_when_declarations_cannot_help() {
+        let mut t = run(&["s"], &["s"]);
+        t.new_failures = vec!["f".into()];
+        t.block_text = Some("câu gốc".into());
+        assert_eq!(blocked_line(&t, &undeclared(&t), false), "câu gốc");
     }
 }

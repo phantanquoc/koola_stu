@@ -33,6 +33,8 @@ pub struct AttemptResult {
     pub coder_rounds: u32,
     pub review_rejections: u32,
     pub test_failures: u32,
+    /// Số test bị xoá/đổi tên mà lead khai báo (`removed_tests` của request_merge), lưu ở HEAD cuối của việc; 0 ở kết quả/DB cũ.
+    pub removed_tests: u32,
     // Diff và chấm điểm.
     pub files_changed: u32,
     pub insertions: u32,

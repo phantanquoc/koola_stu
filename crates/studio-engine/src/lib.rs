@@ -30,7 +30,7 @@ pub use studio_core::{AgentView, TeamView};
 pub use conversations::{ConversationDetail, ConversationRow, PlanRow, TurnRow};
 pub use files::{FileRoot, FileRootRef, RootKind};
 pub use gate::{Gate, Verdict};
-pub use testrun::{TestRunView, block_message};
+pub use testrun::{TestRunView, block_message, skipped_in_missing};
 pub use lessons::{Lesson, Lessons};
 pub use lifecycle::{ResumeStarted, SyncResult, WorkspaceView};
 pub use projects::{GuidanceFile, ProjectInput, ProjectView, RepoInspection};
@@ -369,6 +369,9 @@ pub struct Engine {
     mcp_state: mcp_servers::McpState,
     /// Việc nền chạy test, baseline đang chạy, thời gian chờ (xem `testrun.rs`).
     tests: testrun::TestState,
+    /// Runtime của engine, lấy lúc `open` (luôn chạy trong runtime). Việc nền do hàm ĐỒNG BỘ đặt lịch (gọi được từ luồng không thuộc runtime,
+    /// như `setup` của Tauri) phải spawn qua handle này: `tokio::spawn` trần panic "there is no reactor running" khi ngoài runtime.
+    runtime: tokio::runtime::Handle,
 }
 
 impl Engine {
@@ -431,6 +434,7 @@ impl Engine {
             project_locks: Mutex::new(HashMap::new()),
             mcp_state: mcp_servers::McpState::new(),
             tests: Default::default(),
+            runtime: tokio::runtime::Handle::current(),
         });
         // Dữ liệu cũ chưa có team mẫu: gán team mặc định của project. Project lỗi thì bỏ qua, không chặn mở app.
         if let Err(e) = engine.backfill_team_templates().await {
@@ -449,6 +453,8 @@ impl Engine {
         }
         let sdk_uses_key = engine.setting(SETTING_SDK_USES_KEY).await?.as_deref() == Some("true");
         engine.configure(api_key, sdk_uses_key).await?;
+        // KHÔNG đặt lịch chạy lại test ở đây: tiến trình ngắn (`studio ws ...`) thoát ngay sau khi mở, giết tiến trình test đang chạy, để dòng
+        // `running` và file rác lại. Chỉ nơi sống lâu (app) mới gọi `resume_stale_head_tests` sau khi mở.
 
         let router = mcp::router(engine.clone());
         tokio::spawn(async move {
@@ -458,6 +464,13 @@ impl Engine {
         });
         tracing::info!(url = %engine.mcp_url, "MCP server của studio đã chạy");
         Ok(engine)
+    }
+
+    /// Dành cho nơi chạy LÂU (app Tauri): đặt lịch chạy lại test ở nền cho các việc còn `open`/`ready` chỉ có kết quả theo cách đặt mã cũ
+    /// cho HEAD (xem `TEST_ID_SCHEME`), không chờ. Tiến trình ngắn (`studio ws *`, `studio eval *`) KHÔNG được gọi: nó thoát trước khi
+    /// test xong, tiến trình test bị giết giữa chừng và dòng `running` còn lại cho tới lần mở sau.
+    pub fn resume_stale_head_tests(self: &Arc<Self>) {
+        self.spawn_stale_head_rerun();
     }
 
     pub fn pool(&self) -> &SqlitePool {

@@ -8,11 +8,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sqlx::types::Json;
 use studio_core::{AgentDef, ProjectDef, TeamKind, TeamTemplate};
 use studio_workspace::TeamRepo;
 
+use crate::gate::Declared;
 use crate::testrun::{HeadWait, list_ids};
 use crate::{Engine, StudioEvent};
 
@@ -65,6 +67,70 @@ pub(crate) fn validate_commit_title(raw: &str) -> Result<Option<String>> {
     Ok(Some(title.to_string()))
 }
 
+pub(crate) const MAX_REMOVED_REASON: usize = 200;
+
+/// Một test mà lead khai báo là việc đã XOÁ hoặc ĐỔI TÊN có chủ đích (xem `request_merge.removed_tests`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemovedTest {
+    /// Mã thô đúng như engine liệt kê ở danh sách test bị mất (tên thô của baseline).
+    pub test: String,
+    /// Một dòng, tối đa `MAX_REMOVED_REASON` ký tự.
+    pub reason: String,
+}
+
+/// Đọc `workspaces.removed_tests_json`: NULL hoặc JSON hỏng coi như không có khai báo.
+pub(crate) fn parse_removed_tests(json: Option<&str>) -> Vec<RemovedTest> {
+    json.and_then(|j| serde_json::from_str(j).ok()).unwrap_or_default()
+}
+
+fn ser_removed_tests<S: serde::Serializer>(json: &Option<String>, s: S) -> std::result::Result<S::Ok, S::Error> {
+    match json {
+        None => s.serialize_none(),
+        Some(j) => s.serialize_some(&parse_removed_tests(Some(j))),
+    }
+}
+
+/// `removed_tests` của `request_merge`: mảng đối tượng `{test, reason}` đúng hai khoá; `test` không rỗng và không trùng; `reason` đã cắt
+/// khoảng trắng đầu cuối, không rỗng, một dòng, tối đa 200 ký tự. Thiếu hoặc `null` coi như không khai báo. Lỗi nêu đúng mục sai.
+pub(crate) fn validate_removed_tests(raw: Option<&Value>) -> Result<Vec<RemovedTest>> {
+    let items = match raw {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(a)) => a,
+        Some(_) => bail!("'removed_tests' phải là mảng các đối tượng {{\"test\", \"reason\"}}"),
+    };
+    let mut out: Vec<RemovedTest> = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        let n = i + 1;
+        let Some(obj) = item.as_object() else { bail!("'removed_tests' mục {n}: phải là đối tượng {{\"test\", \"reason\"}}") };
+        if let Some(k) = obj.keys().find(|k| *k != "test" && *k != "reason") {
+            bail!("'removed_tests' mục {n}: không có khoá '{k}' (chỉ nhận 'test' và 'reason')");
+        }
+        let test = match obj.get("test") {
+            Some(Value::String(t)) if !t.is_empty() => t.clone(),
+            _ => bail!("'removed_tests' mục {n}: thiếu 'test' (mã test thô, đúng như danh sách test biến mất của engine)"),
+        };
+        let reason = match obj.get("reason") {
+            Some(Value::String(r)) => r.trim(),
+            _ => bail!("'removed_tests' mục {n} (test \"{test}\"): thiếu 'reason'"),
+        };
+        if reason.is_empty() {
+            bail!("'removed_tests' mục {n} (test \"{test}\"): 'reason' không được rỗng; nêu vì sao test bị xoá hoặc đổi tên");
+        }
+        if reason.contains(['\n', '\r']) {
+            bail!("'removed_tests' mục {n} (test \"{test}\"): 'reason' phải là một dòng");
+        }
+        let len = reason.chars().count();
+        if len > MAX_REMOVED_REASON {
+            bail!("'removed_tests' mục {n} (test \"{test}\"): 'reason' tối đa {MAX_REMOVED_REASON} ký tự (hiện {len}); viết ngắn lại");
+        }
+        if out.iter().any(|d| d.test == test) {
+            bail!("'removed_tests' mục {n}: test \"{test}\" bị khai báo hai lần");
+        }
+        out.push(RemovedTest { test, reason: reason.to_string() });
+    }
+    Ok(out)
+}
+
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 pub struct WorkspaceRow {
     pub id: String,
@@ -94,6 +160,27 @@ pub struct WorkspaceRow {
     pub prepared_at: Option<String>,
     /// Tiêu đề commit gộp do lead đặt lúc request_merge; NULL thì dùng tiêu đề kế hoạch.
     pub commit_title: Option<String>,
+    /// Test bị xoá/đổi tên có chủ đích do lead khai báo lúc `request_merge` (JSON thô; ra giao diện thành mảng `removed_tests`).
+    /// Chỉ có hiệu lực khi `removed_tests_commit` đúng bằng HEAD hiện tại (xem `declared_at`).
+    #[serde(rename = "removed_tests", serialize_with = "ser_removed_tests")]
+    pub removed_tests_json: Option<String>,
+    /// HEAD lúc khai báo.
+    pub removed_tests_commit: Option<String>,
+}
+
+impl WorkspaceRow {
+    /// Khai báo đã lưu, chỉ khi chúng được đưa ra đúng ở `head` (HEAD hiện tại); khác commit thì bỏ qua.
+    pub(crate) fn declared_at(&self, head: Option<&str>) -> Vec<RemovedTest> {
+        match (head, self.removed_tests_commit.as_deref()) {
+            (Some(h), Some(c)) if h == c => parse_removed_tests(self.removed_tests_json.as_deref()),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Có khai báo đã lưu (bất kể commit nào).
+    pub(crate) fn has_stored_declarations(&self) -> bool {
+        !parse_removed_tests(self.removed_tests_json.as_deref()).is_empty()
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -105,7 +192,7 @@ pub struct WorkspaceDiff {
 
 const COLUMNS: &str = "id, team, team_template, name, branch, path, base_branch, base_commit, status, summary, \
      created_by_run, merge_commit, created_at, updated_at, mode, conflict_files, cleanup_pending, \
-     prepared_at, commit_title";
+     prepared_at, commit_title, removed_tests_json, removed_tests_commit";
 
 /// Việc cũ chế độ sửa trực tiếp (`mode = 'direct'`) chỉ còn là lịch sử: `path` của nó là repo của người dùng nên KHÔNG thao tác
 /// nào được phép chạy git hay xoá gì ở đó. Gọi ở đầu mọi hàm vòng đời nhận mã việc.
@@ -509,16 +596,23 @@ impl Engine {
     /// Tool `request_merge`: chỉ nhận khi cổng (gate) qua, tức review áp dụng đúng bản code hiện tại và engine đã chạy test cho đúng
     /// bản code đó mà không có test nào hỏng thêm so với nhánh gốc. Đảm bảo có lần chạy test cho HEAD (chờ lần đang chạy hoặc tự
     /// bắt đầu, tối đa `MAX_WAIT`). `caller_run` là lượt của lead đang gọi: không tính nó là lượt đang chạy.
+    ///
+    /// `removed_tests`: test qua ở nhánh gốc mà việc cố ý xoá/đổi tên (xem `validate_removed_tests`). Chỉ miễn được test BỊ MẤT, và chỉ ở
+    /// đúng HEAD hiện tại; mục khai báo không nằm trong danh sách test bị mất của lần chạy HEAD thì bị từ chối. Thứ tự: kiểm cú pháp →
+    /// đảm bảo lần chạy HEAD → xét cổng với khai báo ứng viên → kiểm khai báo thừa → rồi MỚI ghi tiêu đề, khai báo và trạng thái. Lỗi ở
+    /// bất kỳ bước nào thì việc giữ nguyên, không ghi gì.
     pub(crate) async fn mark_ready(
         self: &Arc<Self>,
         team: &str,
         name: &str,
         summary: &str,
         commit_title: Option<&str>,
+        removed_tests: Option<&Value>,
         caller_run: &str,
     ) -> Result<WorkspaceRow> {
-        // Kiểm tiêu đề TRƯỚC mọi thứ khác: sai thì việc giữ nguyên trạng thái, lead sửa rồi gọi lại.
+        // Kiểm cú pháp TRƯỚC mọi thứ khác: sai thì việc giữ nguyên trạng thái, lead sửa rồi gọi lại.
         let commit_title = commit_title.map(validate_commit_title).transpose()?.flatten();
+        let declared = validate_removed_tests(removed_tests)?;
         let ws = self.workspace_by_name(team, name).await?.with_context(|| format!("không có việc '{name}'"))?;
         ensure_not_legacy_direct(&ws)?;
         if ws.status != "open" && ws.status != "ready" {
@@ -530,32 +624,88 @@ impl Engine {
                 self.test_wait().as_secs()
             );
         }
-        let gate = self.gate(&ws, Some(caller_run)).await?;
-        if !gate.ok {
-            let mut message = format!(
-                "chưa xin merge được việc '{name}', còn thiếu:\n- {}\nLàm đủ các mục trên rồi gọi lại request_merge.",
-                gate.missing.join("\n- ")
-            );
+        let gate = self.gate_with(&ws, Some(caller_run), Declared::Candidate(&declared)).await?;
+        // Khai báo phải khớp một test đang bị mất ở lần chạy HEAD. Chưa biết danh sách đó (chưa có kết quả xong cho HEAD) thì cổng đã chặn.
+        let missing_now: Option<&[String]> = match &gate.test_run {
+            Some(t) if t.current && (t.status == "passed" || t.status == "failed") => Some(&t.missing),
+            None if !gate.test_required => Some(&[]),
+            _ => None,
+        };
+        let unknown: Vec<&str> = missing_now
+            .map(|m| declared.iter().filter(|d| !m.contains(&d.test)).map(|d| d.test.as_str()).collect())
+            .unwrap_or_default();
+        if !gate.ok || !unknown.is_empty() {
+            let mut message = if gate.ok {
+                format!("chưa xin merge được việc '{name}':")
+            } else {
+                format!(
+                    "chưa xin merge được việc '{name}', còn thiếu:\n- {}\nLàm đủ các mục trên rồi gọi lại request_merge.",
+                    gate.missing.join("\n- ")
+                )
+            };
+            if !unknown.is_empty() {
+                message.push_str(&format!(
+                    "\n\n'removed_tests' có {} mục không phải test đang biến mất ở lần chạy test của bản code này (gõ sai mã, hoặc test không biến mất; test mới hỏng thì không khai báo được):",
+                    unknown.len()
+                ));
+                for t in &unknown {
+                    message.push_str(&format!("\n  - {t}"));
+                }
+                message.push_str("\nChỉ khai báo các mã chép đúng từng ký tự từ danh sách test biến mất; bỏ các mục trên rồi gọi lại request_merge.");
+            }
             if let Some(run) = gate.test_run.as_ref().filter(|r| r.blocking()) {
-                message.push_str(&blocking_detail(run));
+                message.push_str(&blocking_detail(run, &declared));
             }
             bail!("{message}");
         }
-        // Lần xin sau không nêu tiêu đề thì giữ tiêu đề đã đặt trước đó.
-        sqlx::query("UPDATE workspaces SET commit_title = COALESCE(?, commit_title) WHERE id = ?")
-            .bind(&commit_title)
-            .bind(&ws.id)
-            .execute(&self.pool)
-            .await?;
-        self.set_status(&ws.id, "ready", Some(summary)).await?;
-        Ok(self.workspace(&ws.id).await?.unwrap_or(ws))
+        // Ghi một lần, chỉ khi mọi bước trên đã qua. Lần xin sau không nêu tiêu đề thì giữ tiêu đề đã đặt trước đó; khai báo thì LUÔN thay
+        // thế (không khai báo = NULL), gắn với HEAD đã được cổng xét.
+        let (json, commit) = if declared.is_empty() {
+            (None, None)
+        } else {
+            (Some(serde_json::to_string(&declared).context("không mã hoá được removed_tests")?), gate.head.clone())
+        };
+        // MỘT câu UPDATE duy nhất cho tiêu đề, khai báo, trạng thái và tóm tắt (cùng cột với `set_status`): hoặc ghi hết hoặc không ghi gì.
+        // Chỉ ghi khi việc vẫn còn mở: việc bị huỷ/merge trong lúc xét cổng thì không được lật lại thành `ready`.
+        let written = sqlx::query(
+            "UPDATE workspaces SET commit_title = COALESCE(?, commit_title), removed_tests_json = ?, removed_tests_commit = ?, \
+             status = 'ready', summary = COALESCE(?, summary), updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+             WHERE id = ? AND status IN ('open', 'ready')",
+        )
+        .bind(&commit_title)
+        .bind(&json)
+        .bind(&commit)
+        .bind(Some(summary))
+        .bind(&ws.id)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        if written == 0 {
+            let now = self.workspace(&ws.id).await?.map_or_else(|| "không còn".to_string(), |w| format!("đã {}", w.status));
+            bail!("việc '{}' {now} trong lúc xét cổng, không xin merge được nữa", ws.name);
+        }
+        let updated = self.workspace(&ws.id).await?;
+        if let Some(w) = &updated {
+            (self.sink)(StudioEvent::Workspace(w.clone()));
+        }
+        Ok(updated.unwrap_or(ws))
     }
 }
 
-/// Chi tiết lần chạy test đang chặn: tối đa `MAX_LISTED` mã test hỏng mới và test bị mất, kèm 2000 ký tự cuối của đầu ra.
-fn blocking_detail(run: &crate::TestRunView) -> String {
+/// Chi tiết lần chạy test đang chặn: tối đa `MAX_LISTED` mã test hỏng mới và test bị mất CHƯA khai báo (`declared` là các khai báo đang xét),
+/// kèm 2000 ký tự cuối của đầu ra.
+fn blocking_detail(run: &crate::TestRunView, declared: &[RemovedTest]) -> String {
     let mut s = String::new();
-    for part in [list_ids("Test mới hỏng", &run.new_failures), list_ids("Test từng qua ở nhánh gốc nay biến mất", &run.missing)].into_iter().flatten() {
+    let undeclared: Vec<String> = run.missing.iter().filter(|m| !declared.iter().any(|d| d.test == **m)).cloned().collect();
+    let (absent, skipped) = crate::gate::split_skipped(run, &undeclared);
+    for part in [
+        list_ids("Test mới hỏng", &run.new_failures),
+        list_ids("Test từng qua ở nhánh gốc nay biến mất mà chưa khai báo", &absent),
+        list_ids("Test từng qua ở nhánh gốc nay bị bỏ qua ở HEAD mà chưa khai báo", &skipped),
+    ]
+    .into_iter()
+    .flatten()
+    {
         s.push_str("\n\n");
         s.push_str(&part);
     }

@@ -59,6 +59,8 @@ pub struct Metrics {
     pub coder_rounds: u32,
     pub review_rejections: u32,
     pub test_failures: u32,
+    /// Số test khai báo xoá/đổi tên lưu ở HEAD cuối của việc (xem `removed_tests_count`).
+    pub removed_tests: u32,
 }
 
 /// Số lượt chạy của các vai viết code.
@@ -167,6 +169,7 @@ pub async fn run(cli: &Cli, a: &AttemptArgs) -> Result<()> {
         coder_rounds: m.coder_rounds,
         review_rejections: m.review_rejections,
         test_failures: m.test_failures,
+        removed_tests: m.removed_tests,
         files_changed: g.files_changed,
         insertions: g.insertions,
         deletions: g.deletions,
@@ -617,6 +620,7 @@ async fn collect_metrics(engine: &Engine, out: &Path, cli: &Cli) -> Result<Metri
     m.unfinished_runs = unfinished as u32;
     m.review_rejections = review_rejections(pool).await?;
     m.test_failures = head_test_failures(pool).await?;
+    m.removed_tests = removed_tests_count(pool).await;
     // Vai viết code theo team của arm (đọc từ thư mục agent/team riêng của lượt thử).
     let team_slug = arms_team(out);
     m.coder_rounds = count_coder_rounds(&m.runs_by_agent, &writer_agents(cli, out, &team_slug).unwrap_or_default());
@@ -639,6 +643,60 @@ where
 {
     let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM test_runs WHERE kind = 'head' AND status = 'failed'").fetch_one(ex).await?;
     Ok(n as u32)
+}
+
+/// Khai báo test bị xoá/đổi tên đã lưu trên việc mới nhất của DB lượt thử.
+struct StoredDeclarations {
+    /// Thư mục worktree của việc.
+    path: String,
+    json: Option<String>,
+    commit: Option<String>,
+}
+
+/// Đọc khai báo của việc mới nhất. `None` khi DB của lượt thử cũ (bảng `workspaces` chưa có hai cột `removed_tests_*`: phát hiện bằng
+/// `pragma_table_info`, giống `label.rs`) hoặc chưa có việc nào.
+async fn stored_declarations(pool: &sqlx::SqlitePool) -> Option<StoredDeclarations> {
+    let has: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pragma_table_info('workspaces') WHERE name IN ('removed_tests_json', 'removed_tests_commit')")
+        .fetch_one(pool)
+        .await
+        .unwrap_or(0);
+    if has != 2 {
+        return None;
+    }
+    let row: Option<(String, Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT path, removed_tests_json, removed_tests_commit FROM workspaces ORDER BY created_at DESC, rowid DESC LIMIT 1")
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten();
+    row.map(|(path, json, commit)| StoredDeclarations { path, json, commit })
+}
+
+/// Số khai báo có hiệu lực ở `head`: chỉ khi chúng được lưu đúng ở HEAD đó (commit mới thì khai báo hết hiệu lực, như ở cổng của engine).
+fn declared_count(d: &StoredDeclarations, head: Option<&str>) -> u32 {
+    match (head, d.commit.as_deref()) {
+        (Some(h), Some(c)) if h == c => d.json.as_deref().and_then(|j| serde_json::from_str::<Vec<serde_json::Value>>(j).ok()).map_or(0, |v| v.len() as u32),
+        _ => 0,
+    }
+}
+
+/// `removed_tests` = số khai báo lưu ở HEAD cuối của việc; 0 khi DB cũ, NULL, hay không xác định được HEAD cuối. HEAD cuối đọc từ
+/// worktree của việc, rơi về commit của lần chạy test HEAD gần nhất khi worktree đã được dọn.
+async fn removed_tests_count(pool: &sqlx::SqlitePool) -> u32 {
+    let Some(d) = stored_declarations(pool).await else { return 0 };
+    if d.json.is_none() {
+        return 0;
+    }
+    let from_worktree = if Path::new(&d.path).is_dir() { git(Path::new(&d.path), &["rev-parse", "HEAD"]).await.ok().map(|s| s.trim().to_string()) } else { None };
+    let head = match from_worktree {
+        Some(h) => Some(h),
+        None => sqlx::query_scalar::<_, String>("SELECT commit_sha FROM test_runs WHERE kind = 'head' ORDER BY started_at DESC, rowid DESC LIMIT 1")
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten(),
+    };
+    declared_count(&d, head.as_deref())
 }
 
 /// Team của project eval, đọc lại từ `projects/<PROJECT_SLUG>.toml` đã ghi.
@@ -785,6 +843,45 @@ mod tests {
         assert_eq!(review_rejections(&mut conn).await.unwrap(), 2);
         // Phán quyết `test` cũ không còn tính vào test_failures.
         assert_eq!(head_test_failures(&mut conn).await.unwrap(), 0);
+    }
+
+    async fn declarations_pool(with_columns: bool) -> sqlx::SqlitePool {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        let cols = if with_columns { ", removed_tests_json TEXT, removed_tests_commit TEXT" } else { "" };
+        sqlx::query(&format!("CREATE TABLE workspaces (id TEXT, path TEXT, created_at TEXT{cols})")).execute(&pool).await.unwrap();
+        pool
+    }
+
+    #[tokio::test]
+    async fn removed_tests_metric_counts_declarations_at_the_final_head() {
+        let pool = declarations_pool(true).await;
+        // Chưa có việc nào: 0.
+        assert_eq!(removed_tests_count(&pool).await, 0);
+        sqlx::query("CREATE TABLE test_runs (kind TEXT, commit_sha TEXT, started_at TEXT)").execute(&pool).await.unwrap();
+        // Worktree đã dọn (đường dẫn không tồn tại): HEAD cuối lấy từ lần chạy test HEAD gần nhất.
+        sqlx::query("INSERT INTO workspaces VALUES ('w', 'D:/khong/ton/tai', '1', '[{\"test\":\"a\",\"reason\":\"r\"},{\"test\":\"b\",\"reason\":\"r\"}]', 'h2')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO test_runs VALUES ('head', 'h1', '1'), ('head', 'h2', '2'), ('baseline', 'h9', '3')").execute(&pool).await.unwrap();
+        assert_eq!(removed_tests_count(&pool).await, 2);
+        // Có commit mới sau khi khai báo: khai báo không còn ở HEAD cuối.
+        sqlx::query("INSERT INTO test_runs VALUES ('head', 'h3', '4')").execute(&pool).await.unwrap();
+        assert_eq!(removed_tests_count(&pool).await, 0);
+        // NULL, JSON hỏng: 0.
+        let d = |json: Option<&str>, commit: Option<&str>| StoredDeclarations { path: String::new(), json: json.map(String::from), commit: commit.map(String::from) };
+        assert_eq!(declared_count(&d(None, Some("h")), Some("h")), 0);
+        assert_eq!(declared_count(&d(Some("không phải json"), Some("h")), Some("h")), 0);
+        assert_eq!(declared_count(&d(Some("[{}]"), Some("h")), None), 0);
+        assert_eq!(declared_count(&d(Some("[{}]"), Some("h")), Some("h")), 1);
+    }
+
+    #[tokio::test]
+    async fn removed_tests_metric_is_zero_on_old_attempt_databases() {
+        let pool = declarations_pool(false).await;
+        sqlx::query("INSERT INTO workspaces VALUES ('w', 'D:/khong/ton/tai', '1')").execute(&pool).await.unwrap();
+        assert!(stored_declarations(&pool).await.is_none());
+        assert_eq!(removed_tests_count(&pool).await, 0);
     }
 
     #[test]

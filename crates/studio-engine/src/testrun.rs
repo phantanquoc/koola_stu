@@ -17,7 +17,7 @@ use studio_core::{ProjectDef, TeamKind};
 use studio_workspace as sw;
 use tokio::sync::watch;
 
-use crate::workspaces::{SETUP_TIMEOUT, ensure_not_legacy_direct};
+use crate::workspaces::{RemovedTest, SETUP_TIMEOUT, ensure_not_legacy_direct};
 use crate::{Engine, WorkspaceRow};
 
 /// Một lần chạy test chạy tối đa bấy nhiêu rồi bị tắt cả cây tiến trình.
@@ -81,6 +81,10 @@ pub(crate) struct TestEntry {
     pub status: TestStatus,
     pub norm: String,
     pub seq: usize,
+    /// Chỉ có ở test của HEAD bị BỎ QUA trong khi test ghép với nó ở baseline đang QUA (xem `compare`): mã thô của test baseline đó. Dùng để
+    /// phân biệt "bị bỏ qua ở HEAD" với "biến mất" trong câu chữ (`TestRunView::skipped_at_head`); không ảnh hưởng so sánh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped_base: Option<String>,
 }
 
 impl PartialEq<TestStatus> for TestEntry {
@@ -501,7 +505,8 @@ fn rel_to_root(file: &str, roots: &[String], rel_dir: &str) -> String {
 /// dòng cũ không so được (hoặc không đọc được) nên `cached_baseline`, `start_head_run` và `latest_test_run` bỏ qua, chạy lại.
 /// 1 = `tests_json` là mã thô → trạng thái; 2 = bản trung gian chưa phát hành (mã đã chuẩn hoá + `#n`, cùng định dạng với 1);
 /// 3 = `tests_json` là mã thô → `{status, norm, seq}` (tên chuẩn hoá và thứ tự báo cáo để ghép hai bước). Định dạng đổi nên PHẢI là 3:
-/// dòng scheme 2 nếu có sẽ đọc ra rỗng và làm mọi test thành "bị mất" một cách im lặng.
+/// đọc dòng cũ bằng định dạng scheme 3 sẽ ra baseline rỗng, và baseline rỗng biến mọi test hỏng ở HEAD thành "test mới hỏng". Vì vậy dòng cũ
+/// không bao giờ được dùng để so hay để qua cổng (chỉ còn để hiển thị lịch sử).
 pub(crate) const TEST_ID_SCHEME: i64 = 3;
 
 fn is_alnum(b: u8) -> bool {
@@ -632,7 +637,7 @@ fn collect(entries: Vec<(String, String, TestStatus)>) -> TestMap {
         let id = format!("{prefix}{name}");
         let norm = format!("{prefix}{}", normalize_test_name(&name));
         let n = seen.entry(id.clone()).and_modify(|n| *n += 1).or_insert(1);
-        map.insert(if *n == 1 { id } else { format!("{id}#{n}") }, TestEntry { status, norm, seq });
+        map.insert(if *n == 1 { id } else { format!("{id}#{n}") }, TestEntry { status, norm, seq, skipped_base: None });
     }
     map
 }
@@ -754,7 +759,7 @@ fn walk_junit(
 // So sánh với baseline
 // ---------------------------------------------------------------------------------------------------------------------
 
-/// Lý do chặn khi lần chạy HEAD bị chặn CHỈ vì mã thoát (không có test mới hỏng hay bị mất). Ghi vào `test_runs.block_reason`
+/// Lý do chặn khi lần chạy HEAD bị chặn vì mã thoát (không có test mới hỏng). Ghi vào `test_runs.block_reason`
 /// (`as_str`) để cổng, `request_merge` và giao diện cùng một câu (`block_message`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BlockReason {
@@ -762,11 +767,12 @@ pub(crate) enum BlockReason {
     UnrecognizedBaselineFailing,
     /// Không so được từng test, baseline sạch (thoát 0), HEAD thoát khác 0: code làm hỏng lệnh test.
     UnrecognizedBaselineClean,
-    /// Baseline đọc được từng test nhưng HEAD thì không (script/cấu hình/runner bị đổi làm báo cáo mất), HEAD thoát khác 0: do thay đổi của việc.
+    /// Baseline đọc được từng test nhưng HEAD thì không (script/cấu hình/runner bị đổi làm báo cáo mất), bất kể mã thoát: do thay đổi của việc.
     HeadReportLost,
     /// Không có baseline dùng được (chạy lỗi) và HEAD thoát khác 0.
     NoBaseline,
-    /// So được từng test, không test nào mới hỏng/bị mất, nhưng HEAD thoát khác 0 còn baseline thoát 0: lỗi ngoài từng test.
+    /// So được từng test, không test nào mới hỏng, nhưng HEAD thoát khác 0 còn baseline thoát 0: lỗi ngoài từng test. Ghi cả khi đồng thời
+    /// có test bị mất (khi đó khai báo `removed_tests` không được miễn: xem `waive_missing`).
     OutsideTests,
 }
 
@@ -786,28 +792,50 @@ impl BlockReason {
     }
 }
 
+/// Cụm "N test đang qua ở nhánh gốc nay ..." cho test bị mất. Test BỊ BỎ QUA ở HEAD (vẫn còn trong báo cáo, trạng thái skip) khác test
+/// biến mất hẳn: cách xử lý khác nhau (xem `gate::SKIPPED_HELP`), nên câu chữ phải nói đúng cái nào. `skipped` là số test bị bỏ qua trong `missing`.
+pub(crate) fn missing_phrase(missing: usize, skipped: usize) -> String {
+    let skipped = skipped.min(missing);
+    if skipped == 0 {
+        format!("{missing} test đang qua ở nhánh gốc nay biến mất")
+    } else if skipped == missing {
+        format!("{missing} test đang qua ở nhánh gốc nay bị bỏ qua (skip/xit/todo) ở HEAD")
+    } else {
+        format!("{missing} test đang qua ở nhánh gốc nay biến mất hoặc bị bỏ qua ({skipped} test bị bỏ qua ở HEAD)")
+    }
+}
+
 /// Câu giải thích một lần chạy HEAD bị chặn (dùng chung cho cổng, `request_merge` và giao diện). Có test mới hỏng/bị mất thì nêu số đó;
 /// chỉ bị chặn vì mã thoát thì nêu đúng lý do và việc cần làm. Dòng cũ (trước khi có `block_reason`) không có lý do mà cũng không có
 /// test hỏng nào thì nói thẳng là chỉ biết mã thoát.
-pub fn block_message(reason: Option<&str>, exit_code: Option<i64>, new_failures: usize, missing: usize) -> String {
+///
+/// `skipped`: trong `missing`, số test vẫn còn nhưng bị bỏ qua ở HEAD (xem `missing_phrase`).
+pub fn block_message(reason: Option<&str>, exit_code: Option<i64>, new_failures: usize, missing: usize, skipped: usize) -> String {
     let exit = exit_code.map_or_else(|| "không có mã thoát (bị dừng)".to_string(), |c| format!("mã thoát {c}"));
+    let gone = missing_phrase(missing, skipped);
     match reason.and_then(BlockReason::parse) {
+        // Vừa có test bị mất vừa có lỗi mã thoát ngoài từng test: nêu cả hai, và nói rõ khai báo chỉ giải quyết được phần test bị mất.
+        Some(BlockReason::OutsideTests) if new_failures == 0 && missing > 0 => format!(
+            "test HỎNG: {gone}, VÀ lệnh test thoát {exit} trong khi nhánh gốc thoát 0: lỗi nằm ngoài từng test \
+             (ví dụ typecheck, ngưỡng coverage, file test không nạp được). Khai báo `removed_tests` không miễn được lỗi mã thoát: sửa lỗi này \
+             (xem đầu ra test), rồi mới xử lý test bị mất"
+        ),
         _ if new_failures > 0 || missing > 0 => {
-            format!("test HỎNG: {new_failures} test mới hỏng, {missing} test đang qua ở nhánh gốc nay biến mất")
+            format!("test HỎNG: {new_failures} test mới hỏng, {gone}")
         }
         Some(BlockReason::UnrecognizedBaselineFailing) => format!(
-            "test HỎNG: engine không so được từng test (lệnh test chưa được nhận ra là jest/vitest/node --test, hoặc báo cáo không đọc được) \
-             nên chỉ dựa vào mã thoát: lệnh test ở bản code này thoát {exit} và nhánh gốc cũng thoát khác 0, không phân biệt được lỗi có sẵn \
-             với lỗi mới. Không sửa được bằng code của việc: người dùng cần sửa `test_command` của project để engine nhận ra jest/vitest/node --test, \
-             hoặc sửa các test đang hỏng sẵn ở nhánh gốc"
+            "test HỎNG: lần chạy test ở nhánh gốc không đọc được từng test (lệnh test chưa được nhận ra là jest/vitest/node --test, \
+             hoặc báo cáo không đọc được) nên chỉ dựa vào mã thoát: lệnh test ở bản code này thoát {exit} và lần chạy ở nhánh gốc cũng thoát khác 0, \
+             không phân biệt được lỗi có sẵn với lỗi mới. Không sửa được bằng code của việc: người dùng cần làm cho lần chạy ở nhánh gốc đọc được \
+             từng test (`test_command` mà engine nhận ra là jest/vitest/node --test) hoặc sửa các test đang hỏng sẵn ở nhánh gốc"
         ),
         Some(BlockReason::UnrecognizedBaselineClean) => format!(
-            "test HỎNG: engine không so được từng test (lệnh test chưa được nhận ra là jest/vitest/node --test, hoặc báo cáo không đọc được); \
+            "test HỎNG: lần chạy test ở nhánh gốc không đọc được từng test (lệnh test chưa được nhận ra là jest/vitest/node --test, hoặc báo cáo không đọc được); \
              nhánh gốc chạy sạch (thoát 0) nhưng lệnh test ở bản code này thoát {exit}: code của việc đã làm hỏng lệnh test, xem đầu ra test"
         ),
         Some(BlockReason::HeadReportLost) => format!(
             "test HỎNG: ở nhánh gốc engine đọc được kết quả từng test nhưng ở bản code này thì không (lệnh test thoát {exit} và không có báo cáo \
-             đọc được): thay đổi của việc đã làm hỏng lệnh hoặc báo cáo test (ví dụ script `test` trong package.json, cấu hình jest/vitest, hay runner). \
+             đọc được; thoát 0 mà không có báo cáo từng test thì không chứng minh được gì): thay đổi của việc đã làm hỏng lệnh hoặc báo cáo test (ví dụ script `test` trong package.json, cấu hình jest/vitest, hay runner). \
              Khôi phục để lệnh test chạy lại như ở nhánh gốc; xem đầu ra test. Không cần người dùng sửa `test_command`"
         ),
         Some(BlockReason::NoBaseline) => format!(
@@ -831,7 +859,9 @@ pub(crate) struct Comparison {
     pub new_failures: Vec<String>,
     /// Test QUA ở baseline mà HEAD không còn.
     pub missing: Vec<String>,
-    /// Chỉ có khi bị chặn vì mã thoát mà không có test mới hỏng hay bị mất.
+    /// Trong `missing`: test vẫn còn ở HEAD nhưng bị bỏ qua, dạng `(mã thô ở HEAD, mã thô ở baseline)`.
+    pub skipped: Vec<(String, String)>,
+    /// Chỉ có khi bị chặn vì mã thoát (không có test mới hỏng); có thể đi kèm test bị mất.
     pub reason: Option<BlockReason>,
 }
 
@@ -869,11 +899,14 @@ fn pair_tests<'a>(base: &'a TestMap, head: &'a TestMap) -> HashMap<&'a str, &'a 
 /// So lần chạy HEAD với baseline. `baseline = None` (không có hoặc lỗi): HEAD phải thoát 0.
 pub(crate) fn compare(baseline: Option<&Outcome>, head: &Outcome) -> Comparison {
     let head_ok = head.exit_code == Some(0);
+    // Baseline đọc được từng test mà HEAD thì không: chính thay đổi của việc làm mất báo cáo (ví dụ đổi script thành `jest || true`
+    // hay `echo ok`). HEAD thoát 0 mà không có báo cáo từng test thì không chứng minh được gì, nên LUÔN chặn, bất kể mã thoát.
+    if baseline.is_some_and(|b| b.format != Format::ExitCode) && head.format == Format::ExitCode {
+        return Comparison { blocking: true, reason: Some(BlockReason::HeadReportLost), ..Default::default() };
+    }
     let Some(base) = baseline.filter(|b| b.format != Format::ExitCode && head.format != Format::ExitCode) else {
         let reason = (!head_ok).then(|| match baseline {
             None => BlockReason::NoBaseline,
-            // Baseline đọc được từng test mà HEAD thì không: chính thay đổi của việc làm hỏng lệnh/báo cáo test.
-            Some(b) if b.format != Format::ExitCode => BlockReason::HeadReportLost,
             Some(b) if b.exit_code == Some(0) => BlockReason::UnrecognizedBaselineClean,
             Some(_) => BlockReason::UnrecognizedBaselineFailing,
         });
@@ -887,13 +920,27 @@ pub(crate) fn compare(baseline: Option<&Outcome>, head: &Outcome) -> Comparison 
         .filter(|(id, e)| e.status == TestStatus::Failed && pairs.get(id.as_str()).and_then(|b| base.tests.get(*b)).map(|b| b.status) != Some(TestStatus::Failed))
         .map(|(id, _)| id.clone())
         .collect();
-    let paired_base: HashSet<&str> = pairs.values().copied().collect();
-    let missing: Vec<String> =
-        base.tests.iter().filter(|(id, e)| e.status == TestStatus::Passed && !paired_base.contains(id.as_str())).map(|(id, _)| id.clone()).collect();
-    // Mã thoát khác 0 mà không có test mới hỏng hay thiếu: chỉ chấp nhận khi baseline cũng không thoát 0 (lỗi có sẵn từ trước).
-    let exit_blocks = !head_ok && new_failures.is_empty() && missing.is_empty() && base.exit_code == Some(0);
+    // Test QUA ở baseline mà HEAD không còn, HOẶC còn nhưng bị bỏ qua (it.skip, xit, test.todo...): bỏ qua một test đang qua là cách che
+    // test không trung thực nhất, nên tính như bị mất (chặn trừ khi khai báo kèm lý do). Test đã bỏ qua sẵn ở baseline thì không bao giờ chặn.
+    let head_of: HashMap<&str, &str> = pairs.iter().map(|(h, b)| (*b, *h)).collect();
+    let mut missing: Vec<String> = Vec::new();
+    let mut skipped: Vec<(String, String)> = Vec::new();
+    for (id, _) in base.tests.iter().filter(|(_, e)| e.status == TestStatus::Passed) {
+        match head_of.get(id.as_str()) {
+            None => missing.push(id.clone()),
+            Some(h) if head.tests.get(*h).is_some_and(|he| he.status == TestStatus::Skipped) => {
+                missing.push(id.clone());
+                skipped.push((h.to_string(), id.clone()));
+            }
+            Some(_) => {}
+        }
+    }
+    // Mã thoát khác 0 mà không có test mới hỏng: chỉ chấp nhận khi baseline cũng không thoát 0 (lỗi có sẵn từ trước). Điều kiện này
+    // ĐỘC LẬP với test bị mất: lệnh test thoát khác 0 vì lý do ngoài từng test (coverage, typecheck...) thì phải ghi lý do ngay cả khi
+    // đồng thời có test bị mất, nếu không khai báo test bị mất sẽ che mất lỗi mã thoát.
+    let exit_blocks = !head_ok && new_failures.is_empty() && base.exit_code == Some(0);
     let reason = exit_blocks.then_some(BlockReason::OutsideTests);
-    Comparison { blocking: !new_failures.is_empty() || !missing.is_empty() || exit_blocks, new_failures, missing, reason }
+    Comparison { blocking: !new_failures.is_empty() || !missing.is_empty() || exit_blocks, new_failures, missing, skipped, reason }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -922,8 +969,11 @@ pub(crate) struct TestState {
     limit: Mutex<Duration>,
     /// Các việc đang được CHUẨN BỊ (chép file, setup, baseline) mà không giữ khoá project suốt thời gian đó (xem `PreparingGuard`).
     preparing: Arc<Mutex<HashSet<String>>>,
-    /// Số lần chạy test nền đang chờ được đăng ký (xem `spawn_head_trigger`).
+    /// Số lần chạy test nền đang chờ được đăng ký (xem `spawn_head_trigger`), kể cả lượt quét lúc khởi động: test dùng để chờ hết.
     triggers: Arc<AtomicUsize>,
+    /// Như `triggers` nhưng theo từng việc (chỉ lượt đăng ký cho đúng việc đó, không tính lượt quét): `head_rerun_pending` dựa vào đây để
+    /// không báo "đang chạy lại" cho việc không có gì sắp chạy.
+    pending: Arc<Mutex<HashMap<String, usize>>>,
 }
 
 impl Default for TestState {
@@ -936,6 +986,7 @@ impl Default for TestState {
             limit: Mutex::new(TEST_TIMEOUT),
             preparing: Arc::new(Mutex::new(HashSet::new())),
             triggers: Arc::new(AtomicUsize::new(0)),
+            pending: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 }
@@ -995,12 +1046,42 @@ impl Drop for JobGuard {
     }
 }
 
-/// Giảm bộ đếm khi lần đăng ký chạy test nền (spawn) kết thúc.
-struct TriggerGuard(Arc<AtomicUsize>);
+impl TestState {
+    /// Còn lượt đăng ký chạy test (`spawn_head_trigger`) cho đúng việc này chưa xong.
+    fn trigger_pending(&self, workspace_id: &str) -> bool {
+        self.pending.lock().unwrap().get(workspace_id).is_some_and(|n| *n > 0)
+    }
+}
+
+/// Giữ một lượt đăng ký chạy test nền: tăng bộ đếm chung (và bộ đếm của việc, nếu có) lúc tạo, giảm lại khi bị huỷ (kể cả khi việc nền chết).
+struct TriggerGuard {
+    total: Arc<AtomicUsize>,
+    workspace: Option<(Arc<Mutex<HashMap<String, usize>>>, String)>,
+}
+
+impl TriggerGuard {
+    fn new(state: &TestState, workspace_id: Option<&str>) -> Self {
+        state.triggers.fetch_add(1, Ordering::SeqCst);
+        let workspace = workspace_id.map(|id| {
+            *state.pending.lock().unwrap().entry(id.to_string()).or_insert(0) += 1;
+            (state.pending.clone(), id.to_string())
+        });
+        Self { total: state.triggers.clone(), workspace }
+    }
+}
 
 impl Drop for TriggerGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        if let Some((pending, id)) = &self.workspace {
+            let mut map = pending.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(n) = map.get_mut(id) {
+                *n -= 1;
+                if *n == 0 {
+                    map.remove(id);
+                }
+            }
+        }
+        self.total.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -1039,6 +1120,10 @@ pub struct TestRunView {
     pub current: bool,
     pub new_failures: Vec<String>,
     pub missing: Vec<String>,
+    /// Trong `missing`: test vẫn còn ở HEAD nhưng bị BỎ QUA (skip/xit/todo hoặc điều kiện lúc chạy như `skipIf`), khác với test biến mất hẳn.
+    /// Cùng danh sách `missing` (khai báo, cổng, so khớp đều theo `missing`); chỉ để câu chữ nói đúng cách xử lý. Không có cột riêng: suy ra từ
+    /// `TestEntry::skipped_base` của `tests_json`.
+    pub skipped_at_head: Vec<String>,
     pub report_format: Option<String>,
     /// Lý do bị chặn chỉ vì mã thoát (xem `BlockReason::as_str`); `None` nếu không thuộc loại này.
     pub block_reason: Option<String>,
@@ -1047,6 +1132,12 @@ pub struct TestRunView {
     pub output_tail: Option<String>,
     pub started_at: String,
     pub finished_at: Option<String>,
+    /// Chỉ có kết quả theo cách đặt mã test CŨ cho đúng HEAD hiện tại (xem `TEST_ID_SCHEME`): không dùng để qua cổng.
+    /// Dòng này chỉ để hiển thị; `current` luôn `false`.
+    pub stale_scheme: bool,
+    /// Chỉ có nghĩa khi `stale_scheme`: lúc đọc, lần chạy lại cho HEAD đang chạy hoặc sắp được đặt lịch (`head_rerun_pending`). `false` thì
+    /// kết quả cũ đó đang chờ ai đó chạy lại (`request_merge` hoặc lượt làm tiếp), không có gì đang chạy.
+    pub rerunning: bool,
 }
 
 impl TestRunView {
@@ -1054,6 +1145,36 @@ impl TestRunView {
     pub(crate) fn blocking(&self) -> bool {
         self.current && (self.status == "failed" || self.status == "error")
     }
+}
+
+/// Kết quả xét khai báo test bị xoá/đổi tên (`removed_tests`) với một lần chạy HEAD.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Waiver {
+    /// Lần chạy chỉ bị chặn vì test bị mất, và mọi test bị mất đều đã khai báo: không còn chặn.
+    pub waived: bool,
+    /// Test bị mất mà chưa khai báo (theo mã thô, đúng thứ tự trong lần chạy).
+    pub undeclared: Vec<String>,
+}
+
+/// Hàm thuần: khai báo chỉ miễn cho TEST BỊ MẤT. Test mới hỏng, mọi `block_reason` (mã thoát, mất báo cáo...) và lần chạy `error` không bao giờ
+/// được miễn. So khớp bằng đúng chuỗi mã thô. Tính cả điều kiện "đúng HEAD" (`current`); việc khai báo có cùng HEAD hay không do người gọi quyết định
+/// khi chọn tập `declared`.
+pub(crate) fn waive_missing(run: &TestRunView, declared: &[RemovedTest]) -> Waiver {
+    let undeclared: Vec<String> = run.missing.iter().filter(|m| !declared.iter().any(|d| d.test == **m)).cloned().collect();
+    let only_missing = run.current && run.status == "failed" && run.new_failures.is_empty() && run.block_reason.is_none() && !run.missing.is_empty();
+    Waiver { waived: only_missing && undeclared.is_empty(), undeclared }
+}
+
+/// Trong `missing` (mã thô của test baseline bị mất), các test vẫn còn ở HEAD nhưng bị BỎ QUA, theo thứ tự của `missing`. Suy ra từ
+/// `TestEntry::skipped_base` trong `tests_json` của lần chạy HEAD; JSON NULL/hỏng (kể cả dòng cũ chưa có trường này) thì coi như không có.
+/// Công khai để bản tóm tắt của bộ đánh giá (`studio eval label`) nói đúng "bị bỏ qua" hay "biến mất" như cổng.
+pub fn skipped_in_missing(tests_json: Option<&str>, missing: &[String]) -> Vec<String> {
+    if missing.is_empty() {
+        return Vec::new();
+    }
+    let tests: TestMap = tests_json.and_then(|j| serde_json::from_str(j).ok()).unwrap_or_default();
+    let skipped: HashSet<&str> = tests.values().filter(|e| e.status == TestStatus::Skipped).filter_map(|e| e.skipped_base.as_deref()).collect();
+    missing.iter().filter(|m| skipped.contains(m.as_str())).cloned().collect()
 }
 
 #[derive(sqlx::FromRow)]
@@ -1082,13 +1203,18 @@ fn ids(json: &Option<String>) -> Vec<String> {
 impl TestRunRow {
     fn view(self, head: Option<&str>) -> TestRunView {
         let (new_failures, missing) = (ids(&self.new_failures_json), ids(&self.missing_json));
-        let block_text = (self.status == "failed").then(|| block_message(self.block_reason.as_deref(), self.exit_code, new_failures.len(), missing.len()));
+        let skipped_at_head = skipped_in_missing(self.tests_json.as_deref(), &missing);
+        let block_text = (self.status == "failed")
+            .then(|| block_message(self.block_reason.as_deref(), self.exit_code, new_failures.len(), missing.len(), skipped_at_head.len()));
         TestRunView {
             current: head == Some(self.commit_sha.as_str()),
             new_failures,
             missing,
+            skipped_at_head,
             block_reason: self.block_reason,
             block_text,
+            stale_scheme: false,
+            rerunning: false,
             id: self.id,
             status: self.status,
             commit_sha: self.commit_sha,
@@ -1179,10 +1305,16 @@ impl Engine {
         }
     }
 
-    /// Có việc nền chạy test đang đăng ký cho workspace (test dùng).
-    #[cfg(test)]
+    /// Có việc nền chạy test đang đăng ký cho workspace.
     pub(crate) fn has_test_job(&self, workspace_id: &str) -> bool {
         self.tests.jobs.lock().unwrap().contains_key(workspace_id)
+    }
+
+    /// Có lần chạy test HEAD của ĐÚNG việc này đang chạy hoặc sắp được đặt lịch: việc nền đã đăng ký, hoặc còn lượt đăng ký
+    /// (`spawn_head_trigger`) cho việc này chưa xong. Lượt quét lúc khởi động và lượt đăng ký của việc khác không tính. Lượt đăng ký xong mà
+    /// không chạy (việc chưa sẵn sàng) thì câu chữ đổi thành "cần chạy lại" (lượt quét phát sự kiện việc để giao diện đọc lại).
+    pub(crate) fn head_rerun_pending(&self, workspace_id: &str) -> bool {
+        self.has_test_job(workspace_id) || self.tests.trigger_pending(workspace_id)
     }
 
     /// Khi mở app: gỡ các worktree tạm của baseline (`<work_dir>/.tb/<mã>`) còn đăng ký trong repo của project do app đóng giữa chừng,
@@ -1256,7 +1388,16 @@ impl Engine {
         comparison: Option<&Comparison>,
         tail: &str,
     ) -> Result<()> {
-        let tests = outcome.map(|o| serde_json::to_string(&o.tests).unwrap_or_else(|_| "{}".into()));
+        let tests = outcome.map(|o| {
+            // Test của HEAD bị bỏ qua thay cho test đang qua ở baseline ghi mã thô của test baseline đó (phân biệt "bị bỏ qua" với "biến mất").
+            let mut tests = o.tests.clone();
+            for (head_id, base_id) in comparison.map(|c| c.skipped.as_slice()).unwrap_or_default() {
+                if let Some(e) = tests.get_mut(head_id) {
+                    e.skipped_base = Some(base_id.clone());
+                }
+            }
+            serde_json::to_string(&tests).unwrap_or_else(|_| "{}".into())
+        });
         sqlx::query(
             "UPDATE test_runs SET status = ?, exit_code = ?, report_format = ?, tests_json = ?, new_failures_json = ?, missing_json = ?, \
              block_reason = ?, output_tail = ?, finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?",
@@ -1276,7 +1417,11 @@ impl Engine {
     }
 
     /// Lần chạy test gần nhất của việc ở dạng `head`, ưu tiên lần áp dụng đúng `head` và lần không bị huỷ. Chỉ tính dòng ghi theo cách đặt
-    /// mã hiện tại (`TEST_ID_SCHEME`): dòng cũ coi như chưa có kết quả, nên cổng và merge buộc phải có lần chạy HEAD mới.
+    /// mã hiện tại (`TEST_ID_SCHEME`): dòng cũ không bao giờ được dùng để qua cổng, nên cổng và merge buộc phải có lần chạy HEAD mới.
+    ///
+    /// Dòng cũ chỉ còn để HIỂN THỊ: (1) việc còn mở mà chỉ có dòng cũ cho đúng HEAD thì trả về dòng đó với `stale_scheme = true` và
+    /// `current = false` (`rerunning` cho biết có lần chạy lại đang chạy/đã đặt lịch không); (2) `head = None` (việc đã merge/huỷ, không còn cổng) mà không có
+    /// dòng mới nào thì trả dòng cũ gần nhất làm lịch sử.
     pub(crate) async fn latest_test_run(&self, workspace_id: &str, head: Option<&str>) -> Result<Option<TestRunView>> {
         let row: Option<TestRunRow> = sqlx::query_as(&format!(
             "SELECT {RUN_COLUMNS} FROM test_runs WHERE workspace_id = ?1 AND kind = 'head' AND id_scheme = ?3 \
@@ -1287,7 +1432,91 @@ impl Engine {
         .bind(TEST_ID_SCHEME)
         .fetch_optional(&self.pool)
         .await?;
+        if row.as_ref().is_some_and(|r| head == Some(r.commit_sha.as_str())) {
+            return Ok(row.map(|r| r.view(head)));
+        }
+        // Không có dòng theo cách đặt mã hiện tại cho đúng HEAD: xem còn dòng cũ để hiển thị không.
+        let older: Option<TestRunRow> = if head.is_some() || row.is_none() {
+            sqlx::query_as(&format!(
+                "SELECT {RUN_COLUMNS} FROM test_runs WHERE workspace_id = ?1 AND kind = 'head' AND id_scheme <> ?3 \
+                 AND status IN ('passed', 'failed') AND (?2 IS NULL OR commit_sha = ?2) \
+                 ORDER BY started_at DESC, rowid DESC LIMIT 1"
+            ))
+            .bind(workspace_id)
+            .bind(head)
+            .bind(TEST_ID_SCHEME)
+            .fetch_optional(&self.pool)
+            .await?
+        } else {
+            None
+        };
+        if let Some(old) = older {
+            let mut view = old.view(head);
+            view.current = false;
+            view.stale_scheme = head.is_some();
+            view.rerunning = view.stale_scheme && self.head_rerun_pending(workspace_id);
+            return Ok(Some(view));
+        }
         Ok(row.map(|r| r.view(head)))
+    }
+
+    /// Các việc cần chạy lại test sau khi đổi cách đặt mã (`TEST_ID_SCHEME`): việc code còn `open`/`ready`, worktree còn, và dòng test HEAD
+    /// gần nhất của đúng HEAD hiện tại chỉ có theo cách đặt mã cũ (không có dòng theo cách hiện tại cho HEAD đó). Việc đã merge/huỷ không tính.
+    async fn workspaces_with_stale_head_rows(&self) -> Result<Vec<String>> {
+        // Truy vấn riêng, không dùng `list_workspaces` (giới hạn 100 việc mới nhất): việc mở lâu cũng phải được quét.
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT id, path FROM workspaces WHERE status IN ('open', 'ready') AND mode <> 'direct' ORDER BY created_at")
+                .fetch_all(&self.pool)
+                .await?;
+        let mut out = Vec::new();
+        for (id, path) in rows.into_iter().filter(|(_, p)| Path::new(p).exists()) {
+            let Ok(head) = sw::head_sha(Path::new(&path)).await else { continue };
+            let (older, current): (i64, i64) = sqlx::query_as(
+                "SELECT COALESCE(SUM(id_scheme <> ?3), 0), COALESCE(SUM(id_scheme = ?3), 0) FROM test_runs \
+                 WHERE workspace_id = ?1 AND kind = 'head' AND commit_sha = ?2 AND status IN ('passed', 'failed')",
+            )
+            .bind(&id)
+            .bind(&head)
+            .bind(TEST_ID_SCHEME)
+            .fetch_one(&self.pool)
+            .await?;
+            if older > 0 && current == 0 {
+                out.push(id);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Lúc khởi động engine: đặt lịch chạy lại test ở nền cho các việc còn `open`/`ready` chỉ có kết quả theo cách đặt mã cũ cho HEAD
+    /// (xem `workspaces_with_stale_head_rows`). Đi qua `spawn_head_trigger` → `start_head_run` nên khoá project, kiểm điều kiện và
+    /// loại trùng việc nền vẫn áp dụng. Không chờ. Trả về số việc đã đặt lịch.
+    async fn rerun_stale_head_tests(self: &Arc<Self>) -> usize {
+        let ids = match self.workspaces_with_stale_head_rows().await {
+            Ok(ids) => ids,
+            Err(e) => {
+                tracing::warn!("không xác định được việc cần chạy lại test sau khi đổi cách đặt mã: {e:#}");
+                return 0;
+            }
+        };
+        for id in &ids {
+            self.spawn_trigger(id, true);
+        }
+        ids.len()
+    }
+
+    /// Chỉ nơi sống lâu gọi (xem `Engine::resume_stale_head_tests`, KHÔNG gọi từ `Engine::open`): quét và đặt lịch chạy lại ở nền, KHÔNG chờ
+    /// (khởi động không bị chậm vì git/DB của từng việc). Gọi được từ luồng bất kỳ, kể cả ngoài runtime: spawn qua `self.runtime`.
+    /// Bộ đếm `triggers` được giữ suốt lượt quét nên `settle_tests` (test) chờ được cả phần quét.
+    pub(crate) fn spawn_stale_head_rerun(self: &Arc<Self>) {
+        let guard = TriggerGuard::new(&self.tests, None);
+        let engine = self.clone();
+        self.runtime.spawn(async move {
+            let _guard = guard;
+            match engine.rerun_stale_head_tests().await {
+                0 => {}
+                n => tracing::info!("{n} việc có kết quả test theo cách đặt mã cũ: đã đặt lịch chạy lại ở nền"),
+            }
+        });
     }
 
     // ---- chạy một lệnh ----------------------------------------------------------------------------------------------
@@ -1690,12 +1919,22 @@ impl Engine {
     /// đột, đã commit hết, chưa có kết quả cho HEAD) nên gọi thừa không hại. Cổng xác nhận kết quả theo commit nên trong lúc chưa đăng ký
     /// xong cổng chỉ thấy "chưa có kết quả test", không bao giờ thấy kết quả cũ của commit khác.
     pub(crate) fn spawn_head_trigger(self: &Arc<Self>, workspace_id: &str) {
-        self.tests.triggers.fetch_add(1, Ordering::SeqCst);
-        let guard = TriggerGuard(self.tests.triggers.clone());
+        self.spawn_trigger(workspace_id, false);
+    }
+
+    /// `spawn_head_trigger`; `notify_if_idle`: lượt đăng ký xong mà KHÔNG bắt đầu chạy thì phát sự kiện việc (sau khi gỡ bộ đếm), để giao
+    /// diện đang hiện "đang chạy lại" (lượt quét lúc khởi động) đọc lại và đổi sang "cần chạy lại". Bắt đầu chạy thì việc nền tự phát sự kiện.
+    fn spawn_trigger(self: &Arc<Self>, workspace_id: &str, notify_if_idle: bool) {
+        let guard = TriggerGuard::new(&self.tests, Some(workspace_id));
         let (engine, ws_id) = (self.clone(), workspace_id.to_string());
-        tokio::spawn(async move {
-            let _guard = guard;
-            engine.trigger_head_run(&ws_id).await;
+        self.runtime.spawn(async move {
+            let started = {
+                let _guard = guard;
+                engine.trigger_head_run(&ws_id).await
+            };
+            if notify_if_idle && !started {
+                engine.emit_workspace(&ws_id).await;
+            }
         });
     }
 
@@ -1816,9 +2055,15 @@ impl Engine {
     }
 
     /// Chạy nền sau khi một lượt có quyền sửa kết thúc (hoặc sau khi cập nhật từ nhánh gốc): lỗi chỉ được ghi log.
-    pub(crate) async fn trigger_head_run(self: &Arc<Self>, workspace_id: &str) {
-        if let Err(e) = self.start_head_run(workspace_id).await {
-            tracing::warn!(workspace = %workspace_id, "không bắt đầu được test của việc: {e:#}");
+    /// Trả về `true` khi một lần chạy đã được đăng ký và đang chạy.
+    pub(crate) async fn trigger_head_run(self: &Arc<Self>, workspace_id: &str) -> bool {
+        match self.start_head_run(workspace_id).await {
+            Ok(HeadStart::Running(_)) => true,
+            Ok(_) => false,
+            Err(e) => {
+                tracing::warn!(workspace = %workspace_id, "không bắt đầu được test của việc: {e:#}");
+                false
+            }
         }
     }
 }
@@ -2106,7 +2351,7 @@ mod tests {
     }
 
     fn outcome(exit: i32, format: Format, tests: &[(&str, TestStatus)]) -> Outcome {
-        Outcome { exit_code: Some(exit), format, tests: tests.iter().enumerate().map(|(seq, (k, v))| (k.to_string(), TestEntry { status: *v, norm: k.to_string(), seq })).collect() }
+        Outcome { exit_code: Some(exit), format, tests: tests.iter().enumerate().map(|(seq, (k, v))| (k.to_string(), TestEntry { status: *v, norm: k.to_string(), seq, skipped_base: None })).collect() }
     }
 
     use TestStatus::{Failed as F, Passed as P, Skipped as S};
@@ -2362,23 +2607,163 @@ mod tests {
         assert!(new_fail.blocking && new_fail.reason.is_none() && new_fail.new_failures == ["a"]);
 
         // Câu chữ.
-        let a = block_message(Some("unrecognized_baseline_failing"), Some(2), 0, 0);
+        let a = block_message(Some("unrecognized_baseline_failing"), Some(2), 0, 0, 0);
         assert!(a.contains("mã thoát 2") && a.contains("`test_command`") && a.contains("jest/vitest/node --test") && a.contains("đang hỏng sẵn"), "{a}");
         assert!(!a.contains("0 test mới hỏng"), "{a}");
-        let b = block_message(Some("unrecognized_baseline_clean"), Some(3), 0, 0);
+        let b = block_message(Some("unrecognized_baseline_clean"), Some(3), 0, 0, 0);
         assert!(b.contains("mã thoát 3") && b.contains("nhánh gốc chạy sạch") && b.contains("làm hỏng lệnh test"), "{b}");
-        let l = block_message(Some("head_report_lost"), Some(1), 0, 0);
+        let l = block_message(Some("head_report_lost"), Some(1), 0, 0, 0);
         assert!(l.contains("mã thoát 1") && l.contains("thay đổi của việc") && l.contains("package.json") && l.contains("Không cần người dùng sửa `test_command`"), "{l}");
-        let c = block_message(Some("outside_tests"), Some(1), 0, 0);
+        let c = block_message(Some("outside_tests"), Some(1), 0, 0, 0);
         assert!(c.contains("ngoài từng test") && c.contains("typecheck") && c.contains("coverage"), "{c}");
-        assert!(block_message(Some("no_baseline"), Some(1), 0, 0).contains("baseline"));
+        assert!(block_message(Some("no_baseline"), Some(1), 0, 0, 0).contains("baseline"));
         // Có test mới hỏng/mất: giữ câu cũ. Dòng cũ không lý do mà không có test nào: nói thẳng là chỉ có mã thoát.
-        assert_eq!(block_message(None, Some(1), 2, 1), "test HỎNG: 2 test mới hỏng, 1 test đang qua ở nhánh gốc nay biến mất");
-        assert!(block_message(None, Some(1), 0, 0).contains("không rõ lý do"));
-        assert!(block_message(Some("outside_tests"), None, 0, 0).contains("không có mã thoát"));
+        assert_eq!(block_message(None, Some(1), 2, 1, 0), "test HỎNG: 2 test mới hỏng, 1 test đang qua ở nhánh gốc nay biến mất");
+        assert!(block_message(None, Some(1), 0, 0, 0).contains("không rõ lý do"));
+        assert!(block_message(Some("outside_tests"), None, 0, 0, 0).contains("không có mã thoát"));
         for r in [BlockReason::UnrecognizedBaselineFailing, BlockReason::UnrecognizedBaselineClean, BlockReason::HeadReportLost, BlockReason::NoBaseline, BlockReason::OutsideTests] {
             assert_eq!(BlockReason::parse(r.as_str()), Some(r));
         }
+    }
+
+    /// W1: baseline đọc được từng test mà HEAD mất báo cáo thì LUÔN chặn, kể cả khi thoát 0 (ví dụ `jest || true`, `echo ok`).
+    #[test]
+    fn a_head_that_lost_its_report_always_blocks_even_with_exit_zero() {
+        let base = outcome(0, Format::JestJson, &[("a", P)]);
+        for base in [&base, &outcome(1, Format::NodeTest, &[("a", P), ("b", F)])] {
+            for code in [0, 1, 2] {
+                let c = compare(Some(base), &outcome(code, Format::ExitCode, &[]));
+                assert!(c.blocking && c.reason == Some(BlockReason::HeadReportLost), "thoát {code}: {c:?}");
+                assert!(c.new_failures.is_empty() && c.missing.is_empty());
+            }
+        }
+        // Hai phía đều mã thoát: HEAD thoát 0 vẫn qua (quy tắc cũ), và baseline mã thoát với HEAD đọc được từng test không đổi.
+        assert!(!compare(Some(&outcome(0, Format::ExitCode, &[])), &outcome(0, Format::ExitCode, &[])).blocking);
+        assert!(!compare(Some(&outcome(0, Format::ExitCode, &[])), &outcome(0, Format::JestJson, &[("a", P)])).blocking);
+        // Không có baseline: HEAD thoát 0 vẫn qua.
+        assert!(!compare(None, &outcome(0, Format::ExitCode, &[])).blocking);
+    }
+
+    #[test]
+    fn block_messages_name_the_base_branch_run_and_do_not_claim_an_unrecognised_command_when_head_was_read() {
+        let a = block_message(Some("unrecognized_baseline_failing"), Some(2), 0, 0, 0);
+        assert!(a.contains("nhánh gốc không đọc được từng test") && a.contains("lần chạy ở nhánh gốc cũng thoát khác 0"), "{a}");
+        assert!(!a.contains("engine không so được") && !a.contains("sửa `test_command` của project"), "{a}");
+        let b = block_message(Some("unrecognized_baseline_clean"), Some(3), 0, 0, 0);
+        assert!(b.contains("lần chạy test ở nhánh gốc không đọc được từng test"), "{b}");
+        let l = block_message(Some("head_report_lost"), Some(0), 0, 0, 0);
+        assert!(l.contains("mã thoát 0") && l.contains("không chứng minh được gì"), "{l}");
+    }
+
+    /// "Sắp chạy lại" tính theo từng việc: lượt đăng ký của việc khác và lượt quét lúc khởi động không làm việc này báo "đang chạy lại".
+    #[test]
+    fn pending_triggers_are_counted_per_workspace() {
+        let state = TestState::default();
+        let scan = TriggerGuard::new(&state, None);
+        assert!(!state.trigger_pending("a") && !state.trigger_pending("b"));
+        let a1 = TriggerGuard::new(&state, Some("a"));
+        let a2 = TriggerGuard::new(&state, Some("a"));
+        assert!(state.trigger_pending("a") && !state.trigger_pending("b"));
+        assert_eq!(state.triggers.load(Ordering::SeqCst), 3);
+        drop(a1);
+        assert!(state.trigger_pending("a"), "còn một lượt của a");
+        drop(a2);
+        assert!(!state.trigger_pending("a") && state.pending.lock().unwrap().is_empty());
+        drop(scan);
+        assert_eq!(state.triggers.load(Ordering::SeqCst), 0);
+    }
+
+    fn view(status: &str, new_failures: &[&str], missing: &[&str], reason: Option<&str>) -> TestRunView {
+        TestRunView {
+            id: "r".into(),
+            status: status.into(),
+            commit_sha: "h".into(),
+            current: true,
+            new_failures: new_failures.iter().map(|s| s.to_string()).collect(),
+            missing: missing.iter().map(|s| s.to_string()).collect(),
+            skipped_at_head: Vec::new(),
+            report_format: None,
+            block_reason: reason.map(String::from),
+            block_text: None,
+            output_tail: None,
+            started_at: String::new(),
+            finished_at: None,
+            stale_scheme: false,
+            rerunning: false,
+        }
+    }
+
+    fn declared(tests: &[&str]) -> Vec<RemovedTest> {
+        tests.iter().map(|t| RemovedTest { test: t.to_string(), reason: "đổi hành vi".into() }).collect()
+    }
+
+    /// Hàm miễn thuần: chỉ test bị mất, chỉ khi mọi test bị mất đều khai báo; không bao giờ miễn test mới hỏng hay lý do mã thoát.
+    #[test]
+    fn waiver_applies_only_to_fully_declared_missing_tests() {
+        let w = waive_missing(&view("failed", &[], &["m1", "m2"], None), &declared(&["m1", "m2", "thừa"]));
+        assert!(w.waived && w.undeclared.is_empty());
+        let w = waive_missing(&view("failed", &[], &["m1", "m2"], None), &declared(&["m1"]));
+        assert!(!w.waived && w.undeclared == ["m2"]);
+        // So khớp đúng chuỗi, không cắt khoảng trắng hay bỏ qua hoa thường.
+        assert!(!waive_missing(&view("failed", &[], &["M1"], None), &declared(&["m1"])).waived);
+        assert!(!waive_missing(&view("failed", &[], &["m1"], None), &declared(&["m1 "])).waived);
+        // Test mới hỏng: không bao giờ miễn (kể cả khi chính nó bị khai báo).
+        assert!(!waive_missing(&view("failed", &["f"], &["m"], None), &declared(&["f", "m"])).waived);
+        // Mọi lý do chỉ-vì-mã-thoát: không bao giờ miễn.
+        for reason in ["unrecognized_baseline_failing", "unrecognized_baseline_clean", "head_report_lost", "no_baseline", "outside_tests"] {
+            assert!(!waive_missing(&view("failed", &[], &["m"], Some(reason)), &declared(&["m"])).waived, "{reason}");
+            assert!(!waive_missing(&view("failed", &[], &[], Some(reason)), &declared(&["m"])).waived, "{reason}");
+        }
+        // Dòng cũ không lý do, không test nào: không có gì để miễn.
+        assert!(!waive_missing(&view("failed", &[], &[], None), &declared(&["m"])).waived);
+        // Lần chạy lỗi, đã qua, hay không áp dụng đúng HEAD: không phải trường hợp miễn.
+        assert!(!waive_missing(&view("error", &[], &["m"], None), &declared(&["m"])).waived);
+        assert!(!waive_missing(&view("passed", &[], &["m"], None), &declared(&["m"])).waived);
+        let mut other_head = view("failed", &[], &["m"], None);
+        other_head.current = false;
+        assert!(!waive_missing(&other_head, &declared(&["m"])).waived);
+    }
+
+    /// Mã thoát khác 0 do lỗi ngoài từng test (coverage, typecheck) phải được ghi lý do ngay cả khi đồng thời có test bị mất:
+    /// khai báo test bị mất không được che lỗi mã thoát.
+    #[test]
+    fn an_exit_failure_outside_the_tests_is_recorded_even_when_tests_are_missing() {
+        let base = outcome(0, Format::JestJson, &[("a", P), ("b", P)]);
+        let head = outcome(1, Format::JestJson, &[("a", P)]);
+        let c = compare(Some(&base), &head);
+        assert!(c.blocking && c.missing == ["b"] && c.new_failures.is_empty(), "{c:?}");
+        assert_eq!(c.reason, Some(BlockReason::OutsideTests), "{c:?}");
+        // Câu chữ nêu cả số test bị mất lẫn lỗi mã thoát, và nói khai báo không miễn được lỗi mã thoát.
+        let text = block_message(c.reason.map(BlockReason::as_str), Some(1), 0, 1, 0);
+        assert!(text.contains("1 test đang qua") && text.contains("mã thoát 1") && text.contains("ngoài từng test") && text.contains("không miễn được"), "{text}");
+        // Đã lưu thành dòng chạy thì khai báo không miễn được.
+        let mut run = view("failed", &[], &["b"], c.reason.map(BlockReason::as_str));
+        run.block_text = Some(text);
+        assert!(!waive_missing(&run, &declared(&["b"])).waived);
+        // Không có lý do mã thoát khi: HEAD thoát 0, baseline cũng thoát khác 0, hay có test mới hỏng (chính nó giải thích mã thoát).
+        assert_eq!(compare(Some(&base), &outcome(0, Format::JestJson, &[("a", P)])).reason, None);
+        assert_eq!(compare(Some(&outcome(1, Format::JestJson, &[("a", P), ("b", P)])), &head).reason, None);
+        assert_eq!(compare(Some(&base), &outcome(1, Format::JestJson, &[("a", F)])).reason, None);
+    }
+
+    /// Bỏ qua (skip) một test đang qua tính như bị mất: chặn trừ khi khai báo. Test đã bỏ qua sẵn ở baseline thì không bao giờ chặn.
+    #[test]
+    fn skipping_a_passing_test_counts_as_missing() {
+        let base = outcome(0, Format::JestJson, &[("a", P), ("b", P), ("c", S), ("d", F), ("e", S)]);
+        let head = outcome(0, Format::JestJson, &[("a", S), ("b", P), ("c", S), ("d", S), ("e", P)]);
+        let c = compare(Some(&base), &head);
+        assert!(c.blocking && c.missing == ["a"] && c.new_failures.is_empty() && c.reason.is_none(), "{c:?}");
+        // Khai báo `a` (mã thô của baseline) thì miễn được; thoát 0 nên không có lý do mã thoát.
+        let mut run = view("failed", &[], &["a"], None);
+        run.missing = c.missing.clone();
+        assert!(waive_missing(&run, &declared(&["a"])).waived);
+        assert!(!waive_missing(&run, &declared(&["b"])).waived);
+        // Qua -> bỏ qua rồi đổi tên cũng chỉ là một test bị mất (không đếm hai lần).
+        let renamed = outcome(0, Format::JestJson, &[("a2", S), ("b", P)]);
+        assert_eq!(compare(Some(&outcome(0, Format::JestJson, &[("a", P), ("b", P)])), &renamed).missing, ["a"]);
+        // Bỏ qua ở baseline và vẫn bỏ qua ở HEAD, hay hỏng ở baseline rồi bỏ qua: không chặn.
+        let base = outcome(0, Format::JestJson, &[("s", S), ("f", F)]);
+        assert_eq!(compare(Some(&base), &outcome(0, Format::JestJson, &[("s", S), ("f", S)])), Comparison::default());
     }
 
     #[test]

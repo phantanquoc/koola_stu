@@ -209,7 +209,7 @@ fn squash_message_falls_back_and_ends_with_trailer() {
         }))
         .unwrap()
     };
-    let squash_message = |title: Option<&str>, summary: Option<&str>, plan: Option<&crate::conversations::PlanBody>| squash_message_of("id-1", "them-b", title, summary, plan);
+    let squash_message = |title: Option<&str>, summary: Option<&str>, plan: Option<&crate::conversations::PlanBody>| squash_message_of("id-1", "them-b", title, summary, plan, &[]);
     let plan = body("Thêm b.txt", &["b.txt chứa 'hai'", "test qua"]);
 
     // commit_title thắng; có tóm tắt, tiêu chí và dòng cuối là trailer.
@@ -227,6 +227,18 @@ fn squash_message_falls_back_and_ends_with_trailer() {
     let subject = squash_message(None, None, Some(&long)).0;
     assert_eq!(subject.chars().count(), 100);
     assert!(subject.ends_with('…') && !subject.contains('\n'));
+
+    // Có khai báo test bị xoá/đổi tên: phần riêng đặt SAU tiêu chí, TRƯỚC trailer; trailer vẫn là dòng cuối.
+    let removed = vec![
+        crate::workspaces::RemovedTest { test: "src/a.test.ts::cũ một".into(), reason: "luật đổi: nửa ngày nghỉ là 4 giờ".into() },
+        crate::workspaces::RemovedTest { test: "src/a.test.ts::cũ hai".into(), reason: "gộp vào test mới".into() },
+    ];
+    let (_, text) = squash_message_of("id-1", "them-b", Some("feat: x"), Some("tóm tắt"), Some(&plan), &removed);
+    assert_eq!(
+        text,
+        "tóm tắt\n\nTiêu chí nghiệm thu:\n- b.txt chứa 'hai'\n- test qua\n\nTest bị xoá/đổi tên:\n- src/a.test.ts::cũ một — luật đổi: nửa ngày nghỉ là 4 giờ\n- src/a.test.ts::cũ hai — gộp vào test mới\n\nKOOLA-Task: id-1"
+    );
+    assert_eq!(text.lines().last(), Some("KOOLA-Task: id-1"));
 }
 
 /// `request_merge` từ chối `commit_title` sai (việc giữ nguyên `open`), nhận tiêu đề đúng và lưu bản đã cắt khoảng trắng.
@@ -344,4 +356,48 @@ async fn execute_preamble_lists_up_to_eight_recent_subjects() {
     assert!(note.contains("fix: lần 10") && note.contains("fix: lần 3"), "{note}");
     assert!(!note.contains("fix: lần 2\n") && !note.contains("fix: lần 1\n") && !note.contains("init"), "chỉ 8 tiêu đề gần nhất: {note}");
     assert_eq!(note.matches("    fix: lần").count(), 8);
+}
+
+/// Lời dặn đầu lượt THỰC HIỆN dựng thật (đúng hàm production dùng) cho việc code có hướng dẫn `removed_tests` và luật không đặt lại tên cũ,
+/// cùng chỗ với hướng dẫn `commit_title`; không chỉ hằng số.
+#[tokio::test]
+async fn real_execute_preamble_carries_the_removed_tests_instruction_and_old_title_rule() {
+    use crate::conversations::{execute_preamble, ExecutePreamble};
+    let f = fixture("preamble-removed").await;
+    let _repo = full_team(&f, "").await;
+    let ws = new_ws(&f, "viec-1").await;
+    let commit_style = f.engine.commit_style_note(&ws).await;
+    let preamble = execute_preamble(&ExecutePreamble {
+        version: 1,
+        who: "người dùng đã duyệt",
+        ws: &ws,
+        note: "",
+        assign: "Giao coder kèm đủ bước",
+        summary: "thay đổi gì",
+        commit_style: &commit_style,
+        rounds: 2,
+        plan_json: "{}",
+    });
+    assert!(preamble.contains("THỰC HIỆN KẾ HOẠCH v1") && preamble.contains("viec-1"), "{preamble}");
+    assert!(preamble.contains("`removed_tests`") && preamble.contains("KHÔNG BAO GIỜ bảo coder đặt lại tên cũ"), "{preamble}");
+    assert!(preamble.contains("commit_title"), "hướng dẫn removed_tests nằm cùng lời dặn với commit_title: {preamble}");
+    assert!(preamble.contains("skip"), "nêu cả test bị bỏ qua: {preamble}");
+}
+
+/// Lời dặn đầu lượt của lead, mô tả tool `request_merge` và prompt của agent đều nêu `removed_tests` và luật không đặt lại tên cũ.
+#[test]
+fn prompts_and_tool_schema_explain_removed_tests() {
+    let note = crate::conversations::REMOVED_TESTS_NOTE;
+    assert!(note.contains("`removed_tests`") && note.contains("KHÔNG BAO GIỜ") && note.contains("tên cũ"), "{note}");
+    let tools = crate::tools::definitions(&["request_merge".to_string()]);
+    let merge = tools.iter().find(|t| t["name"] == "request_merge").expect("có tool request_merge");
+    let items = &merge["inputSchema"]["properties"]["removed_tests"]["items"];
+    assert_eq!(items["additionalProperties"], false);
+    assert_eq!(items["required"], json!(["test", "reason"]));
+    assert!(merge["description"].as_str().unwrap().contains("removed_tests"));
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../agents");
+    for (file, needle) in [("coder.md", "đặt lại tên cũ"), ("tech-lead.md", "`removed_tests`")] {
+        let text = std::fs::read_to_string(root.join(file)).unwrap();
+        assert!(text.contains(needle) && text.contains("KHÔNG BAO GIỜ"), "{file}");
+    }
 }

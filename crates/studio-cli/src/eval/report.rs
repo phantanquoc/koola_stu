@@ -20,6 +20,8 @@ pub struct ArmStats {
     pub mean_coder_rounds: f64,
     pub mean_review_rejections: f64,
     pub mean_test_failures: f64,
+    /// Số test khai báo xoá/đổi tên trung bình mỗi lượt (`removed_tests`).
+    pub mean_removed_tests: f64,
     pub outcomes: BTreeMap<String, u32>,
     /// Số lượt có dấu hiệu đã nhìn vào repo nguồn/dữ liệu ẩn (`leak_suspects`).
     pub leak_flagged: u32,
@@ -65,6 +67,7 @@ pub fn arm_stats(results: &[AttemptResult]) -> Vec<ArmStats> {
                 mean_coder_rounds: mean(rs.iter().map(|r| f64::from(r.coder_rounds))),
                 mean_review_rejections: mean(rs.iter().map(|r| f64::from(r.review_rejections))),
                 mean_test_failures: mean(rs.iter().map(|r| f64::from(r.test_failures))),
+                mean_removed_tests: mean(rs.iter().map(|r| f64::from(r.removed_tests))),
                 outcomes,
                 leak_flagged: rs.iter().filter(|r| !r.leak_suspects.is_empty()).count() as u32,
             }
@@ -98,11 +101,11 @@ pub fn render(round: &str, results: &[AttemptResult], labels: &[Label], aborted:
     let stats = arm_stats(results);
 
     md.push_str("## Theo arm\n\n");
-    md.push_str("| arm | lượt | pass | % | $ TB/lượt | phút (trung vị) | vòng coder TB | review từ chối TB | test lỗi TB | ⚠ lộ | kết quả |\n");
-    md.push_str("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|\n");
+    md.push_str("| arm | lượt | pass | % | $ TB/lượt | phút (trung vị) | vòng coder TB | review từ chối TB | test lỗi TB | test khai báo xoá TB | ⚠ lộ | kết quả |\n");
+    md.push_str("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|\n");
     for s in &stats {
         md.push_str(&format!(
-            "| {} | {} | {} | {:.0}% | ${:.2} | {:.1} | {:.1} | {:.1} | {:.1} | {} | {} |\n",
+            "| {} | {} | {} | {:.0}% | ${:.2} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {} | {} |\n",
             s.arm,
             s.attempts,
             s.passed,
@@ -112,6 +115,7 @@ pub fn render(round: &str, results: &[AttemptResult], labels: &[Label], aborted:
             s.mean_coder_rounds,
             s.mean_review_rejections,
             s.mean_test_failures,
+            s.mean_removed_tests,
             s.leak_flagged,
             outcome_text(&s.outcomes)
         ));
@@ -302,13 +306,32 @@ mod tests {
         rs[3].cost_for_cap = 8.0;
         let md = render("r1", &rs, &[], &[]);
         assert!(md.contains("| t1 | 1/1 ✓ $1.00 | 1/2 ✗ $2.50 ⚠ |"), "{md}");
-        assert!(md.contains("| guidance | 3 | 2 | 67% | $2.00 | 20.0 | 2.0 | 1.0 | 0.0 | 1 |"), "{md}");
+        assert!(md.contains("| guidance | 3 | 2 | 67% | $2.00 | 20.0 | 2.0 | 1.0 | 0.0 | 0.0 | 1 |"), "{md}");
         assert!(md.contains("t1/guidance lần 1"), "{md}");
         assert!(md.contains("chi phí thật ≥ $8.00 (2 lượt chạy chưa ghi chi phí"), "{md}");
         assert!(md.contains("Tính vào trần vòng ở mức xấu nhất: $15.00."), "{md}");
         // Không cờ thì không có cột nào bị đánh dấu.
         let clean = render("r1", &sample(), &[], &[]);
         assert!(!clean.contains("có dấu hiệu") && !clean.contains("$1.00 ⚠"), "{clean}");
+    }
+
+    #[test]
+    fn report_has_a_removed_tests_column_per_arm() {
+        let mut rs = sample();
+        // guidance có 3 lượt: 0 + 2 + 1 khai báo => trung bình 1.0; baseline giữ 0.0 (kể cả kết quả cũ chưa có trường này).
+        rs[1].removed_tests = 0;
+        rs[2].removed_tests = 2;
+        rs[4].removed_tests = 1;
+        let stats = arm_stats(&rs);
+        let g = stats.iter().find(|s| s.arm == "guidance").unwrap();
+        assert!((g.mean_removed_tests - 1.0).abs() < 1e-9, "{g:?}");
+        assert_eq!(stats.iter().find(|s| s.arm == "baseline").unwrap().mean_removed_tests, 0.0);
+        let md = render("r1", &rs, &[], &[]);
+        assert!(md.contains("test khai báo xoá TB"), "{md}");
+        assert!(md.contains("| guidance | 3 | 2 | 67% | $2.00 | 20.0 | 2.0 | 1.0 | 0.0 | 1.0 | 0 |"), "{md}");
+        // result.json cũ (không có trường) vẫn đọc được, mặc định 0.
+        let old: AttemptResult = serde_json::from_str(r#"{"task":"t","arm":"a","attempt":1,"test_failures":2}"#).unwrap();
+        assert_eq!((old.test_failures, old.removed_tests), (2, 0));
     }
 
     #[test]

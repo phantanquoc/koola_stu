@@ -92,7 +92,10 @@ fn all_definitions() -> Vec<Value> {
             "name": "request_merge",
             "description": "Báo việc đã xong (review duyệt; engine tự chạy test và không được có test nào hỏng thêm so với nhánh gốc) \
                             và chờ người dùng duyệt merge. Test của bản code hiện tại còn đang chạy thì chờ tối đa 10 phút rồi báo gọi lại \
-                            sau. Agent không tự merge được.",
+                            sau. Agent không tự merge được. \
+                            Khi việc cố ý đổi hành vi thì test được sửa, đổi tên hoặc xoá một cách trung thực; test từng qua ở nhánh gốc mà việc cố ý \
+                            xoá hoặc đổi tên thì khai báo trong `removed_tests` kèm lý do (chỉ miễn được test bị mất, ở đúng bản code hiện tại; \
+                            test mới hỏng thì không miễn được). Không bao giờ đặt lại tên test cũ lên test đã đổi ý nghĩa.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -100,7 +103,22 @@ fn all_definitions() -> Vec<Value> {
                     "summary": { "type": "string", "description": "Tóm tắt thay đổi, kết quả test (engine chạy) và kết luận review cho người duyệt." },
                     "commit_title": { "type": "string",
                                       "description": "Tuỳ chọn: tiêu đề của commit gộp khi người dùng merge, MỘT dòng tối đa 100 ký tự, viết theo phong cách các commit gần đây \
-                                                      của nhánh gốc (xem lời dặn đầu lượt). Bỏ trống thì dùng tiêu đề kế hoạch." }
+                                                      của nhánh gốc (xem lời dặn đầu lượt). Bỏ trống thì dùng tiêu đề kế hoạch." },
+                    "removed_tests": {
+                        "type": "array",
+                        "description": "Tuỳ chọn: test từng qua ở nhánh gốc mà việc CỐ Ý xoá, đổi tên hoặc bỏ qua (skip/xit/todo) vì đổi hành vi. `test` là mã thô chép đúng từng \
+                            ký tự từ danh sách 'test biến mất' của engine; `reason` là MỘT dòng không rỗng, tối đa 200 ký tự. Chỉ có hiệu lực \
+                            ở đúng bản code hiện tại (có commit mới thì phải khai báo lại). Không miễn được test mới hỏng.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "test": { "type": "string" },
+                                "reason": { "type": "string", "maxLength": 200 }
+                            },
+                            "required": ["test", "reason"],
+                            "additionalProperties": false
+                        }
+                    }
                 },
                 "required": ["workspace", "summary"],
                 "additionalProperties": false
@@ -300,7 +318,11 @@ pub(crate) async fn call(engine: &Arc<Engine>, caller: &Caller, name: &str, args
             let name = str_arg(args, "workspace")?;
             let summary = str_arg(args, "summary")?;
             let commit_title = args.get("commit_title").and_then(Value::as_str);
-            let ws = engine.mark_ready(&caller.team, name, summary, commit_title, &caller.run_id).await.map_err(|e| format!("{e:#}"))?;
+            let removed_tests = args.get("removed_tests");
+            let ws = engine
+                .mark_ready(&caller.team, name, summary, commit_title, removed_tests, &caller.run_id)
+                .await
+                .map_err(|e| format!("{e:#}"))?;
             Ok(format!(
                 "việc '{}' (nhánh {}) đang chờ người dùng duyệt merge vào {}",
                 ws.name, ws.branch, ws.base_branch

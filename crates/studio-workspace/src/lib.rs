@@ -666,9 +666,22 @@ pub async fn run_shell(
         cancelled: was_cancelled,
         seconds: started.elapsed().as_secs(),
         // Điểm DUY NHẤT dựng đầu ra của lệnh shell (setup và test đều đi qua đây): bỏ mã màu ANSI trước khi cắt đuôi.
-        output_tail: tail(&strip_ansi(&output), SETUP_OUTPUT_TAIL),
+        output_tail: shell_tail(&output),
     })
 }
+
+/// Phần cuối của đầu ra shell sạch mã ANSI, tối đa `SETUP_OUTPUT_TAIL`. Việc nặng bị chặn theo kích thước phần giữ lại: cắt về
+/// `SETUP_OUTPUT_TAIL + ANSI_MARGIN` ký tự cuối (đúng ranh giới ký tự) TRƯỚC, rồi mới bỏ mã ANSI, rồi cắt về đuôi. Đầu ra hàng chục MB
+/// vì thế không bị xử lý từng ký tự.
+fn shell_tail(output: &str) -> String {
+    let keep = SETUP_OUTPUT_TAIL + ANSI_MARGIN;
+    // Vị trí byte của ký tự thứ `keep` tính từ cuối; ít ký tự hơn thế thì giữ nguyên.
+    let start = output.char_indices().rev().nth(keep - 1).map_or(0, |(i, _)| i);
+    tail(&strip_ansi(&output[start..]), SETUP_OUTPUT_TAIL)
+}
+
+/// Dư ra trên đuôi trước khi bỏ mã ANSI, để mã bị bỏ đi không làm hụt đuôi cần giữ.
+const ANSI_MARGIN: usize = 4096;
 
 /// Số ký tự tối đa của một chuỗi escape; dài hơn thì coi là hỏng và không nuốt phần văn bản phía sau.
 const MAX_ESCAPE: usize = 4096;
@@ -678,67 +691,83 @@ const MAX_ESCAPE: usize = 4096;
 /// - OSC `ESC ] ... (BEL | ESC \)`, và DCS/SOS/PM/APC (`ESC P`, `ESC X`, `ESC ^`, `ESC _`) tới `ESC \` (ST);
 /// - `ESC <trung gian 0x20-0x2F>* <ký tự cuối 0x30-0x7E>` (kể cả `ESC x` hai ký tự, `ESC ( B` chọn bảng ký tự).
 /// Chuỗi hỏng (có ký tự lạ xen vào, sai thứ tự, hay không thấy ký tự kết thúc trong `MAX_ESCAPE` ký tự) chỉ bị bỏ phần mở đầu,
-/// văn bản phía sau được giữ. Chuỗi bị cắt dở ngay cuối đầu ra thì bị bỏ hết.
+/// văn bản phía sau được giữ. OSC/DCS/SOS/PM/APC không có kết thúc thì dừng ở dòng mới đầu tiên (dòng mới và phần sau được giữ).
+/// Chuỗi bị cắt dở ngay cuối đầu ra thì bị bỏ hết.
 pub fn strip_ansi(s: &str) -> String {
-    let c: Vec<char> = s.chars().collect();
     let mut out = String::with_capacity(s.len());
-    let mut i = 0;
-    while i < c.len() {
-        if c[i] != '\u{1b}' {
-            out.push(c[i]);
-            i += 1;
-            continue;
-        }
-        i = skip_escape(&c, i);
+    let mut rest = s;
+    while let Some(p) = rest.find('\u{1b}') {
+        out.push_str(&rest[..p]);
+        let at = &rest[p..];
+        // Quét lười từ ESC tới ký tự kết thúc (tối đa `MAX_ESCAPE` ký tự): không dựng bản sao từng ký tự nào, mỗi ESC chỉ tốn đúng phần chuỗi nó nuốt.
+        let used = skip_escape(at).clamp(1, at.len());
+        rest = &at[used..];
     }
+    out.push_str(rest);
     out
 }
 
-/// Xử lý một chuỗi bắt đầu bằng ESC ở `c[start]`; trả về vị trí tiếp theo cần đọc (phần bị bỏ nằm giữa hai vị trí).
-fn skip_escape(c: &[char], start: usize) -> usize {
-    let limit = (start + MAX_ESCAPE).min(c.len());
-    let Some(&kind) = c.get(start + 1) else { return c.len() }; // ESC lẻ ở cuối
+/// Ký tự đứng ở byte `off` của `at` (`None` khi đã hết đầu ra).
+fn char_at(at: &str, off: usize) -> Option<char> {
+    at[off..].chars().next()
+}
+
+/// Xử lý một chuỗi bắt đầu bằng ESC ở đầu `at`; trả về số BYTE cần bỏ (phần còn lại được giữ). `None` của `char_at` nghĩa là đã tới cuối
+/// đầu ra: chuỗi bị cắt dở ngay cuối thì bị bỏ hết. `j` đếm theo ký tự để áp `MAX_ESCAPE`, `off` đếm theo byte để cắt.
+fn skip_escape(at: &str) -> usize {
+    let Some(kind) = char_at(at, 1) else { return at.len() }; // ESC lẻ ở cuối (ESC luôn dài 1 byte)
     match kind {
         '[' => {
-            let mut j = start + 2;
+            let (mut j, mut off) = (2, 2);
             // Tham số, rồi trung gian, rồi ký tự cuối; sai thứ tự hoặc ký tự lạ là hỏng.
-            while j < limit && ('\u{30}'..='\u{3f}').contains(&c[j]) {
+            while let Some(ch) = char_at(at, off).filter(|c| j < MAX_ESCAPE && ('\u{30}'..='\u{3f}').contains(c)) {
                 j += 1;
+                off += ch.len_utf8();
             }
-            while j < limit && ('\u{20}'..='\u{2f}').contains(&c[j]) {
+            while let Some(ch) = char_at(at, off).filter(|c| j < MAX_ESCAPE && ('\u{20}'..='\u{2f}').contains(c)) {
                 j += 1;
+                off += ch.len_utf8();
             }
-            match c.get(j) {
-                Some(f) if j < limit && ('\u{40}'..='\u{7e}').contains(f) => j + 1,
-                None if j == c.len() => c.len(), // bị cắt dở ở cuối đầu ra
-                _ => start + 2,                  // hỏng: bỏ `ESC [`, giữ phần sau
+            match char_at(at, off) {
+                Some(f) if j < MAX_ESCAPE && ('\u{40}'..='\u{7e}').contains(&f) => off + f.len_utf8(),
+                None => at.len(), // bị cắt dở ở cuối đầu ra
+                _ => 2,           // hỏng: bỏ `ESC [`, giữ phần sau
             }
         }
         ']' | 'P' | 'X' | '^' | '_' => {
             let bel_ends = kind == ']';
-            let mut j = start + 2;
-            while j < limit {
-                if bel_ends && c[j] == '\u{7}' {
-                    return j + 1;
+            let (mut j, mut off) = (2, 2);
+            while j < MAX_ESCAPE {
+                let Some(ch) = char_at(at, off) else { return at.len() }; // hết đầu ra mà chưa đóng: bỏ hết
+                if bel_ends && ch == '\u{7}' {
+                    return off + 1;
                 }
-                if c[j] == '\u{1b}' {
+                if ch == '\u{1b}' {
                     // ST = `ESC \`; một ESC khác thì chuỗi này kết thúc ở đó (phần mở đầu bị bỏ, ESC mới được xử lý tiếp).
-                    return if c.get(j + 1) == Some(&'\\') { j + 2 } else { j };
+                    return if char_at(at, off + 1) == Some('\\') { off + 2 } else { off };
+                }
+                if ch == '\n' {
+                    // Không có kết thúc mà gặp xuống dòng: chuỗi kết thúc ở đó; bỏ phần dữ liệu tới dòng mới, GIỮ dòng mới và phần sau
+                    // (OSC/DCS không đóng không được nuốt cả phần tóm tắt test phía sau).
+                    return off;
                 }
                 j += 1;
+                off += ch.len_utf8();
             }
-            if j >= c.len() { c.len() } else { start + 2 } // không thấy kết thúc trong giới hạn: giữ văn bản
+            // Hết giới hạn mà chưa thấy kết thúc: đúng cuối đầu ra thì bỏ hết, còn không thì giữ văn bản.
+            if char_at(at, off).is_none() { at.len() } else { 2 }
         }
         _ => {
             // `ESC <trung gian>* <ký tự cuối>`.
-            let mut j = start + 1;
-            while j < limit && ('\u{20}'..='\u{2f}').contains(&c[j]) {
+            let (mut j, mut off) = (1, 1);
+            while let Some(ch) = char_at(at, off).filter(|c| j < MAX_ESCAPE && ('\u{20}'..='\u{2f}').contains(c)) {
                 j += 1;
+                off += ch.len_utf8();
             }
-            match c.get(j) {
-                Some(f) if j < limit && ('\u{30}'..='\u{7e}').contains(f) => j + 1,
-                None => c.len(),
-                _ => j, // hỏng: bỏ ESC và các ký tự trung gian, giữ phần sau
+            match char_at(at, off) {
+                Some(f) if j < MAX_ESCAPE && ('\u{30}'..='\u{7e}').contains(&f) => off + f.len_utf8(),
+                None => at.len(),
+                _ => off, // hỏng: bỏ ESC và các ký tự trung gian, giữ phần sau
             }
         }
     }
@@ -1024,6 +1053,49 @@ mod tests {
         assert_eq!(strip_ansi("\u{1b}]0;x\u{1b}[31mđỏ"), "đỏ");
         // Văn bản thường (kể cả Unicode, `[` đứng một mình) giữ nguyên.
         assert_eq!(strip_ansi("ok [36m ✓ đã qua\n"), "ok [36m ✓ đã qua\n");
+    }
+
+    /// Quét lười: rất nhiều ESC (mỗi cái chỉ nuốt phần của nó) không dựng cửa sổ 4098 ký tự cho từng ESC mà vẫn cho kết quả đúng.
+    #[test]
+    fn strip_ansi_scans_lazily_and_handles_many_escapes() {
+        let input = "\u{1b}]0;x\ny".repeat(20_000);
+        assert_eq!(strip_ansi(&input), "\ny".repeat(20_000));
+        let csi = "\u{1b}[1;32mok\u{1b}[0m ".repeat(20_000);
+        assert_eq!(strip_ansi(&csi), "ok ".repeat(20_000));
+        // Ký tự nhiều byte ngay sau ESC hay trong tham số không làm lệch ranh giới cắt.
+        assert_eq!(strip_ansi("a\u{1b}éb"), "aéb");
+        assert_eq!(strip_ansi("a\u{1b}[3éb"), "a3éb");
+    }
+
+    #[test]
+    fn strip_ansi_unterminated_osc_stops_at_the_newline_and_keeps_the_summary() {
+        // OSC không đóng, theo sau là dòng mới và phần tóm tắt: chỉ bỏ phần dữ liệu tới dòng mới.
+        assert_eq!(strip_ansi("a\u{1b}]0;tiêu đề không đóng\nTests: 3 passed"), "a\nTests: 3 passed");
+        // Cùng quy tắc cho DCS/SOS/PM/APC.
+        assert_eq!(strip_ansi("a\u{1b}Pdữ liệu\nb\u{1b}_app\nc\u{1b}^pm\nd\u{1b}Xsos\ne"), "a\nb\nc\nd\ne");
+        // Bị cắt dở ở cuối đầu ra (không có dòng mới) thì bỏ hết.
+        assert_eq!(strip_ansi("xong\u{1b}]0;dang do"), "xong");
+        // Có kết thúc đúng thì dòng mới nằm trong dữ liệu không còn quan trọng.
+        assert_eq!(strip_ansi("a\u{1b}]0;t\u{7}b\nc"), "ab\nc");
+    }
+
+    #[test]
+    fn shell_tail_only_processes_the_end_of_huge_output() {
+        // 50.000 dòng đầu chứa mã màu; chỉ phần đuôi (cộng dư) được xử lý, kết quả không vượt trần đuôi và giữ phần tóm tắt cuối.
+        let mut big = String::new();
+        for i in 0..50_000 {
+            big.push_str(&format!("\u{1b}[36mdòng {i}\u{1b}[0m\n"));
+        }
+        big.push_str("Tests: 7 passed\n");
+        let t = shell_tail(&big);
+        assert!(t.ends_with("Tests: 7 passed"), "{t}");
+        assert!(t.len() <= SETUP_OUTPUT_TAIL + "…".len(), "đuôi {} byte", t.len());
+        assert!(!t.contains('\u{1b}'));
+        // Đầu ra ngắn giữ nguyên (đã bỏ mã màu, bỏ khoảng trắng cuối).
+        assert_eq!(shell_tail("\u{1b}[31mđỏ\u{1b}[0m\n"), "đỏ");
+        // Cắt đúng ranh giới ký tự đa byte, không panic.
+        let wide = "ứ".repeat(SETUP_OUTPUT_TAIL + ANSI_MARGIN + 10);
+        assert!(shell_tail(&wide).starts_with('…'));
     }
 
     #[tokio::test]

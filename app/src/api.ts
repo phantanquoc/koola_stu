@@ -227,10 +227,16 @@ export interface WorkspaceRow {
   prepared_at: string | null;
   /** Tiêu đề commit gộp do lead đặt lúc xin merge; null thì dùng tiêu đề kế hoạch. */
   commit_title: string | null;
+  /** Test bị xoá/đổi tên có chủ đích do lead khai báo lúc xin merge; null = không khai báo. Chỉ có hiệu lực khi `removed_tests_commit` là HEAD hiện tại (xem `gate.removed_tests`). */
+  removed_tests: RemovedTest[] | null;
+  /** HEAD lúc khai báo. */
+  removed_tests_commit: string | null;
   created_at: string;
   updated_at: string;
 }
 
+/** Một test việc cố ý xoá hoặc đổi tên, kèm lý do (mã thô đúng như engine liệt kê ở test bị mất). */
+export interface RemovedTest { test: string; reason: string }
 /** `direct` chỉ còn ở việc cũ (chế độ sửa trực tiếp đã bị gỡ): hiện như lịch sử. */
 export type WorkspaceMode = "worktree" | "direct";
 export interface Verdict { passed: boolean; summary: string; agent: string; at: string; current: boolean }
@@ -246,15 +252,27 @@ export interface TestRun {
   /** Test đang qua ở baseline mà HEAD không còn. */
   missing: string[];
   report_format: "jest-json" | "junit" | "node-test" | "exit-code" | null;
-  /** Mã lý do bị chặn chỉ vì mã thoát (không có test mới hỏng/bị mất); null nếu không thuộc loại này. */
+  /** Mã lý do bị chặn chỉ vì mã thoát (không có test mới hỏng; có thể kèm test bị mất); null nếu không thuộc loại này. */
   block_reason: string | null;
   /** Câu giải thích vì sao HỎNG (cùng câu với cổng và request_merge); null khi không HỎNG. */
   block_text: string | null;
   output_tail: string | null;
+  /** Chỉ có kết quả theo cách đặt mã test cũ cho HEAD này: không dùng để qua cổng. */
+  stale_scheme: boolean;
+  /** Chỉ có nghĩa khi `stale_scheme`: có lần chạy lại đang chạy/đã đặt lịch không. */
+  rerunning: boolean;
   started_at: string;
   finished_at: string | null;
 }
-export interface Gate { ok: boolean; missing: string[]; test_run: TestRun | null; review: Verdict | null; test_required: boolean }
+export interface Gate {
+  ok: boolean;
+  missing: string[];
+  test_run: TestRun | null;
+  review: Verdict | null;
+  test_required: boolean;
+  /** Khai báo test bị xoá/đổi tên đang có hiệu lực ở HEAD hiện tại (cổng đang dùng). */
+  removed_tests: RemovedTest[];
+}
 export type WorkspaceView = WorkspaceRow & { gate: Gate; can_resume: boolean; running: boolean; merge_in_progress: boolean };
 export interface MergeCheck { state: "clean" | "conflict" | "unknown" | "not_applicable"; files: string[]; error: string | null }
 export interface SyncResult { state: "up_to_date" | "merged" | "conflict"; files: string[]; run_id: string | null }

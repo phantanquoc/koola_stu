@@ -579,27 +579,17 @@ impl Engine {
             ),
         };
         let commit_style = self.commit_style_note(&ws).await;
-        let preamble = format!(
-            "Chế độ: THỰC HIỆN KẾ HOẠCH v{v} ({who}).\n\
-             - Việc '{name}' trên nhánh {branch} đã được tạo sẵn; KHÔNG tạo việc mới. Giao mọi việc kèm workspace '{name}'.\n\
-             {note}\
-             - {assign}; \
-             sửa tối đa {rounds} vòng.\n\
-             - Test do KOOLA_Studio tự chạy sau mỗi lượt sửa (không agent nào báo kết quả test). request_merge chỉ được nhận khi review \
-             (vai review báo bằng report_review) áp dụng đúng bản code hiện tại và test của bản code đó không có test nào hỏng thêm so với \
-             nhánh gốc; test hỏng sẵn từ trước không chặn. Bị từ chối vì test thì request_merge liệt kê test hỏng mới: giao vai viết code sửa. \
-             Sửa code sau đó thì phải review lại.\n\
-             - Đạt mọi tiêu chí nghiệm thu thì gọi request_merge, tóm tắt gồm: {summary}, \
-             và đối chiếu từng tiêu chí nghiệm thu.\n\
-             {commit_style}\
-             - Phải đổi phạm vi đáng kể so với kế hoạch thì dừng, không request_merge, và giải thích để người dùng quyết.\n\
-             Kế hoạch đã duyệt:\n{plan_json}",
-            commit_style = commit_style,
-            v = plan.version,
-            name = ws.name,
-            branch = ws.branch,
-            rounds = team.max_review_rounds,
-        );
+        let preamble = execute_preamble(&ExecutePreamble {
+            version: plan.version,
+            who,
+            ws: &ws,
+            note: &note,
+            assign,
+            summary,
+            commit_style: &commit_style,
+            rounds: team.max_review_rounds,
+            plan_json: &plan_json,
+        });
         let label = if by == "auto" {
             format!("Tự duyệt kế hoạch v{} (nấc 2)", plan.version)
         } else {
@@ -768,6 +758,57 @@ impl Engine {
     }
 }
 
+/// Lời dặn về test khi việc cố ý đổi hành vi (đầu lượt thực hiện của lead): sửa/đổi tên/xoá test cho trung thực, khai báo trong
+/// `removed_tests` của request_merge, và không bao giờ đặt lại tên cũ lên test đã đổi ý nghĩa.
+pub(crate) const REMOVED_TESTS_NOTE: &str = "- Việc cố ý đổi hành vi thì test phải được sửa, đổi tên hoặc xoá cho trung thực; dặn coder báo lại test nào bị xoá hay đổi tên và \
+     vì sao. Test từng qua ở nhánh gốc mà việc cố ý xoá, đổi tên hoặc bỏ qua (skip, xit, todo) thì khai báo trong `removed_tests` của request_merge (mỗi mục {test, reason}: `test` \
+     chép đúng từng ký tự từ danh sách test biến mất mà request_merge liệt kê, `reason` một dòng). Khai báo chỉ có hiệu lực ở đúng bản code hiện \
+     tại và không miễn được test mới hỏng. KHÔNG BAO GIỜ bảo coder đặt lại tên cũ lên test đã đổi ý nghĩa.\n";
+
+/// Dữ liệu dựng lời dặn đầu lượt THỰC HIỆN KẾ HOẠCH (xem `execute_preamble`).
+pub(crate) struct ExecutePreamble<'a> {
+    pub version: i64,
+    pub who: &'a str,
+    pub ws: &'a WorkspaceRow,
+    pub note: &'a str,
+    pub assign: &'a str,
+    pub summary: &'a str,
+    pub commit_style: &'a str,
+    pub rounds: u32,
+    pub plan_json: &'a str,
+}
+
+/// Lời dặn đầu lượt THỰC HIỆN KẾ HOẠCH của lead (một chỗ dựng duy nhất, test kiểm đúng chuỗi này).
+pub(crate) fn execute_preamble(p: &ExecutePreamble<'_>) -> String {
+    format!(
+        "Chế độ: THỰC HIỆN KẾ HOẠCH v{v} ({who}).\n\
+         - Việc '{name}' trên nhánh {branch} đã được tạo sẵn; KHÔNG tạo việc mới. Giao mọi việc kèm workspace '{name}'.\n\
+         {note}\
+         - {assign}; \
+         sửa tối đa {rounds} vòng.\n\
+         - Test do KOOLA_Studio tự chạy sau mỗi lượt sửa (không agent nào báo kết quả test). request_merge chỉ được nhận khi review \
+         (vai review báo bằng report_review) áp dụng đúng bản code hiện tại và test của bản code đó không có test nào hỏng thêm so với \
+         nhánh gốc; test hỏng sẵn từ trước không chặn. Bị từ chối vì test thì request_merge liệt kê test hỏng mới: giao vai viết code sửa. \
+         Sửa code sau đó thì phải review lại.\n\
+         - Đạt mọi tiêu chí nghiệm thu thì gọi request_merge, tóm tắt gồm: {summary}, \
+         và đối chiếu từng tiêu chí nghiệm thu.\n\
+         {removed_note}{commit_style}\
+         - Phải đổi phạm vi đáng kể so với kế hoạch thì dừng, không request_merge, và giải thích để người dùng quyết.\n\
+         Kế hoạch đã duyệt:\n{plan_json}",
+        commit_style = p.commit_style,
+        removed_note = REMOVED_TESTS_NOTE,
+        v = p.version,
+        who = p.who,
+        name = p.ws.name,
+        branch = p.ws.branch,
+        note = p.note,
+        assign = p.assign,
+        summary = p.summary,
+        rounds = p.rounds,
+        plan_json = p.plan_json,
+    )
+}
+
 /// Lượt lead mở riêng cho một việc, đã kiểm xong các điều kiện để mở (lead có, hội thoại rảnh).
 pub(crate) struct LeadTurn {
     team: TeamTemplate,
@@ -823,8 +864,9 @@ impl Engine {
              nhánh gốc; test hỏng sẵn từ trước không chặn. Bị từ chối vì test thì request_merge liệt kê test hỏng mới: giao vai viết code sửa. \
              Sửa code sau đó thì phải review lại.\n\
              - Sửa tối đa {rounds} vòng trong lượt này; hết vòng mà chưa đạt thì dừng và báo người dùng còn vướng gì.\n\
-             {commit_style}\
+             {removed_note}{commit_style}\
              - Phải đổi phạm vi đáng kể so với kế hoạch thì dừng, không request_merge, và giải thích để người dùng quyết.",
+            removed_note = REMOVED_TESTS_NOTE,
             commit_style = self.commit_style_note(ws).await,
             name = ws.name,
             branch = ws.branch,

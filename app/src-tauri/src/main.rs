@@ -568,6 +568,8 @@ fn main() {
             });
             let engine = tauri::async_runtime::block_on(Engine::open(cfg, sink))?;
             engine.set_secret_store(Arc::new(KeyringSecretStore));
+            // App sống lâu: chạy lại ở nền test của các việc còn mở mà chỉ có kết quả theo cách đặt mã cũ (CLI ngắn thì không).
+            engine.resume_stale_head_tests();
             app.manage(AppState(engine));
             Ok(())
         })

@@ -157,7 +157,7 @@ async fn preexisting_failures_do_not_block_but_new_failures_and_missing_tests_do
     assert_eq!(gone.status, "failed", "{gone:?}");
     assert_eq!((ids(&gone.new_failures_json), ids(&gone.missing_json)), (vec![], vec!["test/sample.test.js::adds".to_string()]));
     let err = tool(&f, "lead", "request_merge", json!({ "workspace": "viec-2", "summary": "xong" })).await.unwrap_err();
-    assert!(err.contains("Test từng qua ở nhánh gốc nay biến mất (1):") && err.contains("\n  - test/sample.test.js::adds"),"{err}");
+    assert!(err.contains("Test từng qua ở nhánh gốc nay biến mất mà chưa khai báo (1):") && err.contains("\n  - test/sample.test.js::adds"),"{err}");
 }
 
 /// Chưa commit hết thì không chạy test (kết quả sẽ mô tả code chưa được chốt); chạy ngay khi đã commit.
@@ -898,14 +898,19 @@ async fn an_old_scheme_head_row_is_no_current_result_and_forces_a_fresh_run() {
     assert!(f.engine.latest_test_run(&ws.id, Some(&head)).await.unwrap().is_some());
 
     sqlx::query("UPDATE test_runs SET id_scheme = 1 WHERE kind = 'head'").execute(f.engine.pool()).await.unwrap();
-    assert!(f.engine.latest_test_run(&ws.id, Some(&head)).await.unwrap().is_none(), "dòng scheme cũ không được trả về");
+    // Dòng scheme cũ chỉ còn để HIỂN THỊ: không bao giờ `current`, đánh dấu `stale_scheme` (không dùng để qua cổng). Chưa có lần chạy nào
+    // được đặt lịch thì cổng nói THẬT là cần chạy lại, không nói "đang chạy lại".
+    let stale = f.engine.latest_test_run(&ws.id, Some(&head)).await.unwrap().expect("dòng cũ của đúng HEAD hiện ra để hiển thị");
+    assert!(stale.stale_scheme && !stale.current && !stale.rerunning, "{stale:?}");
     let gate = f.engine.gate(&reload(&f, &ws.id).await, None).await.unwrap();
-    assert!(gate.test_run.is_none() && gate.missing.iter().any(|m| m.contains("chưa có kết quả test")), "{:?}", gate.missing);
+    let need = "kết quả theo cách đặt mã cũ, cần chạy lại test (gọi request_merge hoặc làm tiếp việc)";
+    assert!(!gate.ok && gate.missing.iter().any(|m| m == need), "{:?}", gate.missing);
+    assert!(!gate.missing.iter().any(|m| m.contains("chưa có kết quả test") || m.contains("đang chạy lại")), "{:?}", gate.missing);
     let HeadStart::Running(wait) = f.engine.start_head_run(&ws.id).await.unwrap() else { panic!("dòng scheme cũ không được coi là đã có kết quả") };
     wait.finished().await;
     let heads = rows(&f, "head").await;
     assert_eq!((heads.len(), heads[1].id_scheme), (2, crate::testrun::TEST_ID_SCHEME));
-    assert!(f.engine.latest_test_run(&ws.id, Some(&head)).await.unwrap().is_some_and(|t| t.current));
+    assert!(f.engine.latest_test_run(&ws.id, Some(&head)).await.unwrap().is_some_and(|t| t.current && !t.stale_scheme));
     stop_tests(&f, &ws.id).await;
 }
 
@@ -961,6 +966,18 @@ async fn outside_tests_and_head_report_lost_come_from_the_real_compare_path() {
     assert!(gate.missing.iter().any(|m| m.contains("thay đổi của việc") && m.contains("mã thoát 1")), "{:?}", gate.missing);
     let err = tool(&f, "lead", "request_merge", json!({ "workspace": "viec-1", "summary": "xong" })).await.unwrap_err();
     assert!(err.contains("thay đổi của việc"), "{err}");
+
+    // W1: cùng tình huống nhưng lệnh thoát 0 (như script đổi thành `jest || true`): vẫn chặn, không khai báo nào miễn được.
+    commit_file(&wt, "exit.txt", "0").await;
+    let silent = head_run(&f, &ws).await;
+    assert_eq!((silent.status.as_str(), silent.report_format.as_deref(), silent.exit_code), ("failed", Some("exit-code"), Some(0)), "{silent:?}");
+    assert_eq!(silent.block_reason.as_deref(), Some("head_report_lost"));
+    tool(&f, "reviewer", "report_review", json!({ "workspace": "viec-1", "approved": true, "summary": "ổn" })).await.unwrap();
+    let err = tool(&f, "lead", "request_merge", json!({ "workspace": "viec-1", "summary": "xong", "removed_tests": [{ "test": "a.test.js::ok", "reason": "thử né" }] }))
+        .await
+        .unwrap_err();
+    assert!(err.contains("thay đổi của việc") && err.contains("mã thoát 0"), "{err}");
+    assert_eq!(reload(&f, &ws.id).await.status, "open");
     stop_tests(&f, &ws.id).await;
 }
 
@@ -989,5 +1006,331 @@ async fn env_prefix_reaches_a_node_test_script_run_through_npm_test() {
     assert_eq!((head.status.as_str(), head.report_format.as_deref(), head.exit_code), ("passed", Some("node-test"), Some(0)), "{head:?}");
     let tests = statuses(head.tests_json.as_deref().unwrap());
     assert_eq!(tests.get("test/env.test.js::env reaches the test").map(String::as_str), Some("passed"), "{tests:?}");
+    stop_tests(&f, &ws.id).await;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Khai báo test bị xoá/đổi tên (`removed_tests`), cổng gắn với commit, và chạy lại dòng test scheme cũ khi mở app
+// ---------------------------------------------------------------------------------------------------------------------
+
+const ADDS_ID: &str = "test/sample.test.js::adds";
+
+/// Việc mà coder đã làm xong, rồi test `adds` bị ĐỔI TÊN thành `sums` (commit mới): `adds` biến mất khỏi lần chạy HEAD, reviewer đã duyệt HEAD mới.
+/// Trả về việc và lần chạy HEAD (đã `failed`, chỉ vì thiếu `adds`).
+async fn renamed_test_case(f: &Fixture) -> WorkspaceRow {
+    sample_repo(f, "node --test", "").await;
+    let ws = new_ws(f, "viec-1").await;
+    f.engine.baseline_for_new_task(&ws, true).await;
+    assert_eq!(run_in_ws(f, "coder", "viec-1", "thêm b").await.status, "done");
+    commit_file(Path::new(&ws.path), "test/sample.test.js", &TESTS.replace("test('adds'", "test('sums'")).await;
+    let run = head_run(f, &ws).await;
+    assert_eq!((run.status.as_str(), ids(&run.missing_json), ids(&run.new_failures_json)), ("failed", vec![ADDS_ID.to_string()], vec![]), "{run:?}");
+    tool(f, "reviewer", "report_review", json!({ "workspace": "viec-1", "approved": true, "summary": "ổn" })).await.unwrap();
+    ws
+}
+
+async fn stored_declarations(f: &Fixture, id: &str) -> (Option<String>, Option<String>) {
+    sqlx::query_as("SELECT removed_tests_json, removed_tests_commit FROM workspaces WHERE id = ?").bind(id).fetch_one(f.engine.pool()).await.unwrap()
+}
+
+fn declare(entries: serde_json::Value) -> serde_json::Value {
+    json!({ "workspace": "viec-1", "summary": "xong", "removed_tests": entries })
+}
+
+/// Cú pháp sai bị từ chối TRƯỚC mọi việc khác: việc vẫn `open`, tiêu đề và khai báo không được ghi.
+#[tokio::test]
+async fn invalid_removed_tests_are_rejected_before_anything_is_written() {
+    let f = fixture("removed-validate").await;
+    let ws = renamed_test_case(&f).await;
+    let long = "x".repeat(201);
+    let cases = [
+        (json!([{ "test": ADDS_ID, "reason": "   " }]), "'reason' không được rỗng"),
+        (json!([{ "test": ADDS_ID, "reason": "dòng một\ndòng hai" }]), "một dòng"),
+        (json!([{ "test": ADDS_ID, "reason": long }]), "tối đa 200"),
+        (json!([{ "test": ADDS_ID, "reason": "a" }, { "test": ADDS_ID, "reason": "b" }]), "hai lần"),
+        (json!([{ "test": "", "reason": "a" }]), "thiếu 'test'"),
+        (json!([{ "test": ADDS_ID, "reason": "a", "thua": 1 }]), "không có khoá 'thua'"),
+        (json!("không phải mảng"), "phải là mảng"),
+    ];
+    for (entries, needle) in cases {
+        let mut args = declare(entries);
+        args["commit_title"] = json!("tiêu đề không được ghi");
+        let err = tool(&f, "lead", "request_merge", args).await.unwrap_err();
+        assert!(err.contains(needle), "{needle}: {err}");
+        let now = reload(&f, &ws.id).await;
+        assert_eq!((now.status.as_str(), now.commit_title.as_deref(), now.summary.as_deref()), ("open", None, None), "{needle}");
+        assert_eq!(stored_declarations(&f, &ws.id).await, (None, None), "{needle}");
+    }
+    // Lỗi nêu đúng test sai.
+    let err = tool(&f, "lead", "request_merge", declare(json!([{ "test": ADDS_ID, "reason": "" }]))).await.unwrap_err();
+    assert!(err.contains(ADDS_ID), "{err}");
+    stop_tests(&f, &ws.id).await;
+}
+
+/// Khai báo đủ thì qua cổng; thiếu thì chặn kèm đúng hai lựa chọn; khai báo test không bị mất thì bị từ chối. Mọi lỗi giữ nguyên việc.
+#[tokio::test]
+async fn declared_missing_tests_pass_the_gate_and_undeclared_or_unknown_ones_do_not() {
+    let f = fixture("removed-gate").await;
+    let ws = renamed_test_case(&f).await;
+
+    // Không khai báo: chặn, liệt kê test, đúng hai lựa chọn và luật không đặt lại tên cũ.
+    let err = tool(&f, "lead", "request_merge", json!({ "workspace": "viec-1", "summary": "xong" })).await.unwrap_err();
+    assert!(err.contains("mà chưa khai báo") && err.contains(&format!("\n  - {ADDS_ID}")), "{err}");
+    assert!(err.contains("(1) khôi phục test đó") && err.contains("(2)") && err.contains("`removed_tests`"), "{err}");
+    assert!(err.contains("Không bao giờ đặt lại tên cũ"), "{err}");
+    assert_eq!(reload(&f, &ws.id).await.status, "open");
+
+    // Khai báo một test không phải test đang biến mất: bị từ chối, liệt kê mã sai; việc và cột không đổi.
+    let err = tool(
+        &f,
+        "lead",
+        "request_merge",
+        declare(json!([{ "test": ADDS_ID, "reason": "đổi tên" }, { "test": "test/sample.test.js::khong-co", "reason": "gõ nhầm" }])),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("không phải test đang biến mất") && err.contains("\n  - test/sample.test.js::khong-co"), "{err}");
+    assert_eq!((reload(&f, &ws.id).await.status.as_str(), stored_declarations(&f, &ws.id).await), ("open", (None, None)));
+
+    // Khai báo đúng: qua cổng, ghi cột kèm HEAD, giao diện thấy danh sách.
+    tool(&f, "lead", "request_merge", declare(json!([{ "test": ADDS_ID, "reason": "  luật đổi: tên mới mô tả đúng  " }]))).await.unwrap();
+    let ready = reload(&f, &ws.id).await;
+    assert_eq!(ready.status, "ready");
+    let head = sw_head(&ws).await;
+    let (json_col, commit_col) = stored_declarations(&f, &ws.id).await;
+    assert_eq!(commit_col.as_deref(), Some(head.as_str()));
+    let stored: Vec<crate::workspaces::RemovedTest> = serde_json::from_str(&json_col.unwrap()).unwrap();
+    assert_eq!(stored, vec![crate::workspaces::RemovedTest { test: ADDS_ID.into(), reason: "luật đổi: tên mới mô tả đúng".into() }]);
+    let gate = f.engine.gate(&ready, None).await.unwrap();
+    assert!(gate.ok && gate.removed_tests.len() == 1, "{:?}", gate.missing);
+    assert!(gate.test_run.as_ref().is_some_and(|t| t.status == "failed" && t.current), "lần chạy vẫn `failed`, chỉ cổng miễn test đã khai báo");
+    // JSON ra giao diện: `removed_tests` là mảng, không phải chuỗi.
+    let wire = serde_json::to_value(&ready).unwrap();
+    assert_eq!(wire["removed_tests"][0]["test"], ADDS_ID);
+
+    // Xin lại không khai báo: khai báo bị THAY THẾ (NULL), và cổng chặn lại.
+    let err = tool(&f, "lead", "request_merge", json!({ "workspace": "viec-1", "summary": "xong lần hai" })).await.unwrap_err();
+    assert!(err.contains("mà chưa khai báo"), "{err}");
+    assert_eq!(stored_declarations(&f, &ws.id).await.1.as_deref(), Some(head.as_str()), "lần xin lỗi không được ghi gì");
+    stop_tests(&f, &ws.id).await;
+}
+
+/// Khai báo chỉ miễn test BỊ MẤT: test mới hỏng không bao giờ được miễn (kể cả khi bị khai báo), và `request_merge` nêu rõ.
+#[tokio::test]
+async fn declarations_never_waive_a_new_failure() {
+    let f = fixture("removed-newfail").await;
+    sample_repo(&f, "node --test", "").await;
+    let ws = new_ws(&f, "viec-1").await;
+    f.engine.baseline_for_new_task(&ws, true).await;
+    assert_eq!(run_in_ws(&f, "coder", "viec-1", "thêm b").await.status, "done");
+    // `adds` đổi tên thành `sums` và `sums` HỎNG: `sums` là test mới hỏng, `adds` là test bị mất.
+    let wt = PathBuf::from(&ws.path);
+    commit_file(&wt, "test/sample.test.js", &TESTS.replace("test('adds', () => assert.equal(add(1, 2), 3));", "test('sums', () => assert.equal(1, 2));")).await;
+    let run = head_run(&f, &ws).await;
+    assert_eq!((ids(&run.new_failures_json), ids(&run.missing_json)), (vec!["test/sample.test.js::sums".to_string()], vec![ADDS_ID.to_string()]), "{run:?}");
+    tool(&f, "reviewer", "report_review", json!({ "workspace": "viec-1", "approved": true, "summary": "ổn" })).await.unwrap();
+
+    // Khai báo cả hai: `sums` không phải test bị mất nên bị từ chối.
+    let err = tool(
+        &f,
+        "lead",
+        "request_merge",
+        declare(json!([{ "test": ADDS_ID, "reason": "đổi tên" }, { "test": "test/sample.test.js::sums", "reason": "muốn né" }])),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("không phải test đang biến mất") && err.contains("\n  - test/sample.test.js::sums"), "{err}");
+    assert_eq!(reload(&f, &ws.id).await.status, "open");
+    // Chỉ khai báo test bị mất: test mới hỏng vẫn chặn, bằng câu gốc.
+    let err = tool(&f, "lead", "request_merge", declare(json!([{ "test": ADDS_ID, "reason": "đổi tên" }]))).await.unwrap_err();
+    assert!(err.contains("1 test mới hỏng") && !err.contains("mà chưa khai báo"), "{err}");
+    assert!(err.contains("Test mới hỏng (1):") && err.contains("\n  - test/sample.test.js::sums"), "{err}");
+    assert_eq!((reload(&f, &ws.id).await.status.as_str(), stored_declarations(&f, &ws.id).await), ("open", (None, None)));
+    stop_tests(&f, &ws.id).await;
+}
+
+/// Khai báo chỉ có hiệu lực ở HEAD đã khai báo; lần merge của người dùng cũng vậy; commit gộp liệt kê khai báo trước dòng `KOOLA-Task`.
+#[tokio::test]
+async fn declarations_are_bound_to_the_commit_and_listed_in_the_squash_commit() {
+    let f = fixture("removed-commit").await;
+    let ws = renamed_test_case(&f).await;
+    tool(&f, "lead", "request_merge", declare(json!([{ "test": ADDS_ID, "reason": "luật đổi" }]))).await.unwrap();
+    let wt = PathBuf::from(&ws.path);
+    assert!(f.engine.gate(&reload(&f, &ws.id).await, None).await.unwrap().ok);
+
+    // Commit mới (HEAD đổi): test bị mất vẫn như cũ nhưng khai báo cũ bị bỏ qua. Review cũng hết hiệu lực nên duyệt lại để chỉ còn lại lý do test.
+    commit_file(&wt, "c.txt", "ba\n").await;
+    head_run(&f, &reload(&f, &ws.id).await).await;
+    tool(&f, "reviewer", "report_review", json!({ "workspace": "viec-1", "approved": true, "summary": "ổn lần hai" })).await.unwrap();
+    let after = reload(&f, &ws.id).await;
+    let gate = f.engine.gate(&after, None).await.unwrap();
+    assert!(!gate.ok && gate.removed_tests.is_empty(), "{:?}", gate.missing);
+    assert!(gate.missing.iter().any(|m| m.contains("chưa khai báo cho bản code hiện tại")), "{:?}", gate.missing);
+    assert!(f.engine.merge_workspace(&ws.id, false).await.unwrap_err().to_string().contains("chưa khai báo cho bản code hiện tại"));
+    assert_eq!(reload(&f, &ws.id).await.status, "ready");
+    // Xin merge lại không khai báo vẫn bị chặn; khai báo lại ở HEAD mới thì qua.
+    assert!(tool(&f, "lead", "request_merge", json!({ "workspace": "viec-1", "summary": "xong" })).await.is_err());
+    tool(&f, "lead", "request_merge", declare(json!([{ "test": ADDS_ID, "reason": "luật đổi" }]))).await.unwrap();
+    assert_eq!(stored_declarations(&f, &ws.id).await.1, Some(sw_head(&ws).await));
+
+    // Người dùng merge ở đúng HEAD đã khai báo: qua, và commit gộp có phần khai báo ngay trước trailer.
+    let repo = f.root.join("repo");
+    f.engine.merge_workspace(&ws.id, false).await.unwrap();
+    let message = git(&repo, &["log", "-1", "--format=%B"]).await;
+    let section = format!("Test bị xoá/đổi tên:\n- {ADDS_ID} — luật đổi");
+    assert!(message.contains(&section), "{message}");
+    assert!(message.trim_end().ends_with(&format!("KOOLA-Task: {}", ws.id)), "{message}");
+    assert!(message.find("Test bị xoá/đổi tên:").unwrap() < message.find("KOOLA-Task:").unwrap(), "{message}");
+}
+
+/// Khởi động engine chạy lại ở nền các việc còn mở chỉ có dòng test theo scheme cũ; trong lúc chờ, cổng và giao diện nói "đang chạy lại".
+/// Việc đã merge/huỷ không bị đụng và giữ dòng cũ để xem.
+#[tokio::test]
+async fn open_reruns_head_tests_that_only_have_an_old_scheme_row() {
+    let f = fixture("removed-rerun").await;
+    sample_repo(&f, "node --test", "").await;
+    let ws = new_ws(&f, "viec-1").await;
+    let discarded = new_ws(&f, "viec-2").await;
+    // Việc còn mở nhưng chưa chạy được (còn thay đổi chưa commit): lượt quét đặt lịch rồi bị từ chối.
+    let dirty = new_ws(&f, "viec-3").await;
+    f.engine.baseline_for_new_task(&ws, true).await;
+    assert_eq!(head_run(&f, &ws).await.status, "passed");
+    assert_eq!(head_run(&f, &discarded).await.status, "passed");
+    assert_eq!(head_run(&f, &dirty).await.status, "passed");
+    f.engine.discard_workspace(&discarded.id).await.unwrap();
+    sqlx::query("UPDATE test_runs SET id_scheme = 1 WHERE kind = 'head'").execute(f.engine.pool()).await.unwrap();
+    std::fs::write(Path::new(&dirty.path).join("tam.txt"), "chưa commit").unwrap();
+    let head = sw_head(&ws).await;
+
+    // Trước khi chạy lại: không dùng được để qua cổng; việc đã huỷ giữ dòng cũ làm lịch sử.
+    let gate = f.engine.gate(&reload(&f, &ws.id).await, None).await.unwrap();
+    assert!(!gate.ok && gate.missing.iter().any(|m| m.starts_with("kết quả theo cách đặt mã cũ")), "{:?}", gate.missing);
+    assert!(gate.test_run.as_ref().is_some_and(|t| t.stale_scheme && !t.current));
+    let history = f.engine.gate(&reload(&f, &discarded.id).await, None).await.unwrap();
+    assert!(history.test_run.as_ref().is_some_and(|t| t.status == "passed" && !t.stale_scheme), "lịch sử giữ dòng Test cũ để hiển thị");
+
+    // Mở mặc định (tiến trình ngắn như `studio ws *`): KHÔNG đặt lịch gì, không có dòng nào đổi.
+    let short_lived = Engine::open(config(&f.root), Arc::new(|_| {})).await.unwrap();
+    short_lived.settle_tests().await;
+    assert!(!short_lived.has_test_job(&ws.id));
+    assert_eq!(rows(&f, "head").await.len(), 3, "mở mặc định không chạy lại test");
+    assert!(rows(&f, "head").await.iter().all(|r| r.id_scheme == 1));
+
+    // Nơi sống lâu (app) chọn chạy lại: chạy ở nền, không chờ. Giữ khoá project để lượt đăng ký phải chờ, nhìn được trạng thái "sắp chạy".
+    let events: Arc<Mutex<Vec<StudioEvent>>> = Arc::default();
+    let sink = events.clone();
+    let again = Engine::open(config(&f.root), Arc::new(move |e| sink.lock().unwrap().push(e))).await.unwrap();
+    let lock = again.project_lock(&ws.team).await;
+    again.resume_stale_head_tests();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !(again.head_rerun_pending(&ws.id) && again.head_rerun_pending(&dirty.id)) {
+        assert!(std::time::Instant::now() < deadline, "lượt quét phải đặt lịch cho hai việc còn mở");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Đã đặt lịch cho đúng việc đó: giao diện/cổng nói "đang chạy lại". Việc đã huỷ không có gì sắp chạy.
+    let during = again.latest_test_run(&ws.id, Some(&head)).await.unwrap().unwrap();
+    assert!(during.stale_scheme && during.rerunning, "{during:?}");
+    assert!(!again.head_rerun_pending(&discarded.id));
+    drop(lock);
+    again.settle_tests().await;
+    let heads = rows(&f, "head").await;
+    let of = |id: &str| heads.iter().filter(|r| r.workspace_id.as_deref() == Some(id)).map(|r| r.id_scheme).collect::<Vec<_>>();
+    assert_eq!(of(&ws.id), vec![1, crate::testrun::TEST_ID_SCHEME], "việc còn mở có thêm một lần chạy theo scheme hiện tại");
+    assert_eq!(of(&discarded.id), vec![1], "việc đã huỷ không bị chạy lại");
+    // Việc bị từ chối: không chạy, câu chữ đổi sang "cần chạy lại", và có sự kiện việc để giao diện đọc lại.
+    assert_eq!(of(&dirty.id), vec![1], "việc còn thay đổi chưa commit không chạy được");
+    let dirty_head = sw_head(&dirty).await;
+    let idle = again.latest_test_run(&dirty.id, Some(&dirty_head)).await.unwrap().unwrap();
+    assert!(idle.stale_scheme && !idle.rerunning, "{idle:?}");
+    // Sự kiện phát SAU khi gỡ bộ đếm (nên có thể tới sau `settle_tests`): chờ có hạn.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !events.lock().unwrap().iter().any(|e| matches!(e, StudioEvent::Workspace(w) if w.id == dirty.id)) {
+        assert!(std::time::Instant::now() < deadline, "lượt quét bị từ chối phải phát sự kiện việc");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Dòng mới thoả cổng (ngoài các điều kiện khác).
+    let view = again.latest_test_run(&ws.id, Some(&head)).await.unwrap().unwrap();
+    assert!(view.current && !view.stale_scheme && view.status == "passed", "{view:?}");
+    let gate = again.gate(&again.workspace(&ws.id).await.unwrap().unwrap(), None).await.unwrap();
+    assert!(!gate.missing.iter().any(|m| m.contains("đặt mã cũ") || m.contains("chưa có kết quả test")), "{:?}", gate.missing);
+    again.settle_tests().await;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Lỗi mã thoát ngoài từng test đi cùng test bị mất; bỏ qua (skip) test đang qua
+// ---------------------------------------------------------------------------------------------------------------------
+
+const COVERAGE_CMD: &str = "node --test --experimental-test-coverage --test-coverage-lines=100";
+const COV_SRC_FULL: &str = "exports.add = (a, b) => a + b;\n";
+const COV_SRC_UNUSED: &str = "exports.add = (a, b) => a + b;\nexports.unused = () => {\n  let x = 1;\n  x += 1;\n  x += 2;\n  return x;\n};\n";
+const COV_TEST_HEADER: &str = "const test = require('node:test');\nconst assert = require('node:assert');\nconst { add } = require('../src/add.js');\n";
+const COV_ID_MORE: &str = "test/sample.test.js::adds more";
+
+/// Repo có baseline SẠCH và phủ 100% dòng (ngưỡng coverage), hai test `adds` và `adds more`.
+async fn coverage_repo(f: &Fixture, tests: &str) -> WorkspaceRow {
+    let repo = sample_repo(f, COVERAGE_CMD, "").await;
+    assert_eq!(COV_SRC_FULL, ADD_OK, "nguồn đã commit sẵn bởi sample_repo");
+    commit_file(&repo, "test/sample.test.js", tests).await;
+    let ws = new_ws(f, "viec-1").await;
+    f.engine.baseline_for_new_task(&ws, true).await;
+    assert_eq!(run_in_ws(f, "coder", "viec-1", "thêm b").await.status, "done");
+    ws
+}
+
+/// Test `adds more` bị xoá VÀ code mới làm hụt ngưỡng coverage: jest/node thoát 1 trong khi `adds` vẫn qua. Khai báo test bị xoá
+/// không được che lỗi mã thoát: lần chạy ghi `outside_tests` kèm test bị mất, và `request_merge` giữ việc ở `open`.
+#[tokio::test]
+async fn declaring_a_missing_test_never_waives_a_non_zero_exit_outside_the_tests() {
+    let f = fixture("removed-exit-outside").await;
+    let both = format!("{COV_TEST_HEADER}test('adds', () => assert.equal(add(1, 2), 3));\ntest('adds more', () => assert.equal(add(2, 2), 4));\n");
+    let ws = coverage_repo(&f, &both).await;
+    let wt = PathBuf::from(&ws.path);
+    commit_file(&wt, "src/add.js", COV_SRC_UNUSED).await;
+    commit_file(&wt, "test/sample.test.js", &format!("{COV_TEST_HEADER}test('adds', () => assert.equal(add(1, 2), 3));\n")).await;
+    let run = head_run(&f, &ws).await;
+    assert_eq!(
+        (run.status.as_str(), run.exit_code, ids(&run.missing_json), ids(&run.new_failures_json), run.block_reason.as_deref()),
+        ("failed", Some(1), vec![COV_ID_MORE.to_string()], vec![], Some("outside_tests")),
+        "{run:?}"
+    );
+    tool(&f, "reviewer", "report_review", json!({ "workspace": "viec-1", "approved": true, "summary": "ổn" })).await.unwrap();
+
+    // Câu của cổng nêu cả test bị mất lẫn lỗi mã thoát.
+    let gate = f.engine.gate(&reload(&f, &ws.id).await, None).await.unwrap();
+    assert!(gate.missing.iter().any(|m| m.contains("1 test đang qua") && m.contains("mã thoát 1") && m.contains("ngoài từng test")), "{:?}", gate.missing);
+    // Khai báo test bị xoá: vẫn bị chặn vì mã thoát; việc giữ nguyên, không ghi khai báo.
+    let err = tool(&f, "lead", "request_merge", declare(json!([{ "test": COV_ID_MORE, "reason": "gộp vào test khác" }]))).await.unwrap_err();
+    assert!(err.contains("mã thoát 1") && err.contains("ngoài từng test") && err.contains("không miễn được"), "{err}");
+    assert_eq!((reload(&f, &ws.id).await.status.as_str(), stored_declarations(&f, &ws.id).await), ("open", (None, None)));
+    // Không khai báo cũng bị chặn, cùng câu.
+    assert!(tool(&f, "lead", "request_merge", json!({ "workspace": "viec-1", "summary": "xong" })).await.is_err());
+    stop_tests(&f, &ws.id).await;
+}
+
+/// Bỏ qua (`skip`) một test đang qua ở nhánh gốc: bị chặn như test bị mất; khai báo kèm lý do thì qua. (Bỏ qua sẵn ở nhánh gốc rồi vẫn bỏ
+/// qua thì không chặn: xem test thuần của `compare` trong testrun.rs.)
+#[tokio::test]
+async fn skipping_a_passing_test_blocks_until_declared() {
+    let f = fixture("removed-skipped").await;
+    sample_repo(&f, "node --test", "").await;
+    let ws = new_ws(&f, "viec-1").await;
+    f.engine.baseline_for_new_task(&ws, true).await;
+    assert_eq!(run_in_ws(&f, "coder", "viec-1", "thêm b").await.status, "done");
+    // `adds` (đang qua ở nhánh gốc) bị bỏ qua; `legacy broken` vẫn hỏng sẵn như baseline.
+    commit_file(Path::new(&ws.path), "test/sample.test.js", &TESTS.replace("test('adds'", "test.skip('adds'")).await;
+    let run = head_run(&f, &ws).await;
+    assert_eq!((run.status.as_str(), ids(&run.missing_json), ids(&run.new_failures_json)), ("failed", vec![ADDS_ID.to_string()], vec![]), "{run:?}");
+    tool(&f, "reviewer", "report_review", json!({ "workspace": "viec-1", "approved": true, "summary": "ổn" })).await.unwrap();
+
+    let err = tool(&f, "lead", "request_merge", json!({ "workspace": "viec-1", "summary": "xong" })).await.unwrap_err();
+    // Câu cổng gọi đúng là "bị bỏ qua" (không phải "biến mất") kèm hướng dẫn riêng, và danh sách chi tiết tách đúng nhóm.
+    assert!(err.contains("1 test đang qua ở nhánh gốc nay bị bỏ qua (skip/xit/todo) ở HEAD mà chưa khai báo"), "{err}");
+    assert!(err.contains("bỏ dấu skip") && err.contains("báo người dùng sửa môi trường"), "{err}");
+    assert!(err.contains(&format!("bị bỏ qua ở HEAD mà chưa khai báo (1):\n  - {ADDS_ID}")), "{err}");
+    assert!(!err.contains("nay biến mất mà chưa khai báo"), "{err}");
+    assert_eq!(reload(&f, &ws.id).await.status, "open");
+    tool(&f, "lead", "request_merge", declare(json!([{ "test": ADDS_ID, "reason": "tạm bỏ qua vì phụ thuộc dịch vụ ngoài" }]))).await.unwrap();
+    assert_eq!(reload(&f, &ws.id).await.status, "ready");
+
     stop_tests(&f, &ws.id).await;
 }

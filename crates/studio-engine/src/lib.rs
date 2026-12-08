@@ -30,7 +30,7 @@ pub use studio_core::{AgentView, TeamView};
 pub use conversations::{ConversationDetail, ConversationRow, PlanRow, TurnRow};
 pub use files::{FileRoot, FileRootRef, RootKind};
 pub use gate::{Gate, Verdict};
-pub use testrun::TestRunView;
+pub use testrun::{TestRunView, block_message};
 pub use lessons::{Lesson, Lessons};
 pub use lifecycle::{ResumeStarted, SyncResult, WorkspaceView};
 pub use projects::{GuidanceFile, ProjectInput, ProjectView, RepoInspection};

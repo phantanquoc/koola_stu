@@ -130,20 +130,44 @@ fn json_array_len(json: Option<&str>) -> usize {
 }
 
 /// Một dòng cho lần engine chạy test trên HEAD: trạng thái, commit ngắn, số test mới hỏng và số test biến mất so với baseline.
-fn format_head_run(status: &str, commit_sha: &str, new_failures_json: Option<&str>, missing_json: Option<&str>) -> String {
+/// Lần `failed` của DB mới (có `block_reason`) dùng đúng câu của cổng (`studio_engine::block_message`): chặn chỉ vì mã thoát thì nêu lý do
+/// thật, không còn "0 test mới hỏng, 0 test mất". `block` = `Some((block_reason, exit_code))` chỉ khi DB có cột `block_reason`; DB của các
+/// vòng cũ (không có cột) và lần `passed` giữ dòng đếm số test.
+fn format_head_run(status: &str, commit_sha: &str, new_failures_json: Option<&str>, missing_json: Option<&str>, block: Option<(Option<&str>, Option<i64>)>) -> String {
     let short: String = commit_sha.chars().take(8).collect();
-    format!("- {status} @ {short}: {} test mới hỏng, {} test mất", json_array_len(new_failures_json), json_array_len(missing_json))
+    let (new_failures, missing) = (json_array_len(new_failures_json), json_array_len(missing_json));
+    match block {
+        Some((reason, exit_code)) if status == "failed" => {
+            format!("- {status} @ {short}: {}", studio_engine::block_message(reason, exit_code, new_failures, missing))
+        }
+        _ => format!("- {status} @ {short}: {new_failures} test mới hỏng, {missing} test mất"),
+    }
 }
 
-/// Các lần engine chạy test trên HEAD của việc (`test_runs`, `kind = 'head'`) theo thứ tự thời gian.
+/// Các lần engine chạy test trên HEAD của việc (`test_runs`, `kind = 'head'`) theo thứ tự thời gian. DB của vòng cũ không có cột
+/// `block_reason` (và có thể không có `exit_code`): phát hiện bằng `pragma_table_info` rồi rơi về dòng đếm số test, không bỏ dòng nào.
 async fn head_test_runs_text(pool: &sqlx::SqlitePool) -> String {
+    let has_reason: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pragma_table_info('test_runs') WHERE name IN ('block_reason', 'exit_code')")
+        .fetch_one(pool)
+        .await
+        .unwrap_or(0);
+    if has_reason == 2 {
+        let runs: Vec<(String, String, Option<String>, Option<String>, Option<String>, Option<i64>)> = sqlx::query_as(
+            "SELECT status, commit_sha, new_failures_json, missing_json, block_reason, exit_code FROM test_runs WHERE kind = 'head' \
+             ORDER BY started_at, rowid",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap_or_default();
+        return runs.iter().map(|(s, c, n, m, r, e)| format_head_run(s, c, n.as_deref(), m.as_deref(), Some((r.as_deref(), *e))) + "\n").collect();
+    }
     let runs: Vec<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
         "SELECT status, commit_sha, new_failures_json, missing_json FROM test_runs WHERE kind = 'head' ORDER BY started_at, rowid",
     )
     .fetch_all(pool)
     .await
     .unwrap_or_default();
-    runs.iter().map(|(s, c, n, m)| format_head_run(s, c, n.as_deref(), m.as_deref()) + "\n").collect()
+    runs.iter().map(|(s, c, n, m)| format_head_run(s, c, n.as_deref(), m.as_deref(), None) + "\n").collect()
 }
 
 /// Phán quyết review của lead (`verdicts`, `kind = 'review'`).
@@ -368,10 +392,57 @@ mod tests {
     #[test]
     fn head_run_line_counts_new_failures_and_missing() {
         assert_eq!(
-            format_head_run("failed", "0123456789abcdef", Some(r#"["a.test.js::x","b.test.js::y"]"#), Some(r#"["c.test.js::z"]"#)),
+            format_head_run("failed", "0123456789abcdef", Some(r#"["a.test.js::x","b.test.js::y"]"#), Some(r#"["c.test.js::z"]"#), None),
             "- failed @ 01234567: 2 test mới hỏng, 1 test mất"
         );
-        assert_eq!(format_head_run("passed", "abc", None, Some("không phải json")), "- passed @ abc: 0 test mới hỏng, 0 test mất");
+        assert_eq!(format_head_run("passed", "abc", None, Some("không phải json"), None), "- passed @ abc: 0 test mới hỏng, 0 test mất");
+    }
+
+    #[test]
+    fn head_run_line_uses_the_gate_text_for_exit_code_only_blocks() {
+        for (reason, needle) in [
+            ("unrecognized_baseline_failing", "`test_command`"),
+            ("unrecognized_baseline_clean", "nhánh gốc chạy sạch"),
+            ("head_report_lost", "thay đổi của việc"),
+            ("no_baseline", "không có kết quả baseline"),
+            ("outside_tests", "ngoài từng test"),
+        ] {
+            let line = format_head_run("failed", "0123456789abcdef", Some("[]"), Some("[]"), Some((Some(reason), Some(3))));
+            assert!(line.starts_with("- failed @ 01234567: test HỎNG: ") && line.contains(needle) && line.contains("mã thoát 3"), "{line}");
+            assert!(!line.contains("0 test mới hỏng"), "{line}");
+        }
+        // Có test mới hỏng: câu của cổng nêu số; lần qua: vẫn là dòng đếm.
+        assert_eq!(
+            format_head_run("failed", "0123456789abcdef", Some(r#"["a"]"#), Some("[]"), Some((None, Some(1)))),
+            "- failed @ 01234567: test HỎNG: 1 test mới hỏng, 0 test đang qua ở nhánh gốc nay biến mất"
+        );
+        assert_eq!(format_head_run("passed", "abc", Some("[]"), Some("[]"), Some((None, Some(0)))), "- passed @ abc: 0 test mới hỏng, 0 test mất");
+    }
+
+    #[tokio::test]
+    async fn digest_reads_block_reason_when_the_column_exists() {
+        let pool = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        sqlx::query(
+            "CREATE TABLE test_runs (kind TEXT, status TEXT, commit_sha TEXT, new_failures_json TEXT, missing_json TEXT, started_at TEXT, \
+             exit_code INTEGER, block_reason TEXT)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO test_runs VALUES ('head', 'failed', 'aaaaaaaaaaaa', '[]', '[]', '1', 2, 'outside_tests'), \
+             ('head', 'failed', 'bbbbbbbbbbbb', '[\"t\"]', '[]', '2', 1, NULL), ('head', 'passed', 'cccccccccccc', '[]', '[]', '3', 0, NULL), \
+             ('baseline', 'failed', 'dddddddddddd', NULL, NULL, '0', 1, NULL)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let text = head_test_runs_text(&pool).await;
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3, "{text}");
+        assert!(lines[0].starts_with("- failed @ aaaaaaaa: test HỎNG: ") && lines[0].contains("ngoài từng test") && !lines[0].contains("0 test mới hỏng"), "{text}");
+        assert_eq!(lines[1], "- failed @ bbbbbbbb: test HỎNG: 1 test mới hỏng, 0 test đang qua ở nhánh gốc nay biến mất");
+        assert_eq!(lines[2], "- passed @ cccccccc: 0 test mới hỏng, 0 test mất");
     }
 
     #[tokio::test]

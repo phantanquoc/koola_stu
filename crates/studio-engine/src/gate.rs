@@ -149,11 +149,10 @@ impl Engine {
             match &test_run {
                 Some(t) if t.current && t.status == "passed" => {}
                 Some(t) if t.current && t.status == "running" => missing.push("test đang chạy".to_string()),
-                Some(t) if t.current && t.status == "failed" => missing.push(format!(
-                    "test HỎNG: {} test mới hỏng, {} test đang qua ở nhánh gốc nay biến mất",
-                    t.new_failures.len(),
-                    t.missing.len()
-                )),
+                // Một nguồn câu chữ duy nhất (`TestRunView::block_text`, dựng từ `block_message`): nêu đúng lý do bị chặn và việc cần làm.
+                Some(t) if t.current && t.status == "failed" => missing.push(
+                    t.block_text.clone().unwrap_or_else(|| "test HỎNG".to_string()),
+                ),
                 Some(t) if t.current && t.status == "error" => missing.push("không chạy được test (xem đầu ra test)".to_string()),
                 _ => missing.push("chưa có kết quả test cho bản code hiện tại".to_string()),
             }

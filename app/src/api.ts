@@ -246,6 +246,10 @@ export interface TestRun {
   /** Test đang qua ở baseline mà HEAD không còn. */
   missing: string[];
   report_format: "jest-json" | "junit" | "node-test" | "exit-code" | null;
+  /** Mã lý do bị chặn chỉ vì mã thoát (không có test mới hỏng/bị mất); null nếu không thuộc loại này. */
+  block_reason: string | null;
+  /** Câu giải thích vì sao HỎNG (cùng câu với cổng và request_merge); null khi không HỎNG. */
+  block_text: string | null;
   output_tail: string | null;
   started_at: string;
   finished_at: string | null;

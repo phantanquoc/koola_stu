@@ -41,7 +41,8 @@ function TestLine({ run }: { run: TestRun | null }) {
     <li>
       <strong>Test:</strong> <span className={`badge ${s.cls}`}>{s.text}</span>{" "}
       <span className="muted">{run.current ? "áp dụng cho bản hiện tại" : "cũ, code đã đổi sau đó"}</span>
-      {(run.status === "failed" || run.status === "passed") && (
+      {run.status === "failed" && run.block_text && <div className="muted">{run.block_text}</div>}
+      {run.status === "passed" && (
         <div className="muted">
           {run.new_failures.length} test hỏng mới · {run.missing.length} test bị mất
           {run.report_format === "exit-code" && " · chỉ đọc được mã thoát"}

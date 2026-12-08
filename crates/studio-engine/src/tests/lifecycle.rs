@@ -52,7 +52,7 @@ pub(super) async fn run_in_ws(f: &Fixture, agent: &str, ws: &str, prompt: &str) 
 /// Ghi một dòng `test_runs` (head) như engine ghi sau khi chạy test, để dựng các tình huống của cổng mà không phải chạy test thật.
 pub(super) async fn put_test_run(f: &Fixture, ws: &WorkspaceRow, sha: &str, status: &str, new_failures: &[&str], missing: &[&str]) {
     sqlx::query(
-        "INSERT INTO test_runs (id, project, workspace_id, commit_sha, command, kind, status, exit_code, report_format,          new_failures_json, missing_json, output_tail, finished_at)          VALUES (?, 'coding', ?, ?, 'node --test', 'head', ?, ?, 'node-test', ?, ?, 'đầu ra của test', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+        "INSERT INTO test_runs (id, project, workspace_id, commit_sha, command, kind, status, exit_code, report_format,          new_failures_json, missing_json, output_tail, finished_at, id_scheme)          VALUES (?, 'coding', ?, ?, 'node --test', 'head', ?, ?, 'node-test', ?, ?, 'đầu ra của test', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), ?)",
     )
     .bind(uuid::Uuid::new_v4().to_string())
     .bind(&ws.id)
@@ -61,6 +61,7 @@ pub(super) async fn put_test_run(f: &Fixture, ws: &WorkspaceRow, sha: &str, stat
     .bind(if status == "passed" { 0 } else { 1 })
     .bind(serde_json::to_string(new_failures).unwrap())
     .bind(serde_json::to_string(missing).unwrap())
+    .bind(crate::testrun::TEST_ID_SCHEME)
     .execute(f.engine.pool())
     .await
     .unwrap();

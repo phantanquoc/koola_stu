@@ -665,8 +665,83 @@ pub async fn run_shell(
         timed_out,
         cancelled: was_cancelled,
         seconds: started.elapsed().as_secs(),
-        output_tail: tail(&output, SETUP_OUTPUT_TAIL),
+        // Điểm DUY NHẤT dựng đầu ra của lệnh shell (setup và test đều đi qua đây): bỏ mã màu ANSI trước khi cắt đuôi.
+        output_tail: tail(&strip_ansi(&output), SETUP_OUTPUT_TAIL),
     })
+}
+
+/// Số ký tự tối đa của một chuỗi escape; dài hơn thì coi là hỏng và không nuốt phần văn bản phía sau.
+const MAX_ESCAPE: usize = 4096;
+
+/// Bỏ chuỗi escape ANSI khỏi đầu ra:
+/// - CSI `ESC [ <tham số 0x30-0x3F>* <trung gian 0x20-0x2F>* <ký tự cuối 0x40-0x7E>` (màu, di chuyển con trỏ);
+/// - OSC `ESC ] ... (BEL | ESC \)`, và DCS/SOS/PM/APC (`ESC P`, `ESC X`, `ESC ^`, `ESC _`) tới `ESC \` (ST);
+/// - `ESC <trung gian 0x20-0x2F>* <ký tự cuối 0x30-0x7E>` (kể cả `ESC x` hai ký tự, `ESC ( B` chọn bảng ký tự).
+/// Chuỗi hỏng (có ký tự lạ xen vào, sai thứ tự, hay không thấy ký tự kết thúc trong `MAX_ESCAPE` ký tự) chỉ bị bỏ phần mở đầu,
+/// văn bản phía sau được giữ. Chuỗi bị cắt dở ngay cuối đầu ra thì bị bỏ hết.
+pub fn strip_ansi(s: &str) -> String {
+    let c: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < c.len() {
+        if c[i] != '\u{1b}' {
+            out.push(c[i]);
+            i += 1;
+            continue;
+        }
+        i = skip_escape(&c, i);
+    }
+    out
+}
+
+/// Xử lý một chuỗi bắt đầu bằng ESC ở `c[start]`; trả về vị trí tiếp theo cần đọc (phần bị bỏ nằm giữa hai vị trí).
+fn skip_escape(c: &[char], start: usize) -> usize {
+    let limit = (start + MAX_ESCAPE).min(c.len());
+    let Some(&kind) = c.get(start + 1) else { return c.len() }; // ESC lẻ ở cuối
+    match kind {
+        '[' => {
+            let mut j = start + 2;
+            // Tham số, rồi trung gian, rồi ký tự cuối; sai thứ tự hoặc ký tự lạ là hỏng.
+            while j < limit && ('\u{30}'..='\u{3f}').contains(&c[j]) {
+                j += 1;
+            }
+            while j < limit && ('\u{20}'..='\u{2f}').contains(&c[j]) {
+                j += 1;
+            }
+            match c.get(j) {
+                Some(f) if j < limit && ('\u{40}'..='\u{7e}').contains(f) => j + 1,
+                None if j == c.len() => c.len(), // bị cắt dở ở cuối đầu ra
+                _ => start + 2,                  // hỏng: bỏ `ESC [`, giữ phần sau
+            }
+        }
+        ']' | 'P' | 'X' | '^' | '_' => {
+            let bel_ends = kind == ']';
+            let mut j = start + 2;
+            while j < limit {
+                if bel_ends && c[j] == '\u{7}' {
+                    return j + 1;
+                }
+                if c[j] == '\u{1b}' {
+                    // ST = `ESC \`; một ESC khác thì chuỗi này kết thúc ở đó (phần mở đầu bị bỏ, ESC mới được xử lý tiếp).
+                    return if c.get(j + 1) == Some(&'\\') { j + 2 } else { j };
+                }
+                j += 1;
+            }
+            if j >= c.len() { c.len() } else { start + 2 } // không thấy kết thúc trong giới hạn: giữ văn bản
+        }
+        _ => {
+            // `ESC <trung gian>* <ký tự cuối>`.
+            let mut j = start + 1;
+            while j < limit && ('\u{20}'..='\u{2f}').contains(&c[j]) {
+                j += 1;
+            }
+            match c.get(j) {
+                Some(f) if j < limit && ('\u{30}'..='\u{7e}').contains(f) => j + 1,
+                None => c.len(),
+                _ => j, // hỏng: bỏ ESC và các ký tự trung gian, giữ phần sau
+            }
+        }
+    }
 }
 
 /// Chạy lệnh setup trong `dir` (xem `run_shell`). Lệnh chạy lỗi vẫn trả `Ok` kèm `ok = false`;
@@ -922,6 +997,44 @@ mod tests {
         let slow = run_setup(&dir, "node -e \"setTimeout(() => {}, 60000)\"", Duration::from_secs(1)).await.unwrap();
         assert!(!slow.ok && slow.timed_out, "{slow:?}");
         assert!(slow.seconds < 30);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strip_ansi_removes_csi_osc_and_two_char_escapes() {
+        // CSI: màu, nhiều tham số, di chuyển con trỏ, xoá dòng.
+        assert_eq!(strip_ansi("\u{1b}[36mxanh\u{1b}[0m \u{1b}[1;31;40mđỏ\u{1b}[m \u{1b}[2K\u{1b}[1Gxong"), "xanh đỏ xong");
+        // OSC kết thúc bằng BEL hoặc ST (`ESC \`).
+        assert_eq!(strip_ansi("a\u{1b}]0;tiêu đề\u{7}b\u{1b}]8;;http://x\u{1b}\\link\u{1b}]8;;\u{1b}\\c"), "ablinkc");
+        // Chuỗi 2 ký tự `ESC x`, và escape bị cắt dở ở cuối.
+        assert_eq!(strip_ansi("a\u{1b}=b\u{1b}7c\u{1b}"), "abc");
+        assert_eq!(strip_ansi("treo\u{1b}[31"), "treo");
+        // ESC + trung gian + ký tự cuối: chọn bảng ký tự không để lại chữ `B` lẻ.
+        assert_eq!(strip_ansi("a\u{1b}(Bb\u{1b}%Gc\u{1b}#8d"), "abcd");
+        // DCS/APC/PM/SOS: bỏ cả phần dữ liệu tới ST.
+        assert_eq!(strip_ansi("a\u{1b}Pq#0;2;0\u{1b}\\b\u{1b}_app data\u{1b}\\c\u{1b}^pm\u{1b}\\d\u{1b}Xsos\u{1b}\\e"), "abcde");
+        // CSI hỏng không nuốt văn bản: ký tự lạ xen vào, sai thứ tự (trung gian rồi tham số), hay xuống dòng.
+        assert_eq!(strip_ansi("a\u{1b}[1;2é còn lại"), "a1;2é còn lại");
+        assert_eq!(strip_ansi("a\u{1b}[ 1m còn"), "a 1m còn"); // trung gian (SP) rồi tham số (`1`) là sai thứ tự: chỉ bỏ `ESC [`
+        assert_eq!(strip_ansi("x\u{1b}[31\nhết dòng"), "x31\nhết dòng");
+        // Không thấy ký tự cuối trong giới hạn: giữ văn bản, không nuốt tới hết đầu ra.
+        let long = format!("\u{1b}]0;{}\nvăn bản sau", "t".repeat(MAX_ESCAPE + 10));
+        assert!(strip_ansi(&long).ends_with("văn bản sau") && strip_ansi(&long).contains("ttt"));
+        // Hai chuỗi liền nhau, ESC lạ trong OSC không nuốt chuỗi sau.
+        assert_eq!(strip_ansi("\u{1b}]0;x\u{1b}[31mđỏ"), "đỏ");
+        // Văn bản thường (kể cả Unicode, `[` đứng một mình) giữ nguyên.
+        assert_eq!(strip_ansi("ok [36m ✓ đã qua\n"), "ok [36m ✓ đã qua\n");
+    }
+
+    #[tokio::test]
+    async fn run_shell_output_tail_has_no_ansi_codes() {
+        let dir = std::env::temp_dir().join(format!("studio-ansi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = run_shell(&dir, "node -e \"console.log('\\x1b[36mxanh\\x1b[0m'); console.error('\\x1b[31mdo\\x1b[0m')\"", Duration::from_secs(60), &[], None)
+            .await
+            .unwrap();
+        assert!(out.output_tail.contains("xanh") && out.output_tail.contains("do") && !out.output_tail.contains('\u{1b}'), "{out:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

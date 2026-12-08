@@ -37,17 +37,26 @@ struct Row {
     new_failures_json: Option<String>,
     missing_json: Option<String>,
     output_tail: Option<String>,
+    block_reason: Option<String>,
+    id_scheme: i64,
 }
 
 async fn rows(f: &Fixture, kind: &str) -> Vec<Row> {
     sqlx::query_as(
-        "SELECT status, workspace_id, commit_sha, exit_code, report_format, tests_json, new_failures_json, missing_json, output_tail \
+        "SELECT status, workspace_id, commit_sha, exit_code, report_format, tests_json, new_failures_json, missing_json, output_tail, \
+         block_reason, id_scheme \
          FROM test_runs WHERE kind = ? ORDER BY started_at, rowid",
     )
     .bind(kind)
     .fetch_all(f.engine.pool())
     .await
     .unwrap()
+}
+
+/// `tests_json` (mã thô → `{status, norm, seq}`) rút gọn còn mã thô → trạng thái.
+fn statuses(json: &str) -> BTreeMap<String, String> {
+    let all: BTreeMap<String, serde_json::Value> = serde_json::from_str(json).unwrap();
+    all.into_iter().map(|(k, v)| (k, v["status"].as_str().unwrap().to_string())).collect()
 }
 
 fn ids(json: &Option<String>) -> Vec<String> {
@@ -68,11 +77,12 @@ async fn head_run(f: &Fixture, ws: &WorkspaceRow) -> Row {
 /// Baseline đã có sẵn trong DB (không chạy gì): để thử các tình huống chỉ cần HEAD chạy.
 async fn seed_baseline(f: &Fixture, ws: &WorkspaceRow, command: &str) {
     sqlx::query(
-        "INSERT INTO test_runs (id, project, commit_sha, command, kind, status, exit_code, report_format, tests_json, finished_at) \
-         VALUES ('bl-seed', 'coding', ?, ?, 'baseline', 'passed', 0, 'exit-code', '{}', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+        "INSERT INTO test_runs (id, project, commit_sha, command, kind, status, exit_code, report_format, tests_json, finished_at, id_scheme) \
+         VALUES ('bl-seed', 'coding', ?, ?, 'baseline', 'passed', 0, 'exit-code', '{}', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), ?)",
     )
     .bind(&ws.base_commit)
     .bind(command)
+    .bind(crate::testrun::TEST_ID_SCHEME)
     .execute(f.engine.pool())
     .await
     .unwrap();
@@ -99,7 +109,7 @@ async fn preexisting_failures_do_not_block_but_new_failures_and_missing_tests_do
     let b = &baseline[0];
     assert_eq!((b.status.as_str(), b.workspace_id.as_deref(), b.commit_sha.as_str()), ("failed", Some(ws.id.as_str()), ws.base_commit.as_str()));
     assert_eq!((b.exit_code, b.report_format.as_deref()), (Some(1), Some("node-test")));
-    let tests: BTreeMap<String, String> = serde_json::from_str(b.tests_json.as_deref().unwrap()).unwrap();
+    let tests: BTreeMap<String, String> = statuses(b.tests_json.as_deref().unwrap());
     assert_eq!(tests.get("test/sample.test.js::adds").map(String::as_str), Some("passed"));
     assert_eq!(tests.get("test/sample.test.js::legacy broken").map(String::as_str), Some("failed"));
     assert!(b.output_tail.as_deref().unwrap().contains("legacy broken"), "{:?}", b.output_tail);
@@ -316,7 +326,7 @@ async fn same_test_name_in_two_node_files_never_collides_or_depends_on_completio
     f.engine.baseline_for_new_task(&ws, true).await;
     let baseline = rows(&f, "baseline").await.pop().expect("phải có baseline");
     assert_eq!((baseline.status.as_str(), baseline.report_format.as_deref()), ("failed", Some("node-test")), "{baseline:?}");
-    let base_tests: BTreeMap<String, String> = serde_json::from_str(baseline.tests_json.as_deref().unwrap()).unwrap();
+    let base_tests: BTreeMap<String, String> = statuses(baseline.tests_json.as_deref().unwrap());
     let expected: BTreeMap<String, String> = [
         ("test/a.test.js::returns 400".to_string(), "passed".to_string()),
         ("test/b.test.js::returns 400".to_string(), "failed".to_string()),
@@ -328,7 +338,7 @@ async fn same_test_name_in_two_node_files_never_collides_or_depends_on_completio
     let wt = PathBuf::from(&ws.path);
     commit_file(&wt, "test/a.test.js", &slow_a(0)).await;
     let head = head_run(&f, &ws).await;
-    let head_tests: BTreeMap<String, String> = serde_json::from_str(head.tests_json.as_deref().unwrap()).unwrap();
+    let head_tests: BTreeMap<String, String> = statuses(head.tests_json.as_deref().unwrap());
     assert_eq!(head_tests, base_tests);
     assert_eq!(head.status, "passed", "test hỏng sẵn ở b không phải test mới hỏng: {head:?}");
     assert!(ids(&head.new_failures_json).is_empty() && ids(&head.missing_json).is_empty(), "{head:?}");
@@ -398,6 +408,7 @@ async fn an_errored_baseline_is_retried_and_comparison_falls_back_to_exit_code_r
     // `legacy broken` làm lần chạy thoát 1 và không có baseline dùng được: HEAD phải thoát 0 nên chặn.
     assert_eq!(row.status, "failed", "{row:?}");
     assert!(ids(&row.new_failures_json).is_empty());
+    assert_eq!(row.block_reason.as_deref(), Some("no_baseline"), "qua đường so sánh thật: baseline lỗi nên lý do là no_baseline");
     commit_file(Path::new(&ws3.path), "x.txt", "x\n").await;
     head_run(&f, &ws3).await;
     assert_eq!(rows(&f, "baseline").await.len(), 2, "baseline lỗi phải được thử lại ở lần HEAD kế tiếp");
@@ -788,5 +799,195 @@ async fn re_preparing_on_approval_releases_the_project_lock_but_blocks_the_task(
     let started = approving.await.unwrap().unwrap();
     assert!(reload(&f, &ws.id).await.prepared_at.is_some());
     f.engine.wait_for(&started.id, Duration::from_secs(60)).await.unwrap().unwrap();
+    stop_tests(&f, &ws.id).await;
+}
+
+/// Baseline đã lưu theo cách đặt mã cũ (`id_scheme` 1) không được dùng lại: chạy baseline mới, ghi theo cách đặt mã hiện tại;
+/// sau đó baseline mới được dùng lại như thường.
+#[tokio::test]
+async fn a_cached_baseline_with_an_old_id_scheme_is_recomputed() {
+    let f = fixture("testrun-scheme").await;
+    sample_repo(&f, "node --test", "").await;
+    let ws = new_ws(&f, "viec-1").await;
+    sqlx::query(
+        "INSERT INTO test_runs (id, project, commit_sha, command, kind, status, exit_code, report_format, tests_json, finished_at) \
+         VALUES ('bl-cu', 'coding', ?, 'node --test', 'baseline', 'failed', 1, 'node-test', '{\"cu::x 6b17b85d5fe686d5743f45c0\":\"failed\"}', \
+         strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+    )
+    .bind(&ws.base_commit)
+    .execute(f.engine.pool())
+    .await
+    .unwrap();
+    assert_eq!(rows(&f, "baseline").await[0].id_scheme, 1, "dòng có từ trước migration mặc định là cách đặt mã 1");
+    f.engine.baseline_for_new_task(&ws, true).await;
+    let base = rows(&f, "baseline").await;
+    assert_eq!(base.len(), 2, "baseline cũ không được dùng lại: {base:?}");
+    assert_eq!(base[1].id_scheme, crate::testrun::TEST_ID_SCHEME);
+    assert!(!base[1].tests_json.as_deref().unwrap().contains("cu::"));
+    // Baseline mới (đúng cách đặt mã) được dùng lại.
+    f.engine.baseline_for_new_task(&ws, true).await;
+    assert_eq!(rows(&f, "baseline").await.len(), 2);
+    // Lần chạy HEAD cũng ghi cách đặt mã hiện tại.
+    assert_eq!(head_run(&f, &ws).await.id_scheme, crate::testrun::TEST_ID_SCHEME);
+}
+
+/// Lần chạy HEAD bị chặn chỉ vì mã thoát: lý do được lưu và cổng/`request_merge` nói đúng lý do và việc cần làm, không còn câu "0 test mới hỏng".
+#[tokio::test]
+async fn exit_code_only_blocks_say_the_real_reason_in_gate_and_request_merge() {
+    let f = fixture("testrun-reason").await;
+    // Lệnh không phải jest/vitest/node --test nên engine chỉ đọc được mã thoát.
+    sample_repo(&f, "node -e \"process.exit(3)\"", "").await;
+    let command = "node -e \"process.exit(3)\"";
+    let ws = new_ws(&f, "viec-1").await;
+    let seed = |status: &'static str, exit: i32| {
+        let (pool, base, id) = (f.engine.pool().clone(), ws.base_commit.clone(), uuid::Uuid::new_v4().to_string());
+        async move {
+            sqlx::query(
+                "INSERT INTO test_runs (id, project, commit_sha, command, kind, status, exit_code, report_format, tests_json, finished_at, id_scheme) \
+                 VALUES (?, 'coding', ?, ?, 'baseline', ?, ?, 'exit-code', '{}', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), ?)",
+            )
+            .bind(id)
+            .bind(base)
+            .bind(command)
+            .bind(status)
+            .bind(exit)
+            .bind(crate::testrun::TEST_ID_SCHEME)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    };
+
+    // (a) baseline cũng thoát khác 0.
+    seed("failed", 1).await;
+    let a = head_run(&f, &ws).await;
+    assert_eq!((a.status.as_str(), a.exit_code, a.block_reason.as_deref()), ("failed", Some(3), Some("unrecognized_baseline_failing")), "{a:?}");
+    let gate = f.engine.gate(&reload(&f, &ws.id).await, None).await.unwrap();
+    let line = gate.missing.iter().find(|m| m.starts_with("test HỎNG")).expect("phải có dòng test HỎNG").clone();
+    assert!(!line.contains("0 test mới hỏng"), "{line}");
+    assert!(line.contains("mã thoát 3") && line.contains("`test_command`") && line.contains("đang hỏng sẵn ở nhánh gốc"), "{line}");
+    assert_eq!(gate.test_run.as_ref().unwrap().block_text.as_deref(), Some(line.as_str()), "UI và cổng dùng cùng một câu");
+    let err = tool(&f, "lead", "request_merge", json!({ "workspace": "viec-1", "summary": "xong" })).await.unwrap_err();
+    assert!(err.contains(&line), "request_merge dùng lại đúng câu của cổng: {err}");
+
+    // (b) baseline sạch: code làm hỏng lệnh test. Commit mới để có lần chạy HEAD mới.
+    sqlx::query("DELETE FROM test_runs WHERE kind = 'baseline'").execute(f.engine.pool()).await.unwrap();
+    seed("passed", 0).await;
+    commit_file(Path::new(&ws.path), "x.txt", "x\n").await;
+    let b = head_run(&f, &ws).await;
+    assert_eq!((b.status.as_str(), b.block_reason.as_deref()), ("failed", Some("unrecognized_baseline_clean")), "{b:?}");
+    let gate = f.engine.gate(&reload(&f, &ws.id).await, None).await.unwrap();
+    assert!(gate.missing.iter().any(|m| m.contains("nhánh gốc chạy sạch") && m.contains("mã thoát 3")), "{:?}", gate.missing);
+
+    // (c) dòng đã lưu lý do `outside_tests` hiện đúng câu (so được từng test nhưng lỗi ngoài test).
+    sqlx::query("UPDATE test_runs SET block_reason = 'outside_tests' WHERE kind = 'head'").execute(f.engine.pool()).await.unwrap();
+    let gate = f.engine.gate(&reload(&f, &ws.id).await, None).await.unwrap();
+    assert!(gate.missing.iter().any(|m| m.contains("ngoài từng test")), "{:?}", gate.missing);
+    stop_tests(&f, &ws.id).await;
+}
+
+/// Dòng HEAD ghi theo cách đặt mã cũ không phải "kết quả hiện tại": cổng coi như chưa có kết quả và `start_head_run` chạy lại.
+#[tokio::test]
+async fn an_old_scheme_head_row_is_no_current_result_and_forces_a_fresh_run() {
+    let f = fixture("testrun-oldhead").await;
+    sample_repo(&f, "node --test", "").await;
+    let ws = new_ws(&f, "viec-1").await;
+    assert_eq!(head_run(&f, &ws).await.status, "passed");
+    assert!(matches!(f.engine.start_head_run(&ws.id).await.unwrap(), HeadStart::Finished));
+    let head = sw_head(&ws).await;
+    assert!(f.engine.latest_test_run(&ws.id, Some(&head)).await.unwrap().is_some());
+
+    sqlx::query("UPDATE test_runs SET id_scheme = 1 WHERE kind = 'head'").execute(f.engine.pool()).await.unwrap();
+    assert!(f.engine.latest_test_run(&ws.id, Some(&head)).await.unwrap().is_none(), "dòng scheme cũ không được trả về");
+    let gate = f.engine.gate(&reload(&f, &ws.id).await, None).await.unwrap();
+    assert!(gate.test_run.is_none() && gate.missing.iter().any(|m| m.contains("chưa có kết quả test")), "{:?}", gate.missing);
+    let HeadStart::Running(wait) = f.engine.start_head_run(&ws.id).await.unwrap() else { panic!("dòng scheme cũ không được coi là đã có kết quả") };
+    wait.finished().await;
+    let heads = rows(&f, "head").await;
+    assert_eq!((heads.len(), heads[1].id_scheme), (2, crate::testrun::TEST_ID_SCHEME));
+    assert!(f.engine.latest_test_run(&ws.id, Some(&head)).await.unwrap().is_some_and(|t| t.current));
+    stop_tests(&f, &ws.id).await;
+}
+
+async fn sw_head(ws: &WorkspaceRow) -> String {
+    git(Path::new(&ws.path), &["rev-parse", "HEAD"]).await.trim().to_string()
+}
+
+/// `jest` giả: ghi báo cáo jest-json (một test qua) vào `--outputFile` rồi thoát với mã trong `exit.txt`; có `noreport.txt` thì không ghi báo cáo.
+const FAKE_JEST: &str = "const fs = require('fs');\n\
+const arg = process.argv.find((a) => a.startsWith('--outputFile='));\n\
+const out = arg.slice('--outputFile='.length).replace(/^\"|\"$/g, '');\n\
+const code = Number(fs.readFileSync('exit.txt', 'utf8').trim() || 0);\n\
+if (!fs.existsSync('noreport.txt')) fs.writeFileSync(out, JSON.stringify({ testResults: [{ name: process.cwd() + '/a.test.js', status: 'passed', assertionResults: [{ fullName: 'ok', status: 'passed' }] }] }));\n\
+process.exit(code);\n";
+
+/// Các lý do chặn chỉ vì mã thoát đi qua đường so sánh thật (chạy lệnh, đọc báo cáo, `compare`, ghi DB, cổng), không sửa DB bằng tay:
+/// `outside_tests` (báo cáo đọc được, mọi test qua, mã thoát 1 còn baseline 0) và `head_report_lost` (HEAD mất báo cáo còn baseline đọc được).
+/// Dùng `node_modules/.bin/jest.cmd` giả (npm thêm thư mục này vào PATH) nên chỉ chạy trên Windows.
+#[tokio::test]
+async fn outside_tests_and_head_report_lost_come_from_the_real_compare_path() {
+    if !cfg!(windows) {
+        return;
+    }
+    let f = fixture("testrun-fakejest").await;
+    let repo = full_team(&f, "").await;
+    commit_file(&repo, "fake-jest.js", FAKE_JEST).await;
+    std::fs::create_dir_all(repo.join("node_modules/.bin")).unwrap();
+    commit_file(&repo, "node_modules/.bin/jest.cmd", "@echo off\r\nnode \"%~dp0..\\..\\fake-jest.js\" %*\r\n").await;
+    commit_file(&repo, "package.json", r#"{ "scripts": { "test": "jest" } }"#).await;
+    commit_file(&repo, "exit.txt", "0").await;
+    write_project(&f.root, "coding", "repo = \"repo\"\ntest_command = \"npm test\"\nteams = [\"coding\"]\n");
+    let ws = new_ws(&f, "viec-1").await;
+    f.engine.baseline_for_new_task(&ws, true).await;
+    let base = rows(&f, "baseline").await;
+    assert_eq!((base[0].status.as_str(), base[0].report_format.as_deref(), base[0].exit_code), ("passed", Some("jest-json"), Some(0)), "{base:?}");
+
+    // Mọi test qua nhưng lệnh thoát 1 (như typecheck/ngưỡng coverage hỏng).
+    let wt = PathBuf::from(&ws.path);
+    commit_file(&wt, "exit.txt", "1").await;
+    let outside = head_run(&f, &ws).await;
+    assert_eq!((outside.status.as_str(), outside.report_format.as_deref(), outside.exit_code), ("failed", Some("jest-json"), Some(1)), "{outside:?}");
+    assert_eq!(outside.block_reason.as_deref(), Some("outside_tests"));
+    assert!(ids(&outside.new_failures_json).is_empty() && ids(&outside.missing_json).is_empty());
+    let gate = f.engine.gate(&reload(&f, &ws.id).await, None).await.unwrap();
+    assert!(gate.missing.iter().any(|m| m.contains("ngoài từng test") && !m.contains("0 test mới hỏng")), "{:?}", gate.missing);
+
+    // HEAD không còn báo cáo (như script/cấu hình jest bị đổi): baseline đọc được từng test mà HEAD thì không.
+    commit_file(&wt, "noreport.txt", "x").await;
+    let lost = head_run(&f, &ws).await;
+    assert_eq!((lost.status.as_str(), lost.report_format.as_deref()), ("failed", Some("exit-code")), "{lost:?}");
+    assert_eq!(lost.block_reason.as_deref(), Some("head_report_lost"));
+    let gate = f.engine.gate(&reload(&f, &ws.id).await, None).await.unwrap();
+    assert!(gate.missing.iter().any(|m| m.contains("thay đổi của việc") && m.contains("mã thoát 1")), "{:?}", gate.missing);
+    let err = tool(&f, "lead", "request_merge", json!({ "workspace": "viec-1", "summary": "xong" })).await.unwrap_err();
+    assert!(err.contains("thay đổi của việc"), "{err}");
+    stop_tests(&f, &ws.id).await;
+}
+
+/// Tiền tố biến môi trường đi cùng lệnh đúng nguyên văn tới tiến trình test, kể cả khi `npm test` chạy `node --test` và không có dấu cách
+/// quanh `&&` (cmd tính khoảng trắng trước `&&` vào giá trị): test kiểm `GREETING === 'hi'` nên giá trị thừa dấu cách sẽ làm nó hỏng.
+#[tokio::test]
+async fn env_prefix_reaches_a_node_test_script_run_through_npm_test() {
+    let f = fixture("testrun-envprefix").await;
+    let repo = full_team(&f, "").await;
+    commit_file(&repo, "package.json", r#"{ "scripts": { "test": "node --test" } }"#).await;
+    std::fs::create_dir_all(repo.join("test")).unwrap();
+    commit_file(
+        &repo,
+        "test/env.test.js",
+        "const test = require('node:test');\nconst assert = require('node:assert');\ntest('env reaches the test', () => assert.equal(process.env.GREETING, 'hi'));\n",
+    )
+    .await;
+    let command = if cfg!(windows) { "set GREETING=hi&&npm test" } else { "export GREETING=hi && npm test" };
+    write_project(&f.root, "coding", &format!("repo = \"repo\"\ntest_command = {command:?}\nteams = [\"coding\"]\n"));
+    let ws = new_ws(&f, "viec-1").await;
+    f.engine.baseline_for_new_task(&ws, true).await;
+    let base = rows(&f, "baseline").await;
+    assert_eq!((base[0].status.as_str(), base[0].report_format.as_deref()), ("passed", Some("node-test")), "{base:?}");
+    commit_file(Path::new(&ws.path), "x.txt", "x\n").await;
+    let head = head_run(&f, &ws).await;
+    assert_eq!((head.status.as_str(), head.report_format.as_deref(), head.exit_code), ("passed", Some("node-test"), Some(0)), "{head:?}");
+    let tests = statuses(head.tests_json.as_deref().unwrap());
+    assert_eq!(tests.get("test/env.test.js::env reaches the test").map(String::as_str), Some("passed"), "{tests:?}");
     stop_tests(&f, &ws.id).await;
 }

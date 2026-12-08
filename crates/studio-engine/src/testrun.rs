@@ -75,8 +75,22 @@ pub(crate) enum TestStatus {
     Skipped,
 }
 
-/// Mã test → trạng thái. Mã = `<file tương đối từ gốc worktree, dấu />::<tên đầy đủ>`.
-pub(crate) type TestMap = BTreeMap<String, TestStatus>;
+/// Một test trong báo cáo: trạng thái, tên đã chuẩn hoá (`<file>::<tên đã thay token đổi theo lần chạy>`) và thứ tự trong báo cáo.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct TestEntry {
+    pub status: TestStatus,
+    pub norm: String,
+    pub seq: usize,
+}
+
+impl PartialEq<TestStatus> for TestEntry {
+    fn eq(&self, other: &TestStatus) -> bool {
+        self.status == *other
+    }
+}
+
+/// Mã test thô → mục. Mã thô = `<file tương đối từ gốc worktree, dấu />::<tên đầy đủ nguyên văn>` (kèm `#n` nếu trùng hệt).
+pub(crate) type TestMap = BTreeMap<String, TestEntry>;
 
 /// Kết quả một lần chạy đã đọc xong.
 #[derive(Debug, Clone)]
@@ -237,21 +251,135 @@ fn insert_node_reporters(body: &str, reporter: &Path, report: &Path) -> String {
     )
 }
 
-fn plan_for(command: &str, worktree: &Path, report_dir: &Path, run_id: &str) -> Option<TestPlan> {
-    let mut segments: Vec<&str> = command.split("&&").map(str::trim).collect();
-    let mut rel: Vec<String> = Vec::new();
-    // Các đoạn `cd` đứng đầu đổi thư mục chạy; mọi lệnh `cd` khác (hoặc cd ra ngoài worktree) → chế độ mã thoát.
-    while segments.len() > 1 {
-        match cd_target(segments[0]) {
-            None => break,
-            Some(target) => push_rel(&mut rel, &target?)?,
-        }
-        segments.remove(0);
-    }
-    let [runner] = segments.as_slice() else { return None };
-    if runner.is_empty() || runner.contains(['|', ';', '<', '>', '&']) {
+fn is_name_start(c: u8) -> bool {
+    c.is_ascii_alphabetic() || c == b'_'
+}
+
+/// Tên biến môi trường hợp lệ: `[A-Za-z_][A-Za-z0-9_]*`.
+fn valid_name(name: &str) -> bool {
+    let b = name.as_bytes();
+    b.first().is_some_and(|c| is_name_start(*c)) && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
+}
+
+/// Một phép gán `NAME=value` ở đầu `s` (NAME = `[A-Za-z_][A-Za-z0-9_]*`; value trần tới khoảng trắng, hoặc đặt trong '...'/"..."):
+/// trả về phần còn lại sau phép gán (bắt đầu ở khoảng trắng hoặc rỗng). `None` nếu `s` không bắt đầu bằng phép gán hợp lệ.
+fn parse_assignment(s: &str) -> Option<&str> {
+    let b = s.as_bytes();
+    if !b.first().is_some_and(|c| is_name_start(*c)) {
         return None;
     }
+    let mut i = 1;
+    while b.get(i).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_') {
+        i += 1;
+    }
+    if b.get(i) != Some(&b'=') {
+        return None;
+    }
+    i += 1;
+    // Value: các đoạn trần và đoạn trong ngoặc nối liền nhau tới khi gặp khoảng trắng ngoài ngoặc.
+    while let Some(&c) = b.get(i) {
+        if c.is_ascii_whitespace() {
+            break;
+        }
+        if c == b'\'' || c == b'"' {
+            let close = s[i + 1..].find(c as char)?;
+            i += close + 2;
+        } else {
+            i += 1;
+        }
+    }
+    Some(&s[i..])
+}
+
+/// Đoạn gán biến môi trường đứng trước lệnh test: `set NAME=value` / `set "NAME=value"` (cmd, `set` không phân biệt hoa thường) hoặc
+/// `export NAME=value [NAME2=value2 ...]` (sh). Từ chối (để về chế độ mã thoát): `set /a`, `set /p`, `set` không có `=`, và mọi đoạn có
+/// `| < > & ;`, dấu huyền, `$(` hay xuống dòng.
+fn is_env_segment(seg: &str) -> bool {
+    if seg.contains(['|', '<', '>', '&', ';', '`', '\n', '\r']) || seg.contains("$(") {
+        return false;
+    }
+    let (word, rest) = match seg.split_once(char::is_whitespace) {
+        Some((w, r)) => (w, r.trim()),
+        None => return false,
+    };
+    if word.eq_ignore_ascii_case("set") {
+        // Dạng có ngoặc: ngoặc kép đóng phải kết thúc đoạn, cả bên trong là một phép gán. Dạng không ngoặc: cmd lấy mọi thứ sau `=`
+        // làm giá trị (kể cả khoảng trắng), nên `"` hay `^` trong giá trị làm cmd hiểu khác (ngoặc kép nuốt cả lệnh test và tham số
+        // reporter phía sau) → từ chối.
+        let assignment = match rest.strip_prefix('"') {
+            Some(inner) => match inner.strip_suffix('"') {
+                Some(inner) if !inner.contains('"') => inner,
+                _ => return false,
+            },
+            None if rest.contains(['"', '^']) => return false,
+            None => rest,
+        };
+        return assignment.split_once('=').is_some_and(|(name, _)| valid_name(name));
+    }
+    if word == "export" {
+        let mut left = rest;
+        let mut count = 0;
+        while !left.is_empty() {
+            let Some(after) = parse_assignment(left) else { return false };
+            count += 1;
+            left = after.trim_start();
+        }
+        return count > 0;
+    }
+    false
+}
+
+/// Tách các phép gán `NAME=value` nội tuyến đứng đầu đoạn lệnh (`DATABASE_URL=x npm test`): trả về `(phần gán nguyên văn kèm khoảng trắng
+/// đứng sau nó, phần lệnh còn lại)`. Phần gán rỗng nếu không có.
+fn split_inline_env(segment: &str) -> Option<(&str, &str)> {
+    let mut left = segment;
+    while let Some(after) = parse_assignment(left) {
+        left = after.trim_start();
+    }
+    let consumed = segment.len() - left.len();
+    let prefix = &segment[..consumed];
+    if prefix.contains(['`', '\n', '\r']) || prefix.contains("$(") {
+        return None;
+    }
+    Some((prefix, left))
+}
+
+fn plan_for(command: &str, worktree: &Path, report_dir: &Path, run_id: &str) -> Option<TestPlan> {
+    // Giữ nguyên văn từng đoạn (kể cả khoảng trắng hai đầu): cmd tính khoảng trắng trước `&&` vào giá trị của `set` không ngoặc
+    // (`set X=1&&…` → `1`, còn `set X=1 &&…` → `1 `), nên dựng lại bằng " && " sẽ đổi giá trị biến của người dùng.
+    let mut raw: Vec<&str> = command.trim().split("&&").collect();
+    let mut rel: Vec<String> = Vec::new();
+    // Các đoạn đứng đầu (trước lệnh test) chỉ được là `cd` (đổi thư mục chạy) hoặc gán biến môi trường (giữ NGUYÊN VĂN, đúng thứ tự,
+    // đặt trước lệnh test); mọi thứ khác, `cd` lạ hay cd ra ngoài worktree → chế độ mã thoát.
+    let mut env_segments: Vec<&str> = Vec::new();
+    let last_raw = raw.pop()?;
+    for seg_raw in raw {
+        let seg = seg_raw.trim();
+        match cd_target(seg) {
+            Some(target) => push_rel(&mut rel, &target?)?,
+            None if is_env_segment(seg) => env_segments.push(seg_raw),
+            None => return None,
+        }
+    }
+    let last = last_raw.trim();
+    if last.is_empty() || last.contains(['|', ';', '<', '>', '&']) {
+        return None;
+    }
+    let (inline_env, runner) = split_inline_env(last)?;
+    if runner.is_empty() {
+        return None;
+    }
+    // Mọi thứ trừ tham số reporter nối thêm giữ đúng như người dùng viết: mỗi đoạn gán giữ nguyên văn, nối bằng `&&` trần, rồi tới
+    // khoảng trắng đứng đầu đoạn lệnh test (nếu có đoạn gán) và phần gán nội tuyến.
+    let mut env_prefix = String::new();
+    for seg in &env_segments {
+        env_prefix.push_str(seg);
+        env_prefix.push_str("&&");
+    }
+    if !env_segments.is_empty() {
+        env_prefix.push_str(&last_raw[..last_raw.len() - last_raw.trim_start().len()]);
+    }
+    env_prefix.push_str(inline_env);
     let dir = rel.iter().fold(worktree.to_path_buf(), |d, p| d.join(p));
     let tokens: Vec<&str> = runner.split_whitespace().collect();
 
@@ -320,6 +448,7 @@ fn plan_for(command: &str, worktree: &Path, report_dir: &Path, run_id: &str) -> 
         };
         (kind, exec)
     };
+    let exec = format!("{env_prefix}{exec}");
     Some(TestPlan { dir, rel_dir: rel.join("/"), exec, format: plan_format(runner_kind), report: Some(report_of(runner_kind)),
         reporter: matches!(runner_kind, Runner::NodeTest).then_some(node_reporter),
     })
@@ -368,13 +497,142 @@ fn rel_to_root(file: &str, roots: &[String], rel_dir: &str) -> String {
     if rel_dir.is_empty() { file.to_string() } else { format!("{rel_dir}/{file}") }
 }
 
-/// Gom mã trùng: lần xuất hiện thứ n (n ≥ 2) có hậu tố `#n`, theo thứ tự trong báo cáo.
-fn collect(entries: Vec<(String, TestStatus)>) -> TestMap {
+/// Phiên bản cách đặt mã test, ghi vào `test_runs.id_scheme` của mọi dòng mới. Tăng khi cách đặt mã hoặc định dạng `tests_json` đổi:
+/// dòng cũ không so được (hoặc không đọc được) nên `cached_baseline`, `start_head_run` và `latest_test_run` bỏ qua, chạy lại.
+/// 1 = `tests_json` là mã thô → trạng thái; 2 = bản trung gian chưa phát hành (mã đã chuẩn hoá + `#n`, cùng định dạng với 1);
+/// 3 = `tests_json` là mã thô → `{status, norm, seq}` (tên chuẩn hoá và thứ tự báo cáo để ghép hai bước). Định dạng đổi nên PHẢI là 3:
+/// dòng scheme 2 nếu có sẽ đọc ra rỗng và làm mọi test thành "bị mất" một cách im lặng.
+pub(crate) const TEST_ID_SCHEME: i64 = 3;
+
+fn is_alnum(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+}
+
+/// `n` chữ số liên tiếp bắt đầu ở `i`; trả về vị trí sau chúng.
+fn digits_at(b: &[u8], i: usize, n: usize) -> Option<usize> {
+    (i + n <= b.len() && b[i..i + n].iter().all(u8::is_ascii_digit)).then_some(i + n)
+}
+
+/// UUID `8-4-4-4-12` chữ số hex bắt đầu ở `i`; trả về vị trí sau nó.
+fn uuid_at(b: &[u8], i: usize) -> Option<usize> {
+    let mut j = i;
+    for (k, n) in [8, 4, 4, 4, 12].into_iter().enumerate() {
+        if k > 0 {
+            if b.get(j) != Some(&b'-') {
+                return None;
+            }
+            j += 1;
+        }
+        if j + n > b.len() || !b[j..j + n].iter().all(u8::is_ascii_hexdigit) {
+            return None;
+        }
+        j += n;
+    }
+    Some(j)
+}
+
+/// Các điểm kết thúc có thể của thời gian ISO-8601 `YYYY-MM-DD[T ]HH:MM[:SS[.fff]][Z|±HH[:]MM]` bắt đầu ở `i`, dài trước ngắn sau.
+fn datetime_ends(b: &[u8], i: usize) -> Vec<usize> {
+    let date = (|| {
+        let j = digits_at(b, i, 4)?;
+        let j = (b.get(j) == Some(&b'-')).then_some(j + 1)?;
+        let j = digits_at(b, j, 2)?;
+        let j = (b.get(j) == Some(&b'-')).then_some(j + 1)?;
+        let j = digits_at(b, j, 2)?;
+        let j = matches!(b.get(j), Some(b'T' | b' ')).then_some(j + 1)?;
+        let j = digits_at(b, j, 2)?;
+        let j = (b.get(j) == Some(&b':')).then_some(j + 1)?;
+        digits_at(b, j, 2)
+    })();
+    let Some(mut j) = date else { return Vec::new() };
+    if b.get(j) == Some(&b':') {
+        if let Some(k) = digits_at(b, j + 1, 2) {
+            j = k;
+            if b.get(j) == Some(&b'.') {
+                let mut k = j + 1;
+                while b.get(k).is_some_and(u8::is_ascii_digit) {
+                    k += 1;
+                }
+                if k > j + 1 {
+                    j = k;
+                }
+            }
+        }
+    }
+    let mut ends = Vec::new();
+    if b.get(j) == Some(&b'Z') {
+        ends.push(j + 1);
+    } else if matches!(b.get(j), Some(b'+' | b'-')) {
+        if let Some(k) = digits_at(b, j + 1, 2) {
+            let k = if b.get(k) == Some(&b':') { k + 1 } else { k };
+            if let Some(k) = digits_at(b, k, 2) {
+                ends.push(k);
+            }
+        }
+    }
+    ends.push(j);
+    ends
+}
+
+/// Thay các token đổi theo từng lần chạy trong TÊN test bằng chỗ giữ chỗ, để cùng một test có cùng mã giữa các lần chạy:
+/// UUID → `<id>`; chuỗi hex ≥ 16 ký tự có ít nhất một chữ số (ví dụ ObjectId) → `<id>`; thời gian ISO-8601 → `<time>`;
+/// chuỗi số ≥ 10 chữ số (ví dụ epoch) → `<n>`. Mỗi token phải đứng giữa các ký tự không phải chữ-số ASCII.
+pub(crate) fn normalize_test_name(name: &str) -> String {
+    let b = name.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let at_start = i == 0 || !is_alnum(b[i - 1]);
+        let bounded = |end: usize| b.get(end).is_none_or(|c| !is_alnum(*c));
+        let hit: Option<(usize, &str)> = if !at_start || !b[i].is_ascii_alphanumeric() {
+            None
+        } else if let Some(end) = datetime_ends(b, i).into_iter().find(|e| bounded(*e)) {
+            Some((end, "<time>"))
+        } else if let Some(end) = uuid_at(b, i).filter(|e| bounded(*e)) {
+            Some((end, "<id>"))
+        } else {
+            let mut hex = i;
+            while b.get(hex).is_some_and(u8::is_ascii_hexdigit) {
+                hex += 1;
+            }
+            let mut dig = i;
+            while b.get(dig).is_some_and(u8::is_ascii_digit) {
+                dig += 1;
+            }
+            if hex - i >= 16 && bounded(hex) && b[i..hex].iter().any(u8::is_ascii_digit) {
+                Some((hex, "<id>"))
+            } else if dig - i >= 10 && bounded(dig) {
+                Some((dig, "<n>"))
+            } else {
+                None
+            }
+        };
+        match hit {
+            Some((end, placeholder)) => {
+                out.extend_from_slice(placeholder.as_bytes());
+                i = end;
+            }
+            None => {
+                out.push(b[i]);
+                i += 1;
+            }
+        }
+    }
+    // Chỉ thay các đoạn ASCII bằng chuỗi ASCII nên kết quả vẫn là UTF-8 hợp lệ.
+    String::from_utf8(out).unwrap_or_else(|_| name.to_string())
+}
+
+/// Gom mã: mỗi mục là `(tiền tố đường dẫn kèm "::" hoặc rỗng, tên test, trạng thái)`. Mã THÔ = tiền tố + tên nguyên văn; hai test trùng
+/// hệt nhau (cùng file, cùng tên) thì lần xuất hiện thứ n (n ≥ 2) có hậu tố `#n` theo thứ tự trong báo cáo. Mỗi test còn ghi tên đã chuẩn
+/// hoá (`normalize_test_name`, đường dẫn file không bị chuẩn hoá) và thứ tự trong báo cáo, để `compare` ghép hai bước (xem `pair_tests`).
+fn collect(entries: Vec<(String, String, TestStatus)>) -> TestMap {
     let mut seen: HashMap<String, usize> = HashMap::new();
     let mut map = TestMap::new();
-    for (id, status) in entries {
+    for (seq, (prefix, name, status)) in entries.into_iter().enumerate() {
+        let id = format!("{prefix}{name}");
+        let norm = format!("{prefix}{}", normalize_test_name(&name));
         let n = seen.entry(id.clone()).and_modify(|n| *n += 1).or_insert(1);
-        map.insert(if *n == 1 { id } else { format!("{id}#{n}") }, status);
+        map.insert(if *n == 1 { id } else { format!("{id}#{n}") }, TestEntry { status, norm, seq });
     }
     map
 }
@@ -399,7 +657,7 @@ fn parse_jest(text: &str, roots: &[String]) -> Result<TestMap> {
         if assertions.is_empty() {
             // File không chạy được (lỗi cú pháp, thiếu module): không có test nào để gắn, nên gắn vào chính file.
             if file.get("status").and_then(Value::as_str) == Some("failed") {
-                entries.push((format!("{path}::<file failed to run>"), TestStatus::Failed));
+                entries.push((format!("{path}::"), "<file failed to run>".to_string(), TestStatus::Failed));
             }
             continue;
         }
@@ -419,7 +677,7 @@ fn parse_jest(text: &str, roots: &[String]) -> Result<TestMap> {
                 Some("failed") => TestStatus::Failed,
                 _ => TestStatus::Skipped, // pending, todo, skipped, disabled
             };
-            entries.push((format!("{path}::{full}"), status));
+            entries.push((format!("{path}::"), full, status));
         }
     }
     Ok(collect(entries))
@@ -440,8 +698,8 @@ fn parse_node_test(text: &str, roots: &[String], rel_dir: &str) -> Result<TestMa
             _ => TestStatus::Skipped,
         };
         let name = if v.get("type").and_then(Value::as_str) == Some("file") { "<file failed to run>".to_string() } else { names.join(" > ") };
-        let id = if file.is_empty() { name } else { format!("{}::{name}", rel_to_root(file, roots, rel_dir)) };
-        entries.push((id, status));
+        let prefix = if file.is_empty() { String::new() } else { format!("{}::", rel_to_root(file, roots, rel_dir)) };
+        entries.push((prefix, name, status));
     }
     Ok(collect(entries))
 }
@@ -459,7 +717,7 @@ fn walk_junit(
     file: Option<&str>,
     roots: &[String],
     rel_dir: &str,
-    out: &mut Vec<(String, TestStatus)>,
+    out: &mut Vec<(String, String, TestStatus)>,
 ) {
     let own_file = node.attribute("file").or(file);
     let is_suite = node.has_tag_name("testsuite");
@@ -478,11 +736,11 @@ fn walk_junit(
             } else {
                 TestStatus::Passed
             };
-            let id = match child.attribute("file").or(own_file) {
-                Some(f) => format!("{}::{name}", rel_to_root(f, roots, rel_dir)),
-                None => name, // JUnit của `node --test` không ghi file
+            let prefix = match child.attribute("file").or(own_file) {
+                Some(f) => format!("{}::", rel_to_root(f, roots, rel_dir)),
+                None => String::new(), // JUnit của `node --test` không ghi file
             };
-            out.push((id, status));
+            out.push((prefix, name, status));
         } else {
             walk_junit(child, chain, own_file, roots, rel_dir, out);
         }
@@ -496,6 +754,76 @@ fn walk_junit(
 // So sánh với baseline
 // ---------------------------------------------------------------------------------------------------------------------
 
+/// Lý do chặn khi lần chạy HEAD bị chặn CHỈ vì mã thoát (không có test mới hỏng hay bị mất). Ghi vào `test_runs.block_reason`
+/// (`as_str`) để cổng, `request_merge` và giao diện cùng một câu (`block_message`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BlockReason {
+    /// Không so được từng test (lệnh chưa nhận ra hoặc báo cáo không đọc được) và baseline cũng thoát khác 0.
+    UnrecognizedBaselineFailing,
+    /// Không so được từng test, baseline sạch (thoát 0), HEAD thoát khác 0: code làm hỏng lệnh test.
+    UnrecognizedBaselineClean,
+    /// Baseline đọc được từng test nhưng HEAD thì không (script/cấu hình/runner bị đổi làm báo cáo mất), HEAD thoát khác 0: do thay đổi của việc.
+    HeadReportLost,
+    /// Không có baseline dùng được (chạy lỗi) và HEAD thoát khác 0.
+    NoBaseline,
+    /// So được từng test, không test nào mới hỏng/bị mất, nhưng HEAD thoát khác 0 còn baseline thoát 0: lỗi ngoài từng test.
+    OutsideTests,
+}
+
+impl BlockReason {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            BlockReason::UnrecognizedBaselineFailing => "unrecognized_baseline_failing",
+            BlockReason::UnrecognizedBaselineClean => "unrecognized_baseline_clean",
+            BlockReason::HeadReportLost => "head_report_lost",
+            BlockReason::NoBaseline => "no_baseline",
+            BlockReason::OutsideTests => "outside_tests",
+        }
+    }
+
+    fn parse(s: &str) -> Option<BlockReason> {
+        [Self::UnrecognizedBaselineFailing, Self::UnrecognizedBaselineClean, Self::HeadReportLost, Self::NoBaseline, Self::OutsideTests].into_iter().find(|r| r.as_str() == s)
+    }
+}
+
+/// Câu giải thích một lần chạy HEAD bị chặn (dùng chung cho cổng, `request_merge` và giao diện). Có test mới hỏng/bị mất thì nêu số đó;
+/// chỉ bị chặn vì mã thoát thì nêu đúng lý do và việc cần làm. Dòng cũ (trước khi có `block_reason`) không có lý do mà cũng không có
+/// test hỏng nào thì nói thẳng là chỉ biết mã thoát.
+pub fn block_message(reason: Option<&str>, exit_code: Option<i64>, new_failures: usize, missing: usize) -> String {
+    let exit = exit_code.map_or_else(|| "không có mã thoát (bị dừng)".to_string(), |c| format!("mã thoát {c}"));
+    match reason.and_then(BlockReason::parse) {
+        _ if new_failures > 0 || missing > 0 => {
+            format!("test HỎNG: {new_failures} test mới hỏng, {missing} test đang qua ở nhánh gốc nay biến mất")
+        }
+        Some(BlockReason::UnrecognizedBaselineFailing) => format!(
+            "test HỎNG: engine không so được từng test (lệnh test chưa được nhận ra là jest/vitest/node --test, hoặc báo cáo không đọc được) \
+             nên chỉ dựa vào mã thoát: lệnh test ở bản code này thoát {exit} và nhánh gốc cũng thoát khác 0, không phân biệt được lỗi có sẵn \
+             với lỗi mới. Không sửa được bằng code của việc: người dùng cần sửa `test_command` của project để engine nhận ra jest/vitest/node --test, \
+             hoặc sửa các test đang hỏng sẵn ở nhánh gốc"
+        ),
+        Some(BlockReason::UnrecognizedBaselineClean) => format!(
+            "test HỎNG: engine không so được từng test (lệnh test chưa được nhận ra là jest/vitest/node --test, hoặc báo cáo không đọc được); \
+             nhánh gốc chạy sạch (thoát 0) nhưng lệnh test ở bản code này thoát {exit}: code của việc đã làm hỏng lệnh test, xem đầu ra test"
+        ),
+        Some(BlockReason::HeadReportLost) => format!(
+            "test HỎNG: ở nhánh gốc engine đọc được kết quả từng test nhưng ở bản code này thì không (lệnh test thoát {exit} và không có báo cáo \
+             đọc được): thay đổi của việc đã làm hỏng lệnh hoặc báo cáo test (ví dụ script `test` trong package.json, cấu hình jest/vitest, hay runner). \
+             Khôi phục để lệnh test chạy lại như ở nhánh gốc; xem đầu ra test. Không cần người dùng sửa `test_command`"
+        ),
+        Some(BlockReason::NoBaseline) => format!(
+            "test HỎNG: không có kết quả baseline của nhánh gốc dùng được (lần chạy baseline lỗi) nên không so được từng test, và lệnh test ở bản \
+             code này thoát {exit}. Xem đầu ra test; nếu lỗi có sẵn từ nhánh gốc thì người dùng cần sửa chúng hoặc sửa chỗ khiến baseline không chạy được"
+        ),
+        Some(BlockReason::OutsideTests) => format!(
+            "test HỎNG: không test nào mới hỏng hay biến mất, nhưng lệnh test thoát {exit} trong khi nhánh gốc thoát 0: lỗi nằm ngoài từng test \
+             (ví dụ typecheck, ngưỡng coverage, file test không nạp được), xem đầu ra test"
+        ),
+        None => format!(
+            "test HỎNG: lệnh test thoát {exit} nhưng không có test nào mới hỏng hay biến mất theo báo cáo (không rõ lý do cụ thể, xem đầu ra test)"
+        ),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct Comparison {
     pub blocking: bool,
@@ -503,25 +831,69 @@ pub(crate) struct Comparison {
     pub new_failures: Vec<String>,
     /// Test QUA ở baseline mà HEAD không còn.
     pub missing: Vec<String>,
+    /// Chỉ có khi bị chặn vì mã thoát mà không có test mới hỏng hay bị mất.
+    pub reason: Option<BlockReason>,
+}
+
+/// Ghép test của baseline với test của HEAD, hai bước: (1) theo mã thô giống hệt; (2) phần còn lại theo tên đã chuẩn hoá trong cùng file,
+/// theo thứ tự báo cáo (lần n của một tên chuẩn hoá ở baseline ↔ lần n ở HEAD). Trả về `head_id → base_id` cho các test đã ghép.
+/// Giới hạn: token thật sự ngẫu nhiên (ObjectId, UUID mỗi lần một khác) chỉ khớp theo vị trí trong nhóm còn lại; nên một test chèn thêm
+/// hay bớt đi giữa các test cùng tên chuẩn hoá có thể làm lệch cặp. Token cố định thì luôn khớp ở bước (1) nên không bị ảnh hưởng.
+fn pair_tests<'a>(base: &'a TestMap, head: &'a TestMap) -> HashMap<&'a str, &'a str> {
+    let mut pairs: HashMap<&str, &str> = HashMap::new();
+    for id in head.keys().filter(|id| base.contains_key(*id)) {
+        pairs.insert(id.as_str(), id.as_str());
+    }
+    let group = |map: &'a TestMap, used: &dyn Fn(&str) -> bool| {
+        let mut groups: BTreeMap<&'a str, Vec<(usize, &'a str)>> = BTreeMap::new();
+        for (id, e) in map.iter().filter(|(id, _)| !used(id)) {
+            groups.entry(e.norm.as_str()).or_default().push((e.seq, id.as_str()));
+        }
+        for v in groups.values_mut() {
+            v.sort();
+        }
+        groups
+    };
+    let base_left = group(base, &|id| head.contains_key(id));
+    let head_left = group(head, &|id| base.contains_key(id));
+    for (norm, heads) in &head_left {
+        if let Some(bases) = base_left.get(norm) {
+            for ((_, h), (_, b)) in heads.iter().zip(bases) {
+                pairs.insert(h, b);
+            }
+        }
+    }
+    pairs
 }
 
 /// So lần chạy HEAD với baseline. `baseline = None` (không có hoặc lỗi): HEAD phải thoát 0.
 pub(crate) fn compare(baseline: Option<&Outcome>, head: &Outcome) -> Comparison {
     let head_ok = head.exit_code == Some(0);
     let Some(base) = baseline.filter(|b| b.format != Format::ExitCode && head.format != Format::ExitCode) else {
-        return Comparison { blocking: !head_ok, ..Default::default() };
+        let reason = (!head_ok).then(|| match baseline {
+            None => BlockReason::NoBaseline,
+            // Baseline đọc được từng test mà HEAD thì không: chính thay đổi của việc làm hỏng lệnh/báo cáo test.
+            Some(b) if b.format != Format::ExitCode => BlockReason::HeadReportLost,
+            Some(b) if b.exit_code == Some(0) => BlockReason::UnrecognizedBaselineClean,
+            Some(_) => BlockReason::UnrecognizedBaselineFailing,
+        });
+        return Comparison { blocking: !head_ok, reason, ..Default::default() };
     };
+    let pairs = pair_tests(&base.tests, &head.tests);
+    // Danh sách trả về dùng tên THÔ (tên thật, grep được): HEAD cho test hỏng mới, baseline cho test bị mất.
     let new_failures: Vec<String> = head
         .tests
         .iter()
-        .filter(|(id, s)| **s == TestStatus::Failed && base.tests.get(*id) != Some(&TestStatus::Failed))
+        .filter(|(id, e)| e.status == TestStatus::Failed && pairs.get(id.as_str()).and_then(|b| base.tests.get(*b)).map(|b| b.status) != Some(TestStatus::Failed))
         .map(|(id, _)| id.clone())
         .collect();
+    let paired_base: HashSet<&str> = pairs.values().copied().collect();
     let missing: Vec<String> =
-        base.tests.iter().filter(|(id, s)| **s == TestStatus::Passed && !head.tests.contains_key(*id)).map(|(id, _)| id.clone()).collect();
+        base.tests.iter().filter(|(id, e)| e.status == TestStatus::Passed && !paired_base.contains(id.as_str())).map(|(id, _)| id.clone()).collect();
     // Mã thoát khác 0 mà không có test mới hỏng hay thiếu: chỉ chấp nhận khi baseline cũng không thoát 0 (lỗi có sẵn từ trước).
     let exit_blocks = !head_ok && new_failures.is_empty() && missing.is_empty() && base.exit_code == Some(0);
-    Comparison { blocking: !new_failures.is_empty() || !missing.is_empty() || exit_blocks, new_failures, missing }
+    let reason = exit_blocks.then_some(BlockReason::OutsideTests);
+    Comparison { blocking: !new_failures.is_empty() || !missing.is_empty() || exit_blocks, new_failures, missing, reason }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -668,6 +1040,10 @@ pub struct TestRunView {
     pub new_failures: Vec<String>,
     pub missing: Vec<String>,
     pub report_format: Option<String>,
+    /// Lý do bị chặn chỉ vì mã thoát (xem `BlockReason::as_str`); `None` nếu không thuộc loại này.
+    pub block_reason: Option<String>,
+    /// Câu giải thích vì sao `failed` (một nguồn duy nhất: cổng, `request_merge` và giao diện dùng chung); `None` khi không `failed`.
+    pub block_text: Option<String>,
     pub output_tail: Option<String>,
     pub started_at: String,
     pub finished_at: Option<String>,
@@ -690,13 +1066,14 @@ struct TestRunRow {
     tests_json: Option<String>,
     new_failures_json: Option<String>,
     missing_json: Option<String>,
+    block_reason: Option<String>,
     output_tail: Option<String>,
     started_at: String,
     finished_at: Option<String>,
 }
 
-const RUN_COLUMNS: &str = "id, commit_sha, status, exit_code, report_format, tests_json, new_failures_json, missing_json, output_tail, \
-     started_at, finished_at";
+const RUN_COLUMNS: &str = "id, commit_sha, status, exit_code, report_format, tests_json, new_failures_json, missing_json, block_reason, \
+     output_tail, started_at, finished_at";
 
 fn ids(json: &Option<String>) -> Vec<String> {
     json.as_deref().and_then(|j| serde_json::from_str(j).ok()).unwrap_or_default()
@@ -704,10 +1081,14 @@ fn ids(json: &Option<String>) -> Vec<String> {
 
 impl TestRunRow {
     fn view(self, head: Option<&str>) -> TestRunView {
+        let (new_failures, missing) = (ids(&self.new_failures_json), ids(&self.missing_json));
+        let block_text = (self.status == "failed").then(|| block_message(self.block_reason.as_deref(), self.exit_code, new_failures.len(), missing.len()));
         TestRunView {
             current: head == Some(self.commit_sha.as_str()),
-            new_failures: ids(&self.new_failures_json),
-            missing: ids(&self.missing_json),
+            new_failures,
+            missing,
+            block_reason: self.block_reason,
+            block_text,
             id: self.id,
             status: self.status,
             commit_sha: self.commit_sha,
@@ -852,13 +1233,14 @@ impl Engine {
     pub(crate) async fn insert_test_run(&self, project: &str, workspace_id: Option<&str>, commit: &str, command: &str, kind: &str) -> Result<String> {
         let id = uuid::Uuid::new_v4().to_string();
         // Ghi nhớ dòng này cho việc nền đang chạy, để `start_job` chuyển nó sang `error` nếu việc nền chết bất thường.
-        sqlx::query("INSERT INTO test_runs (id, project, workspace_id, commit_sha, command, kind, status) VALUES (?, ?, ?, ?, ?, ?, 'running')")
+        sqlx::query("INSERT INTO test_runs (id, project, workspace_id, commit_sha, command, kind, status, id_scheme) VALUES (?, ?, ?, ?, ?, ?, 'running', ?)")
             .bind(&id)
             .bind(project)
             .bind(workspace_id)
             .bind(commit)
             .bind(command)
             .bind(kind)
+            .bind(TEST_ID_SCHEME)
             .execute(&self.pool)
             .await?;
         let _ = JOB_ROWS.try_with(|rows| rows.lock().unwrap().push(id.clone()));
@@ -877,7 +1259,7 @@ impl Engine {
         let tests = outcome.map(|o| serde_json::to_string(&o.tests).unwrap_or_else(|_| "{}".into()));
         sqlx::query(
             "UPDATE test_runs SET status = ?, exit_code = ?, report_format = ?, tests_json = ?, new_failures_json = ?, missing_json = ?, \
-             output_tail = ?, finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?",
+             block_reason = ?, output_tail = ?, finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?",
         )
         .bind(status)
         .bind(outcome.and_then(|o| o.exit_code))
@@ -885,6 +1267,7 @@ impl Engine {
         .bind(tests)
         .bind(comparison.map(|c| json_ids(&c.new_failures)))
         .bind(comparison.map(|c| json_ids(&c.missing)))
+        .bind(comparison.and_then(|c| c.reason).map(BlockReason::as_str))
         .bind(tail)
         .bind(id)
         .execute(&self.pool)
@@ -892,14 +1275,16 @@ impl Engine {
         Ok(())
     }
 
-    /// Lần chạy test gần nhất của việc ở dạng `head`, ưu tiên lần áp dụng đúng `head` và lần không bị huỷ.
+    /// Lần chạy test gần nhất của việc ở dạng `head`, ưu tiên lần áp dụng đúng `head` và lần không bị huỷ. Chỉ tính dòng ghi theo cách đặt
+    /// mã hiện tại (`TEST_ID_SCHEME`): dòng cũ coi như chưa có kết quả, nên cổng và merge buộc phải có lần chạy HEAD mới.
     pub(crate) async fn latest_test_run(&self, workspace_id: &str, head: Option<&str>) -> Result<Option<TestRunView>> {
         let row: Option<TestRunRow> = sqlx::query_as(&format!(
-            "SELECT {RUN_COLUMNS} FROM test_runs WHERE workspace_id = ?1 AND kind = 'head' \
+            "SELECT {RUN_COLUMNS} FROM test_runs WHERE workspace_id = ?1 AND kind = 'head' AND id_scheme = ?3 \
              ORDER BY (commit_sha = ?2) DESC, (status = 'cancelled') ASC, started_at DESC, rowid DESC LIMIT 1"
         ))
         .bind(workspace_id)
         .bind(head)
+        .bind(TEST_ID_SCHEME)
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.map(|r| r.view(head)))
@@ -989,16 +1374,19 @@ impl Engine {
 
     // ---- baseline -------------------------------------------------------------------------------------------------
 
-    /// Baseline dùng lại được cho `(project, commit, lệnh)`: CHỈ dòng `passed`/`failed`. Dòng `error` vẫn được lưu (để xem lý do) nhưng
+    /// Baseline dùng lại được cho `(project, commit, lệnh)`: CHỈ dòng `passed`/`failed` đã ghi theo cách đặt mã test hiện tại
+    /// (`TEST_ID_SCHEME`; dòng cũ có mã khác nên không so được, sẽ chạy lại). Dòng `error` vẫn được lưu (để xem lý do) nhưng
     /// không phải kết quả: lần `ensure_baseline` sau chạy lại, vì lỗi thường do môi trường tạm thời chứ không do commit.
+    /// Đây là chỗ DUY NHẤT đọc baseline để so sánh (`ensure_baseline` và `baseline_for_new_task_inner` đều đi qua đây).
     async fn cached_baseline(&self, project: &str, commit: &str, command: &str) -> Result<Option<Outcome>> {
         let row: Option<TestRunRow> = sqlx::query_as(&format!(
             "SELECT {RUN_COLUMNS} FROM test_runs WHERE kind = 'baseline' AND project = ? AND commit_sha = ? AND command = ? \
-             AND status IN ('passed', 'failed') ORDER BY started_at DESC, rowid DESC LIMIT 1"
+             AND status IN ('passed', 'failed') AND id_scheme = ? ORDER BY started_at DESC, rowid DESC LIMIT 1"
         ))
         .bind(project)
         .bind(commit)
         .bind(command)
+        .bind(TEST_ID_SCHEME)
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.map(|r| r.outcome()))
@@ -1349,11 +1737,12 @@ impl Engine {
         let head = sw::head_sha(worktree).await?;
         let done: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM test_runs WHERE workspace_id = ? AND kind = 'head' AND commit_sha = ? AND command = ? \
-             AND status IN ('passed', 'failed')",
+             AND status IN ('passed', 'failed') AND id_scheme = ?",
         )
         .bind(&ws.id)
         .bind(&head)
         .bind(&command)
+        .bind(TEST_ID_SCHEME)
         .fetch_one(&self.pool)
         .await?;
         if done > 0 {
@@ -1639,7 +2028,7 @@ mod tests {
         assert_eq!(map["math > fails"], TestStatus::Failed);
         assert_eq!(map["math > inner > deep"], TestStatus::Failed);
         assert_eq!(map["math > later"], TestStatus::Skipped);
-        assert_eq!((map["top"], map["top#2"]), (TestStatus::Passed, TestStatus::Passed));
+        assert_eq!((map["top"].status, map["top#2"].status), (TestStatus::Passed, TestStatus::Passed));
         // JUnit có file: mã tương đối từ gốc worktree; đường dẫn tương đối tính từ thư mục chạy.
         let with_file = r#"<testsuites><testsuite name="s" file="/wt/pkg/a.js"><testcase name="t"/></testsuite>
             <testsuite name="r"><testcase name="u" file="b.js"/></testsuite></testsuites>"#;
@@ -1662,11 +2051,11 @@ mod tests {
         assert_eq!(one["test/c.test.js::<file failed to run>"], TestStatus::Failed);
         assert_eq!(one["file:///unused::s > inner"], TestStatus::Skipped);
         for (k, v) in &other {
-            assert_eq!(one[k], *v);
+            assert_eq!(one[k].status, v.status);
         }
         // Mã trùng trong cùng file: hậu tố #2, #3 theo thứ tự trong báo cáo; hai file khác nhau không đánh số.
         let dup = parse_node_test(&format!("{a}\n{a}\n{b}\n{a}\n"), &r, "").unwrap();
-        assert_eq!((dup["test/a.test.js::returns 400"], dup["test/a.test.js::returns 400#2"], dup["test/a.test.js::returns 400#3"]), (TestStatus::Passed, TestStatus::Passed, TestStatus::Passed));
+        assert_eq!((dup["test/a.test.js::returns 400"].status, dup["test/a.test.js::returns 400#2"].status, dup["test/a.test.js::returns 400#3"].status), (TestStatus::Passed, TestStatus::Passed, TestStatus::Passed));
         assert!(dup.contains_key("test/b.test.js::returns 400") && !dup.contains_key("test/b.test.js::returns 400#2"));
         // Không có file: chỉ có chuỗi tên. Báo cáo rỗng là hợp lệ (không có test nào); dòng hỏng là lỗi.
         assert!(parse_node_test(r#"{"names":["x"],"status":"passed"}"#, &r, "").unwrap().contains_key("x"));
@@ -1698,7 +2087,7 @@ mod tests {
         assert!(!out.status.success());
         let text = std::fs::read_to_string(&report).unwrap();
         let map = parse_node_test(&text, &path_roots(&dir), "").unwrap();
-        let get = |k: &str| map.get(k).copied().unwrap_or_else(|| panic!("thiếu {k}: {map:?}"));
+        let get = |k: &str| map.get(k).map(|e| e.status).unwrap_or_else(|| panic!("thiếu {k}: {map:?}"));
         assert_eq!(get("test/a.test.js::returns 400"), TestStatus::Passed);
         assert_eq!(get("test/b.test.js::returns 400"), TestStatus::Failed);
         assert_eq!(get("test/a.test.js::s > in"), TestStatus::Passed);
@@ -1717,7 +2106,7 @@ mod tests {
     }
 
     fn outcome(exit: i32, format: Format, tests: &[(&str, TestStatus)]) -> Outcome {
-        Outcome { exit_code: Some(exit), format, tests: tests.iter().map(|(k, v)| (k.to_string(), *v)).collect() }
+        Outcome { exit_code: Some(exit), format, tests: tests.iter().enumerate().map(|(seq, (k, v))| (k.to_string(), TestEntry { status: *v, norm: k.to_string(), seq })).collect() }
     }
 
     use TestStatus::{Failed as F, Passed as P, Skipped as S};
@@ -1761,6 +2150,235 @@ mod tests {
         assert!(!compare(None, &outcome(0, Format::NodeTest, &[("a", F)])).blocking);
         let killed = Outcome { exit_code: None, format: Format::ExitCode, tests: TestMap::new() };
         assert!(compare(None, &killed).blocking);
+    }
+
+    #[test]
+    fn detect_env_segments_and_inline_assignments_are_kept_verbatim() {
+        let wt = tmp("env");
+        let rd = PathBuf::from("R");
+        package(&wt.join("backend"), r#"{ "test": "jest" }"#);
+        package(&wt, r#"{ "test": "jest" }"#);
+        let args = format!("--json --outputFile={}", rd.join("e.json").display());
+
+        // Mỗi đoạn gán giữ NGUYÊN VĂN kể cả khoảng trắng hai đầu (đoạn đứng sau `cd &&` giữ dấu cách đứng đầu), nối bằng `&&` trần.
+        let p = detect("cd backend && set \"X=a b\" && npm test", &wt, &rd, "e");
+        assert_eq!((p.format, p.rel_dir.as_str(), p.dir.clone()), (PlanFormat::JestJson, "backend", wt.join("backend")));
+        assert_eq!(p.exec, format!(" set \"X=a b\" && npm test -- {args}"));
+        let p = detect("set \"X=a b\" && npm test", &wt, &rd, "e");
+        assert_eq!(p.exec, format!("set \"X=a b\" && npm test -- {args}"), "dạng có dấu cách giữ đúng một dấu cách");
+        // Không dấu cách quanh `&&`: cmd tính khoảng trắng trước `&&` vào giá trị `set` không ngoặc, nên PHẢI giữ đúng như viết.
+        let p = detect("set X=v&&npm test", &wt, &rd, "e");
+        assert_eq!((p.format, p.exec.as_str()), (PlanFormat::JestJson, format!("set X=v&&npm test -- {args}").as_str()));
+        let p = detect("cd a&&set \"X=1\"&&npx jest", &wt, &rd, "e");
+        assert_eq!((p.format, p.rel_dir.as_str()), (PlanFormat::JestJson, "a"));
+        assert_eq!(p.exec, format!("set \"X=1\"&&npx jest {args}"));
+        let p = detect("cd backend && set X=1&&jest", &wt, &rd, "e");
+        assert_eq!(p.exec, format!(" set X=1&&jest {args}"), "đúng từng byte giữa `set` và `&&`");
+        assert_eq!(detect("set NODE_ENV=test&&jest", &wt, &rd, "e").exec, format!("set NODE_ENV=test&&jest {args}"));
+        assert_eq!(detect("set X=1 &&jest", &wt, &rd, "e").exec, format!("set X=1 &&jest {args}"), "khoảng trắng trước && là một phần giá trị");
+        // Thứ tự đoạn `cd` và đoạn gán không quan trọng; mọi đoạn gán giữ đúng thứ tự.
+        let p = detect("set A=1 && cd backend && SET \"B=2\" && npx vitest run", &wt, &rd, "e");
+        assert_eq!((p.format, p.rel_dir.as_str()), (PlanFormat::JestJson, "backend"));
+        assert_eq!(p.exec, format!("set A=1 && SET \"B=2\" && npx vitest run --reporter=json --outputFile={}", rd.join("e.json").display()));
+        let p = detect("set X=1 && npx vitest run", &wt, &rd, "e");
+        assert!(p.format == PlanFormat::JestJson && p.rel_dir.is_empty() && p.exec.starts_with("set X=1 && npx vitest run --reporter=json"), "{}", p.exec);
+        let p = detect("export A=1 B=\"x y\" && npm test", &wt, &rd, "e");
+        assert_eq!((p.format, p.exec), (PlanFormat::JestJson, format!("export A=1 B=\"x y\" && npm test -- {args}")));
+        // Gán nội tuyến trên đoạn lệnh test.
+        let p = detect("DATABASE_URL=x npm test", &wt, &rd, "e");
+        assert_eq!((p.format, p.exec), (PlanFormat::JestJson, format!("DATABASE_URL=x npm test -- {args}")));
+        let p = detect("cd backend && A=1 B='p q' jest --ci", &wt, &rd, "e");
+        assert_eq!((p.format, p.rel_dir.as_str()), (PlanFormat::JestJson, "backend"));
+        assert_eq!(p.exec, format!("A=1 B='p q' jest --ci {args}"));
+
+        // Dạng bị từ chối → chế độ mã thoát, chạy nguyên lệnh.
+        for bad in [
+            "set /a X=1 && npm test",
+            "set /p X= && npm test",
+            "set X && npm test",
+            "set X=1|more && npm test",
+            "set \"X=1\" extra && npm test",
+            "set \"X=1 && npm test",
+            "set X=a\"b && npm test",
+            "set X=a^b&&npm test",
+            "export A=$(cmd) && npm test",
+            "export A=`x` && npm test",
+            "export && npm test",
+            "foo && npm test",
+            "A=$(x) npm test",
+            "DATABASE_URL=x",
+        ] {
+            let p = detect(bad, &wt, &rd, "e");
+            assert_eq!((p.format, p.exec.as_str()), (PlanFormat::ExitCode, bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn normalize_test_name_replaces_only_bounded_volatile_tokens() {
+        let n = normalize_test_name;
+        assert_eq!(n("delete /businesses/6b17b85d5fe686d5743f45c0/invites/"), "delete /businesses/<id>/invites/");
+        assert_eq!(n("user 123e4567-e89b-12d3-a456-426614174000 ok"), "user <id> ok");
+        assert_eq!(n("at 2024-05-06T07:08:09.123Z and 2024-05-06 07:08 and 2024-05-06T07:08:09+07:00 /2024-05-06T07:08:09+0700"), "at <time> and <time> and <time> /<time>");
+        assert_eq!(n("ts 1715000000123 done"), "ts <n> done");
+        // 15 hex, số ngắn, hex không có chữ số, token dính vào chữ: giữ nguyên.
+        assert_eq!(n("abcdef012345678 x"), "abcdef012345678 x");
+        assert_eq!(n("port 8080 and 123456789"), "port 8080 and 123456789");
+        assert_eq!(n("deadbeefdeadbeefdeadbeef"), "deadbeefdeadbeefdeadbeef");
+        assert_eq!(n("id6b17b85d5fe686d5743f45c0"), "id6b17b85d5fe686d5743f45c0");
+        assert_eq!(n("6b17b85d5fe686d5743f45c0z"), "6b17b85d5fe686d5743f45c0z");
+        assert_eq!(n("tiếng Việt 6b17b85d5fe686d5743f45c0 đây"), "tiếng Việt <id> đây");
+        assert_eq!(n("x"), "x");
+        assert_eq!(n(""), "");
+    }
+
+    #[test]
+    fn volatile_tokens_are_normalised_in_every_parser_but_never_in_paths() {
+        let oid_a = "6b17b85d5fe686d5743f45c0";
+        let oid_b = "0123456789abcdef01234567";
+        // jest: mã THÔ giữ tên nguyên văn, `norm` là tên đã chuẩn hoá; đường dẫn chứa hex không đổi ở cả hai.
+        let jest = |a: &str, b: &str| {
+            format!(
+                r#"{{ "testResults": [ {{ "name": "/wt/src/{oid_a}/x.test.js", "status": "passed", "assertionResults": [
+                  {{ "fullName": "delete /b/{a}/invites", "status": "passed" }}, {{ "fullName": "delete /b/{b}/invites", "status": "failed" }} ] }} ] }}"#
+            )
+        };
+        let one = parse_jest(&jest(oid_a, oid_b), &roots("/wt")).unwrap();
+        let norm = format!("src/{oid_a}/x.test.js::delete /b/<id>/invites");
+        assert_eq!(one.len(), 2);
+        let (ea, eb) = (&one[&format!("src/{oid_a}/x.test.js::delete /b/{oid_a}/invites")], &one[&format!("src/{oid_a}/x.test.js::delete /b/{oid_b}/invites")]);
+        assert_eq!((ea.status, ea.norm.as_str(), ea.seq), (TestStatus::Passed, norm.as_str(), 0));
+        assert_eq!((eb.status, eb.norm.as_str(), eb.seq), (TestStatus::Failed, norm.as_str(), 1));
+        // node-test
+        let line = |id: &str| format!(r#"{{"file":"/wt/t/a.test.js","names":["s","get {id}"],"status":"passed","type":"test"}}"#);
+        let m = parse_node_test(&format!("{}\n{}\n", line(oid_a), line(oid_b)), &roots("/wt"), "").unwrap();
+        assert_eq!(m.keys().map(String::as_str).collect::<Vec<_>>(), [format!("t/a.test.js::s > get {oid_b}"), format!("t/a.test.js::s > get {oid_a}")]);
+        assert!(m.values().all(|e| e.norm == "t/a.test.js::s > get <id>"));
+        // JUnit
+        let xml = format!(r#"<testsuites><testsuite name="s" file="/wt/j.js"><testcase name="g {oid_a}"/><testcase name="g {oid_b}"/></testsuite></testsuites>"#);
+        let m = parse_junit(&xml, &roots("/wt"), "").unwrap();
+        assert!(m.values().all(|e| e.norm == "j.js::s > g <id>") && m.len() == 2);
+        // Trùng hệt (cùng file, cùng tên) vẫn đánh `#n` trên mã thô.
+        let dup = parse_node_test(&format!("{}\n{}\n", line(oid_a), line(oid_a)), &roots("/wt"), "").unwrap();
+        assert_eq!(dup.keys().map(String::as_str).collect::<Vec<_>>(), [format!("t/a.test.js::s > get {oid_a}"), format!("t/a.test.js::s > get {oid_a}#2")]);
+    }
+
+    /// Dựng `TestMap` như bộ đọc: các test của một file theo thứ tự báo cáo.
+    fn entries(file: &str, rows: &[(&str, TestStatus)]) -> TestMap {
+        collect(rows.iter().map(|(n, s)| (format!("{file}::"), n.to_string(), *s)).collect())
+    }
+
+    fn jest_outcome(exit: i32, tests: TestMap) -> Outcome {
+        Outcome { exit_code: Some(exit), format: Format::JestJson, tests }
+    }
+
+    #[test]
+    fn compare_is_not_blocking_when_names_differ_only_by_volatile_tokens() {
+        let rows = |a: &str, b: &str, fail: &str| {
+            entries("f.js", &[(&format!("get /b/{a}/x"), P), (&format!("get /b/{b}/y"), P), (&format!("legacy {fail}"), F)])
+        };
+        let base = jest_outcome(1, rows("6b17b85d5fe686d5743f45c0", "6b17b85d5fe686d5743f45c1", "6b17b85d5fe686d5743f45c2"));
+        let head = jest_outcome(1, rows("0a17b85d5fe686d5743f45c9", "0a17b85d5fe686d5743f45d9", "0a17b85d5fe686d5743f45c8"));
+        assert_eq!(compare(Some(&base), &head), Comparison::default());
+        // Test hỏng mới được liệt kê bằng tên THÔ (tên thật, grep được).
+        let head = jest_outcome(1, entries("f.js", &[("get /b/0a17b85d5fe686d5743f45c9/x", F), ("get /b/0a17b85d5fe686d5743f45d9/y", P), ("legacy 0a17b85d5fe686d5743f45c8", F)]));
+        let c = compare(Some(&base), &head);
+        assert!(c.blocking && c.missing.is_empty());
+        assert_eq!(c.new_failures, ["f.js::get /b/0a17b85d5fe686d5743f45c9/x"]);
+    }
+
+    #[test]
+    fn compare_pairs_exact_ids_first_so_stable_literals_never_shift() {
+        // `it.each` với số điện thoại VN cố định: cả 10 chữ số đều thành `<n>` khi chuẩn hoá, nhưng khớp theo mã thô nên chèn một dòng ở giữa
+        // và một dòng cũ hỏng thì đúng dòng đó là test hỏng mới.
+        let base = jest_outcome(0, entries("v.test.js", &[("validates 0901234567", P), ("validates 0912345678", P), ("validates 0923456789", P)]));
+        let head = jest_outcome(
+            1,
+            entries("v.test.js", &[("validates 0901234567", P), ("validates 0900000000", P), ("validates 0912345678", F), ("validates 0923456789", P)]),
+        );
+        let c = compare(Some(&base), &head);
+        assert!(c.blocking && c.missing.is_empty() && c.reason.is_none());
+        assert_eq!(c.new_failures, ["v.test.js::validates 0912345678"]);
+        // Xoá bớt một dòng đang qua mà không có dòng nào chèn vào: đúng dòng đó là "bị mất".
+        let head = jest_outcome(0, entries("v.test.js", &[("validates 0901234567", P), ("validates 0923456789", P)]));
+        let c = compare(Some(&base), &head);
+        assert!(c.blocking && c.new_failures.is_empty());
+        assert_eq!(c.missing, ["v.test.js::validates 0912345678"]);
+    }
+
+    #[test]
+    fn compare_two_phase_matching_pairs_leftovers_by_normalised_name_in_report_order() {
+        let base = jest_outcome(
+            1,
+            entries("g.test.js", &[("get 6b17b85d5fe686d5743f45c0", P), ("get 6b17b85d5fe686d5743f45c1", F), ("fixed 0911111111", P), ("get 6b17b85d5fe686d5743f45c2", P)]),
+        );
+        // Mọi ObjectId đổi: ghép theo thứ tự báo cáo trong cùng tên chuẩn hoá (test cố định vẫn khớp thô).
+        let same = jest_outcome(
+            1,
+            entries("g.test.js", &[("get 111111111111111111111111", P), ("get 222222222222222222222222", F), ("fixed 0911111111", P), ("get 333333333333333333333333", P)]),
+        );
+        assert_eq!(compare(Some(&base), &same), Comparison::default());
+        // Cùng thứ tự nhưng test thứ hai (hỏng sẵn) nay qua, test thứ nhất nay hỏng: đúng test thứ nhất của HEAD là hỏng mới.
+        let worse = jest_outcome(
+            1,
+            entries("g.test.js", &[("get 111111111111111111111111", F), ("get 222222222222222222222222", P), ("fixed 0911111111", P), ("get 333333333333333333333333", P)]),
+        );
+        let c = compare(Some(&base), &worse);
+        assert!(c.blocking && c.missing.is_empty());
+        assert_eq!(c.new_failures, ["g.test.js::get 111111111111111111111111"]);
+        // HEAD thiếu một test ngẫu nhiên đang qua: test cuối của baseline (không có cặp) là "bị mất", nêu bằng tên thô của baseline.
+        let fewer = jest_outcome(1, entries("g.test.js", &[("get 111111111111111111111111", P), ("get 222222222222222222222222", F), ("fixed 0911111111", P)]));
+        let c = compare(Some(&base), &fewer);
+        assert_eq!((c.new_failures.is_empty(), c.missing.as_slice()), (true, ["g.test.js::get 6b17b85d5fe686d5743f45c2".to_string()].as_slice()));
+        // Khác file thì không ghép với nhau dù cùng tên chuẩn hoá.
+        let other_file = jest_outcome(1, entries("h.test.js", &[("get 111111111111111111111111", F)]));
+        let one = jest_outcome(1, entries("g.test.js", &[("get 6b17b85d5fe686d5743f45c0", P)]));
+        let c = compare(Some(&one), &other_file);
+        assert_eq!((c.new_failures.len(), c.missing.len()), (1, 1));
+    }
+
+    #[test]
+    fn block_reasons_cover_every_exit_code_only_block() {
+        let clean = outcome(0, Format::JestJson, &[("a", P)]);
+        let red = outcome(1, Format::JestJson, &[("a", P)]);
+        let exit_red = outcome(1, Format::ExitCode, &[]);
+        let exit_clean = outcome(0, Format::ExitCode, &[]);
+        let reason = |b: Option<&Outcome>, h: &Outcome| compare(b, h).reason;
+        // (a) baseline không đọc được từng test và cũng thoát khác 0.
+        assert_eq!(reason(Some(&exit_red), &outcome(2, Format::ExitCode, &[])), Some(BlockReason::UnrecognizedBaselineFailing));
+        assert_eq!(reason(Some(&exit_red), &red), Some(BlockReason::UnrecognizedBaselineFailing));
+        // (b) baseline không đọc được từng test, sạch.
+        assert_eq!(reason(Some(&exit_clean), &outcome(2, Format::ExitCode, &[])), Some(BlockReason::UnrecognizedBaselineClean));
+        // Baseline đọc được từng test (sạch hay đã hỏng) mà HEAD thì không: chính thay đổi của việc làm mất báo cáo.
+        assert_eq!(reason(Some(&clean), &outcome(2, Format::ExitCode, &[])), Some(BlockReason::HeadReportLost));
+        assert_eq!(reason(Some(&red), &outcome(2, Format::ExitCode, &[])), Some(BlockReason::HeadReportLost));
+        // Không có baseline dùng được.
+        assert_eq!(reason(None, &outcome(1, Format::JestJson, &[])), Some(BlockReason::NoBaseline));
+        // (c) so được, không test mới hỏng/mất, baseline sạch mà HEAD thoát khác 0.
+        assert_eq!(reason(Some(&clean), &red), Some(BlockReason::OutsideTests));
+        // Không chặn, hoặc chặn vì test mới hỏng: không có lý do mã thoát.
+        assert_eq!(reason(Some(&exit_red), &outcome(0, Format::ExitCode, &[])), None);
+        assert_eq!(reason(Some(&red), &red), None);
+        let new_fail = compare(Some(&clean), &outcome(1, Format::JestJson, &[("a", F)]));
+        assert!(new_fail.blocking && new_fail.reason.is_none() && new_fail.new_failures == ["a"]);
+
+        // Câu chữ.
+        let a = block_message(Some("unrecognized_baseline_failing"), Some(2), 0, 0);
+        assert!(a.contains("mã thoát 2") && a.contains("`test_command`") && a.contains("jest/vitest/node --test") && a.contains("đang hỏng sẵn"), "{a}");
+        assert!(!a.contains("0 test mới hỏng"), "{a}");
+        let b = block_message(Some("unrecognized_baseline_clean"), Some(3), 0, 0);
+        assert!(b.contains("mã thoát 3") && b.contains("nhánh gốc chạy sạch") && b.contains("làm hỏng lệnh test"), "{b}");
+        let l = block_message(Some("head_report_lost"), Some(1), 0, 0);
+        assert!(l.contains("mã thoát 1") && l.contains("thay đổi của việc") && l.contains("package.json") && l.contains("Không cần người dùng sửa `test_command`"), "{l}");
+        let c = block_message(Some("outside_tests"), Some(1), 0, 0);
+        assert!(c.contains("ngoài từng test") && c.contains("typecheck") && c.contains("coverage"), "{c}");
+        assert!(block_message(Some("no_baseline"), Some(1), 0, 0).contains("baseline"));
+        // Có test mới hỏng/mất: giữ câu cũ. Dòng cũ không lý do mà không có test nào: nói thẳng là chỉ có mã thoát.
+        assert_eq!(block_message(None, Some(1), 2, 1), "test HỎNG: 2 test mới hỏng, 1 test đang qua ở nhánh gốc nay biến mất");
+        assert!(block_message(None, Some(1), 0, 0).contains("không rõ lý do"));
+        assert!(block_message(Some("outside_tests"), None, 0, 0).contains("không có mã thoát"));
+        for r in [BlockReason::UnrecognizedBaselineFailing, BlockReason::UnrecognizedBaselineClean, BlockReason::HeadReportLost, BlockReason::NoBaseline, BlockReason::OutsideTests] {
+            assert_eq!(BlockReason::parse(r.as_str()), Some(r));
+        }
     }
 
     #[test]

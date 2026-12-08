@@ -12,7 +12,6 @@ mod catalog;
 #[cfg_attr(not(feature = "keyring"), allow(dead_code))]
 mod chunked;
 mod conversations;
-mod direct;
 mod files;
 mod gate;
 mod lessons;
@@ -22,6 +21,7 @@ mod mcp_servers;
 #[cfg(feature = "keyring")]
 mod keyring_store;
 mod projects;
+mod testrun;
 mod tools;
 mod workspaces;
 
@@ -30,6 +30,7 @@ pub use studio_core::{AgentView, TeamView};
 pub use conversations::{ConversationDetail, ConversationRow, PlanRow, TurnRow};
 pub use files::{FileRoot, FileRootRef, RootKind};
 pub use gate::{Gate, Verdict};
+pub use testrun::TestRunView;
 pub use lessons::{Lesson, Lessons};
 pub use lifecycle::{ResumeStarted, SyncResult, WorkspaceView};
 pub use projects::{GuidanceFile, ProjectInput, ProjectView, RepoInspection};
@@ -39,7 +40,7 @@ pub use mcp_servers::{
     EnvLookup, ImportCandidate, ImportGroup, ImportOutcome, ImportResult, McpScope, McpServerInput, McpServerItem, McpTier, MemorySecretStore,
     SaveMcpResult, SecretEdit, SecretField, SecretStore,
 };
-pub use studio_workspace::{DirectChanges, MergeCheck, MergeState};
+pub use studio_workspace::{MergeCheck, MergeState};
 pub use studio_workspace::files::{DirListing, FileContent, FileDiff, FileStat, FileStatus, TreeStatus};
 pub use workspaces::{WorkspaceDiff, WorkspaceRow};
 
@@ -359,15 +360,25 @@ pub struct Engine {
     cancelled: Arc<Mutex<HashSet<String>>>,
     /// Số dòng của tệp chưa theo dõi (cây tệp hỏi lại trạng thái mỗi vài giây).
     line_cache: studio_workspace::files::LineCache,
-    /// Một khoá chung (mọi project) tuần tự hoá những thao tác cùng đụng repo của người dùng hoặc trạng thái "có lượt chạy hay không"
-    /// của một việc: tạo/Commit/Bỏ việc sửa trực tiếp, Merge, và bắt đầu lượt chạy. Khoá được giữ: khi Commit của việc sửa trực tiếp chạy (kể cả hook của repo, có thể lâu); khi Merge kiểm điều kiện rồi merge; khi Huỷ việc đang dừng các lượt chạy và bỏ thay đổi (việc sửa trực tiếp); khi duyệt kế hoạch làm tiếp, Làm tiếp và Cập nhật từ nhánh gốc kiểm rồi mở lượt lead; và ở đoạn ngắn của mọi lần bắt đầu lượt chạy trong một việc (từ lúc kiểm tới khi ghi dòng lượt chạy).
-    /// Không bao giờ giữ trong lúc một lượt chạy.
-    direct_lock: tokio::sync::Mutex<()>,
+    /// Khoá theo project (khoá là mã project = `workspaces.team`) tuần tự hoá những thao tác cùng đụng repo của project hoặc trạng thái
+    /// "có lượt chạy hay không" của một việc: Merge, Huỷ, Cập nhật từ nhánh gốc, Làm tiếp, duyệt kế hoạch làm tiếp việc có sẵn, và đoạn ngắn
+    /// của mọi lần bắt đầu lượt chạy trong một việc (từ lúc kiểm tới khi ghi dòng lượt chạy). Project khác nhau không chờ nhau.
+    /// Không bao giờ giữ trong lúc một lượt chạy. Xem `project_lock`.
+    project_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Kho bí mật, đường dẫn `~/.claude.json`, tra biến môi trường cho MCP server ngoài (xem `mcp_servers.rs`).
     mcp_state: mcp_servers::McpState,
+    /// Việc nền chạy test, baseline đang chạy, thời gian chờ (xem `testrun.rs`).
+    tests: testrun::TestState,
 }
 
 impl Engine {
+    /// Khoá của một project (xem `project_locks`). Lấy hoặc tạo `Arc` rồi nhả mutex đồng bộ TRƯỚC khi chờ khoá async, nên project
+    /// khác không bị chặn. Guard sở hữu `Arc`, không mượn `&self`: trả ra khỏi hàm và giữ qua `.await` được.
+    pub(crate) async fn project_lock(&self, slug: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = self.project_locks.lock().unwrap().entry(slug.to_string()).or_default().clone();
+        lock.lock_owned().await
+    }
+
     pub async fn open(cfg: EngineConfig, sink: Sink) -> Result<Arc<Self>> {
         if let Some(dir) = cfg.db_path.parent() {
             std::fs::create_dir_all(dir)?;
@@ -384,6 +395,19 @@ impl Engine {
         sqlx::query("UPDATE runs SET status = 'error', error = 'app đã đóng khi đang chạy' WHERE status = 'running'")
             .execute(&pool)
             .await?;
+        // Kế hoạch đang duyệt dở (worktree, setup, baseline...) cũng không thể tiếp tục: trả về chờ duyệt, người dùng duyệt lại.
+        // Việc đã tạo dở giữ nguyên (`prepared_at` NULL thì lần duyệt sau chuẩn bị lại).
+        sqlx::query("UPDATE plans SET status = 'proposed', approve_error = 'app đã đóng khi đang duyệt' WHERE status = 'approving'")
+            .execute(&pool)
+            .await?;
+        // Lần chạy test dở dang cũng vậy: tiến trình test đã chết cùng app.
+        sqlx::query(
+            "UPDATE test_runs SET status = 'error', output_tail = ?, finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')              WHERE status = 'running'",
+        )
+        .bind(testrun::CRASH_NOTE)
+        .execute(&pool)
+        .await?;
+        Engine::sweep_stale_reports();
 
         // MCP server cho tool studio: chỉ nghe trên localhost, cổng do hệ điều hành chọn.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -404,8 +428,9 @@ impl Engine {
             cancel_grace: Mutex::new(CANCEL_GRACE),
             cancelled: Arc::new(Mutex::new(HashSet::new())),
             line_cache: Default::default(),
-            direct_lock: tokio::sync::Mutex::new(()),
+            project_locks: Mutex::new(HashMap::new()),
             mcp_state: mcp_servers::McpState::new(),
+            tests: Default::default(),
         });
         // Dữ liệu cũ chưa có team mẫu: gán team mặc định của project. Project lỗi thì bỏ qua, không chặn mở app.
         if let Err(e) = engine.backfill_team_templates().await {
@@ -416,6 +441,11 @@ impl Engine {
             Ok(0) => {}
             Ok(n) => tracing::info!("{n} việc đã xong còn worktree chưa dọn: đã đánh dấu cần dọn"),
             Err(e) => tracing::warn!("không đối chiếu được trạng thái dọn của các việc: {e:#}"),
+        }
+        // Worktree tạm của baseline còn sót do app đóng giữa chừng: gỡ khỏi repo của project (chỉ những cái nằm dưới `<work_dir>/.tb`).
+        match engine.remove_leftover_baseline_worktrees().await {
+            0 => {}
+            n => tracing::info!("đã gỡ {n} worktree tạm của baseline còn sót từ phiên trước"),
         }
         let sdk_uses_key = engine.setting(SETTING_SDK_USES_KEY).await?.as_deref() == Some("true");
         engine.configure(api_key, sdk_uses_key).await?;
@@ -504,6 +534,27 @@ impl Engine {
         parent: Option<&Caller>,
         extras: RunExtras,
     ) -> Result<StartedRun> {
+        let workspace = req.workspace.clone();
+        let team = parent.map(|p| p.team.clone()).or_else(|| req.team.clone());
+        let started = self.spawn_run_inner(req, parent, extras).await;
+        // Lượt có quyền sửa mở ra đã tắt lần chạy test đang dở (xem `open_for_run`); nếu lượt rồi không bắt đầu được thì không ai chạy
+        // lại test cho tới lượt sau, và cổng kẹt ở "chưa có kết quả test". `start_head_run` tự kiểm điều kiện (không làm gì khi việc
+        // đã đóng, đang có lượt sửa hay đã có kết quả), nên gọi thừa không hại.
+        if started.is_err()
+            && let (Some(name), Some(team)) = (workspace, team)
+            && let Ok(Some(ws)) = self.workspace_by_name(&team, &name).await
+        {
+            self.spawn_head_trigger(&ws.id);
+        }
+        started
+    }
+
+    async fn spawn_run_inner(
+        self: &Arc<Self>,
+        req: StartRun,
+        parent: Option<&Caller>,
+        extras: RunExtras,
+    ) -> Result<StartedRun> {
         let all_agents = self.agents()?;
         let mut agent = all_agents
             .iter()
@@ -562,12 +613,12 @@ impl Engine {
         // - team code: vai chỉ đọc chạy ngay trong repo của project và KHÔNG commit; vai có
         //   quyền sửa hoặc chạy lệnh bị từ chối, vì phải làm trong worktree của một việc;
         // - team báo cáo: mỗi agent một worktree trong thư mục work/<project>, commit sau lượt chạy.
-        // Việc sửa trực tiếp: khoá `direct_lock` giữ từ lúc kiểm tới khi dòng `runs` được ghi (xem `open_for_run`).
-        let mut direct_guard = None;
+        // Khoá của project giữ từ lúc kiểm tới khi dòng `runs` được ghi (xem `open_for_run`).
+        let mut project_guard = None;
         let workspace = match &req.workspace {
             Some(name) => {
                 let (ws, guard) = workspaces::open_for_run(self, &team, name, &agent).await?;
-                direct_guard = guard;
+                project_guard = Some(guard);
                 let ws_template = ws.team_template.clone().unwrap_or_else(|| project.default_team().to_string());
                 if ws_template != template.slug {
                     bail!("việc '{name}' thuộc team '{ws_template}', không giao cho team '{}' được", template.slug);
@@ -577,8 +628,8 @@ impl Engine {
             None => None,
         };
         let (cwd, commit) = match (&workspace, template.kind) {
-            // Việc sửa trực tiếp làm thẳng trong repo của người dùng: không bao giờ tự commit.
-            (Some(ws), _) => (PathBuf::from(&ws.path), ws.mode != "direct"),
+            // Việc có worktree riêng: commit điểm kiểm sau lượt chạy có quyền sửa.
+            (Some(ws), _) => (PathBuf::from(&ws.path), true),
             (None, TeamKind::Code) => {
                 if agent.can_modify() {
                     bail!(
@@ -632,7 +683,17 @@ impl Engine {
             }
         }
 
-        // Kiểm lượt cha NGAY trước khi ghi dòng lượt con: các bước trên có thể chờ rất lâu (khoá `direct_lock`, tạo worktree), đủ để
+        // HEAD của worktree lúc lượt bắt đầu (đọc khi còn giữ khoá của project, trước khi ghi dòng lượt chạy): review dựa vào đây
+        // để biết lượt đã đọc bản code nào.
+        let head_at_start = match &workspace {
+            Some(ws) => Some(
+                studio_workspace::head_sha(std::path::Path::new(&ws.path))
+                    .await
+                    .with_context(|| format!("không đọc được commit hiện tại của việc '{}'", ws.name))?,
+            ),
+            None => None,
+        };
+        // Kiểm lượt cha NGAY trước khi ghi dòng lượt con: các bước trên có thể chờ rất lâu (khoá của project, tạo worktree), đủ để
         // lượt cha bị dừng và kết thúc trong lúc đó. Không có điểm await giữa lần kiểm này và lúc câu INSERT được phát đi; thêm vào đó
         // chính câu INSERT chỉ ghi khi dòng lượt cha vẫn 'running' (kiểm trong cùng câu lệnh, không có khoảng hở với DB).
         if let Some(p) = parent {
@@ -644,8 +705,8 @@ impl Engine {
         }
         let inserted = sqlx::query(
             "INSERT INTO runs (id, team, team_template, agent, runtime, model, prompt, worktree, parent_run_id, depth, \
-             workspace_id, conversation_id, turn, user_message, lead_workspace_id, session_id) \
-             SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? \
+             workspace_id, conversation_id, turn, user_message, lead_workspace_id, session_id, head_at_start) \
+             SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? \
              WHERE ? IS NULL OR EXISTS (SELECT 1 FROM runs p WHERE p.id = ? AND p.status = 'running')",
         )
         .bind(&id)
@@ -665,6 +726,7 @@ impl Engine {
         .bind(&extras.lead_workspace)
         // Chỉ runtime báo tổng tích luỹ theo phiên (claude-sdk) mới lưu phiên để tính chi phí theo hiệu giữa các lượt.
         .bind(extras.session.as_ref().filter(|_| runtime.reports_session_total()).map(|s| s.id.clone()))
+        .bind(&head_at_start)
         .bind(&parent_run_id)
         .bind(&parent_run_id)
         .execute(&self.pool)
@@ -679,8 +741,8 @@ impl Engine {
         if inserted.rows_affected() == 0 {
             bail!("lượt cha đã kết thúc; không giao thêm việc");
         }
-        // Từ đây lượt đã được ghi là đang chạy: Commit/Bỏ thay đổi sẽ thấy và từ chối, không cần giữ khoá nữa.
-        drop(direct_guard);
+        // Từ đây lượt đã được ghi là đang chạy: Merge/Huỷ sẽ thấy và từ chối, không cần giữ khoá nữa.
+        drop(project_guard);
 
         let allowed: Vec<String> = agent.studio_tools().into_iter().map(String::from).collect();
         let mcp = if allowed.is_empty() {
@@ -713,7 +775,6 @@ impl Engine {
 
         // Chỉ agent có quyền sửa mới commit: lượt chỉ đọc không đụng index, nên không tranh index.lock với lượt khác.
         let writes = agent.can_modify();
-        let git_read_only = workspace.as_ref().is_some_and(|w| w.mode == "direct");
         let request = RunRequest {
             run_id,
             agent,
@@ -723,7 +784,6 @@ impl Engine {
             mcp,
             session: extras.session,
             read_dirs,
-            git_read_only,
             mcp_servers: external.servers,
         };
         // Server bị bỏ qua: ghi vào nhật ký lượt chạy ngay từ đầu để người dùng thấy lý do (không chứa bí mật).
@@ -875,6 +935,7 @@ impl Engine {
                 }
             }
         }
+        let commit_failed = commit_report.error.is_some();
         let outcome = match self.finish(&id, &agent, terminal, summed, commit_report, cancelled).await {
             Ok(o) => o,
             Err(e) => {
@@ -882,6 +943,15 @@ impl Engine {
                 RunOutcome { run_id: id.clone(), agent: agent.clone(), status: "error".into(), result: None, error: Some(format!("{e:#}")), cost_usd: None }
             }
         };
+        // Lượt có quyền sửa trong một việc vừa xong (code đã được commit): chạy test cho HEAD mới ở nền. Đăng ký KHÔNG chặn việc báo lượt
+        // xong: đăng ký cần khoá của project, mà khoá có thể đang bị một thao tác khác giữ (Merge, Cập nhật...). Lead được đánh thức
+        // trước khi đăng ký xong vẫn đúng: `request_merge` tự đăng ký hoặc dùng lại lần đăng ký này (cùng commit thì dùng lại, xem
+        // `start_job`), còn cổng thấy "chưa có kết quả test" vì kết quả luôn gắn với commit, không bao giờ thấy kết quả của commit cũ.
+        if !commit_failed
+            && let Some(ws_id) = commit.as_ref().and_then(|c| c.workspace_id.clone())
+        {
+            self.spawn_head_trigger(&ws_id);
+        }
         (self.sink)(StudioEvent::Status(RunStatus {
             run_id: id.clone(),
             agent,

@@ -193,7 +193,7 @@ export async function runOnce(io: RunnerIo): Promise<number> {
       // Bản đóng gói (runner .exe) không có node_modules: app chỉ đường tới claude.exe (bản kèm app là đúng bản của SDK;
       // bản nhẹ do người dùng chỉ tới phải >= 2.1.326: Rust đã chặn bản cũ trước khi chạy runner).
       pathToClaudeCodeExecutable: io.env.STUDIO_CLAUDE_EXE || undefined,
-      hooks: { PreToolUse: [{ hooks: [makeGuard(req.cwd, { gitReadOnly: req.git_read_only === true })] }] },
+      hooks: { PreToolUse: [{ hooks: [makeGuard(req.cwd)] }] },
       // Auto memory (~/.claude/projects/<dự án>/memory/) được đọc bất kể settingSources:
       // tắt để agent không mang theo trí nhớ ngầm từ các phiên Claude Code khác trên máy.
       env: { ...io.env, CLAUDE_AGENT_SDK_CLIENT_APP: "koola-studio/0.1", CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1" },

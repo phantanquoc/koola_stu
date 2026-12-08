@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { api, type MergeCheck, type Verdict, type WorkspaceDiff, type WorkspaceView } from "./api";
+import { api, type MergeCheck, type TestRun, type Verdict, type WorkspaceDiff, type WorkspaceView } from "./api";
 import { Patch } from "./Patch";
 import { askConfirm } from "./confirm";
 
@@ -9,15 +9,8 @@ const STATUS: Record<WorkspaceView["status"], string> = {
   merged: "đã merge",
   discarded: "đã huỷ",
 };
-const MODE: Record<WorkspaceView["mode"], string> = { worktree: "nhánh riêng", direct: "sửa trực tiếp" };
-const MAX_LISTED = 30;
-
-/** Liệt kê tối đa MAX_LISTED tệp, phần còn lại gộp thành một dòng. */
-function listFiles(files: string[]): string {
-  const shown = files.slice(0, MAX_LISTED).map((f) => `  ${f}`);
-  if (files.length > MAX_LISTED) shown.push(`  … và ${files.length - MAX_LISTED} tệp nữa`);
-  return shown.join("\n");
-}
+/** `direct` chỉ còn ở việc cũ (chế độ đã bị gỡ): hiện như lịch sử, không có nút thao tác. */
+const MODE: Record<WorkspaceView["mode"], string> = { worktree: "nhánh riêng", direct: "sửa trực tiếp (cũ)" };
 
 function VerdictLine({ label, v, pass, fail }: { label: string; v: Verdict | null; pass: string; fail: string }) {
   if (!v) return <li><strong>{label}:</strong> <span className="muted">chưa có kết quả</span></li>;
@@ -27,9 +20,37 @@ function VerdictLine({ label, v, pass, fail }: { label: string; v: Verdict | nul
       <span className={`badge ${v.passed ? "gate-ok" : "gate-bad"}`}>{v.passed ? pass : fail}</span>{" "}
       <span className="muted">{v.current ? "áp dụng cho bản hiện tại" : "cũ, code đã đổi sau đó"}</span>
       {v.summary && <div className="verdict-summary">{v.summary}</div>}
-      <div className="muted">
-        {v.agent}{v.command ? <> · <code>{v.command}</code></> : null} · {v.at}
-      </div>
+      <div className="muted">{v.agent} · {v.at}</div>
+    </li>
+  );
+}
+
+const TEST_STATUS: Record<TestRun["status"], { text: string; cls: string }> = {
+  running: { text: "ĐANG CHẠY", cls: "gate-bad" },
+  passed: { text: "QUA", cls: "gate-ok" },
+  failed: { text: "HỎNG", cls: "gate-bad" },
+  error: { text: "LỖI", cls: "gate-bad" },
+  cancelled: { text: "ĐÃ HUỶ", cls: "gate-bad" },
+};
+
+/** Dòng "Test": test do engine tự chạy cho HEAD, so với baseline của commit gốc (test hỏng sẵn từ trước không tính). */
+function TestLine({ run }: { run: TestRun | null }) {
+  if (!run) return <li><strong>Test:</strong> <span className="muted">chưa có kết quả</span></li>;
+  const s = TEST_STATUS[run.status];
+  return (
+    <li>
+      <strong>Test:</strong> <span className={`badge ${s.cls}`}>{s.text}</span>{" "}
+      <span className="muted">{run.current ? "áp dụng cho bản hiện tại" : "cũ, code đã đổi sau đó"}</span>
+      {(run.status === "failed" || run.status === "passed") && (
+        <div className="muted">
+          {run.new_failures.length} test hỏng mới · {run.missing.length} test bị mất
+          {run.report_format === "exit-code" && " · chỉ đọc được mã thoát"}
+        </div>
+      )}
+      {run.new_failures.length > 0 && <div className="verdict-summary">Hỏng mới: {run.new_failures.slice(0, 5).join("; ")}{run.new_failures.length > 5 ? "…" : ""}</div>}
+      {run.missing.length > 0 && <div className="verdict-summary">Bị mất: {run.missing.slice(0, 5).join("; ")}{run.missing.length > 5 ? "…" : ""}</div>}
+      {(run.status === "error" || run.status === "failed") && run.output_tail && <details><summary className="muted">Đầu ra test</summary><pre>{run.output_tail}</pre></details>}
+      <div className="muted">{run.finished_at ?? run.started_at}</div>
     </li>
   );
 }
@@ -64,8 +85,9 @@ export function Workspaces({
   const prevRunning = useRef<boolean | null>(null);
   const msgRef = useRef<HTMLParagraphElement>(null);
   const current = items.find((w) => w.id === openId) ?? null;
-  const active = !!current && (current.status === "open" || current.status === "ready");
+  // Việc cũ chế độ sửa trực tiếp luôn chỉ là lịch sử: không bao giờ "đang hoạt động", nên mọi nút thao tác ẩn đi.
   const isDirect = current?.mode === "direct";
+  const active = !!current && !isDirect && (current.status === "open" || current.status === "ready");
   const conflictKey = current?.conflict_files?.join("\n") ?? "";
 
   // Đổi việc đang mở thì bỏ thông báo cũ; làm mới danh sách sau thao tác thì giữ lại.
@@ -105,7 +127,7 @@ export function Workspaces({
   }
   useEffect(() => {
     setCheck(null);
-    if (!current || !active || isDirect) return;
+    if (!current || !active) return;
     let stale = false;
     loadCheck(current.id, () => stale);
     return () => { stale = true; };
@@ -132,7 +154,7 @@ export function Workspaces({
     } finally {
       setBusy(false);
       onChanged();
-      if (!isDirect) loadCheck(id);
+      loadCheck(id);
     }
   }
 
@@ -174,28 +196,7 @@ export function Workspaces({
 
   async function discard() {
     if (!current) return;
-    let what: string;
-    if (isDirect) {
-      // Engine huỷ việc trực tiếp = dừng các lượt rồi bỏ thay đổi như "Bỏ thay đổi": cho người dùng thấy đúng tập tệp bị đụng.
-      let changes;
-      try {
-        changes = await api.directChanges(current.id);
-      } catch (e) {
-        setMsg(String(e));
-        return;
-      }
-      const restore = [...changes.modified, ...changes.deleted];
-      const parts: string[] = [];
-      if (restore.length) parts.push(`Các tệp sẽ được khôi phục về bản ở commit hiện tại (HEAD) của repo:\n${listFiles(restore)}`);
-      if (changes.created.length) parts.push(`Các tệp việc này tạo ra sẽ bị xoá:\n${listFiles(changes.created)}`);
-      if (!parts.length) parts.push("Không phát hiện thay đổi nào cần hoàn lại.");
-      const live = current.running
-        ? "\n\nDanh sách trên là tại thời điểm này và có thể tăng thêm cho tới khi các lượt đang chạy dừng hẳn (tệp việc tạo ra trong lúc đó cũng bị xoá)."
-        : "";
-      what = `Huỷ việc '${current.name}'? Các lượt đang chạy của việc sẽ bị dừng trước, rồi thay đổi của việc được bỏ đúng như "Bỏ thay đổi".\n\n${parts.join("\n\n")}${live}`;
-    } else {
-      what = `Huỷ việc '${current.name}'? Các lượt đang chạy sẽ bị dừng. Worktree và nhánh ${current.branch} sẽ bị xoá.`;
-    }
+    const what = `Huỷ việc '${current.name}'? Các lượt đang chạy sẽ bị dừng. Worktree và nhánh ${current.branch} sẽ bị xoá.`;
     if (!(await askConfirm(what, { okLabel: "Huỷ việc", cancelLabel: "Thôi" }))) return;
     await run(async () => {
       const w = await api.discardWorkspace(current.id);
@@ -227,47 +228,14 @@ export function Workspaces({
     });
   }
 
-  async function commitDirect(force: boolean) {
-    if (!current) return;
-    const base = current.base_branch;
-    if (force) {
-      const q = `Việc chưa qua cổng kiểm tra:\n${current.gate.missing.map((m) => `- ${m}`).join("\n") || "- lead chưa xin merge/commit (việc đang mở)"}\n\nVẫn commit thay đổi lên ${base}?`;
-      if (!(await askConfirm(q, { okLabel: "Commit dù chưa qua cổng", cancelLabel: "Thôi" }))) return;
-    }
-    await run(async () => {
-      const w = await api.commitDirect(current.id, force);
-      return `Đã commit lên ${w.base_branch} (commit ${w.merge_commit}). Chưa push.`;
-    });
-  }
-
-  async function revertDirect() {
-    if (!current) return;
-    const id = current.id;
-    let changes;
-    try {
-      changes = await api.directChanges(id);
-    } catch (e) {
-      setMsg(String(e));
-      return;
-    }
-    const restore = [...changes.modified, ...changes.deleted];
-    const parts: string[] = [];
-    if (restore.length) parts.push(`Các tệp sẽ được khôi phục về bản ở commit hiện tại (HEAD) của repo:\n${listFiles(restore)}`);
-    if (changes.created.length) parts.push(`Các tệp việc này tạo ra sẽ bị xoá:\n${listFiles(changes.created)}`);
-    if (!parts.length) parts.push("Không phát hiện thay đổi nào cần hoàn lại.");
-    if (!(await askConfirm(`Bỏ thay đổi của việc '${current.name}'?\n\n${parts.join("\n\n")}`, { okLabel: "Bỏ thay đổi", cancelLabel: "Thôi" }))) return;
-    await run(async () => {
-      await api.revertDirect(id);
-      return "Đã bỏ thay đổi.";
-    });
-  }
-
   if (items.length === 0) {
-    return <p className="muted">Chưa có việc nào. Chat với lead và duyệt kế hoạch; team sẽ tạo việc (nhánh riêng hoặc sửa trực tiếp).</p>;
+    return <p className="muted">Chưa có việc nào. Chat với lead và duyệt kế hoạch; team sẽ tạo việc (nhánh riêng).</p>;
   }
 
   const base = current?.base_branch ?? "";
   const hasDiff = !!diff && !!diff.stat;
+  // Test của engine đang chạy trong worktree: cập nhật từ nhánh gốc sẽ phải tắt nó, nên khoá nút cho tới khi xong.
+  const testRunning = current?.gate.test_run?.status === "running";
   const canNormal = !!current && current.status === "ready" && current.gate.ok && !current.running;
   const showForce = !!current && active && !canNormal && hasDiff;
   const forceDisabled = busy || !current || current.running;
@@ -299,8 +267,8 @@ export function Workspaces({
           {!isDirect && <p className="ws-branch">Nhánh: <span className="selectable">{current.branch}</span></p>}
           {current.summary && <p className="summary">{current.summary}</p>}
 
-          {isDirect && current.running && (
-            <p className="warn" role="status">Đang sửa trực tiếp trong repo của bạn — đừng sửa repo lúc này.</p>
+          {isDirect && (
+            <p className="muted" role="note">Việc sửa trực tiếp cũ (chế độ này đã được gỡ): chỉ còn là lịch sử, không thao tác được nữa. Thay đổi của nó (nếu có) vẫn nằm trong repo của bạn.</p>
           )}
 
           {active && (
@@ -308,7 +276,7 @@ export function Workspaces({
               <h4>Cổng kiểm tra: {current.gate.ok ? "đã qua" : "chưa qua"}</h4>
               <ul>
                 {current.gate.test_required
-                  ? <VerdictLine label="Test" v={current.gate.test} pass="QUA" fail="HỎNG" />
+                  ? <TestLine run={current.gate.test_run} />
                   : <li><strong>Test:</strong> <span className="muted">Project chưa có lệnh test</span></li>}
                 <VerdictLine label="Review" v={current.gate.review} pass="DUYỆT" fail="CẦN SỬA" />
               </ul>
@@ -321,7 +289,7 @@ export function Workspaces({
             </section>
           )}
 
-          {active && !isDirect && check && (
+          {active && check && (
             <p className={`merge-check ${check.state}`}>
               {check.state === "clean" && `Merge sạch vào ${base}.`}
               {check.state === "conflict" && `Sẽ xung đột với ${base}: ${check.files.join(", ")}`}
@@ -334,10 +302,10 @@ export function Workspaces({
           )}
 
           <div className="row">
-            {active && !isDirect && (
+            {active && (
               <>
-                <button onClick={sync} disabled={busy || current.running || !!current.conflict_files}
-                  title={current.running ? "Chờ lượt đang chạy xong" : `Merge ${base} vào nhánh của việc này`}>
+                <button onClick={sync} disabled={busy || current.running || testRunning || !!current.conflict_files}
+                  title={current.running ? "Chờ lượt đang chạy xong" : testRunning ? "Chờ test đang chạy xong" : `Merge ${base} vào nhánh của việc này`}>
                   Cập nhật từ {base}
                 </button>
                 {current.conflict_files && current.merge_in_progress && (
@@ -357,37 +325,17 @@ export function Workspaces({
                 )}
               </>
             )}
-            {active && isDirect && (
-              <>
-                {canNormal && (
-                  <button className="primary" onClick={() => commitDirect(false)} disabled={busy}>Commit lên {base}</button>
-                )}
-                {showForce && (
-                  <button onClick={() => commitDirect(true)} disabled={forceDisabled}
-                    title={current.running ? "Chờ lượt đang chạy xong" : "Bỏ qua cổng kiểm tra"}>
-                    Commit dù chưa qua cổng
-                  </button>
-                )}
-                {!canNormal && !showForce && (
-                  <button disabled title="Chờ team báo xong và có thay đổi">Commit lên {base}</button>
-                )}
-                <button onClick={revertDirect} disabled={busy || current.running}
-                  title={current.running ? "Chờ lượt đang chạy xong" : "Hoàn lại các thay đổi trong repo"}>
-                  Bỏ thay đổi
-                </button>
-              </>
-            )}
-            {current.can_resume && (
+            {!isDirect && current.can_resume && (
               <button onClick={resume} disabled={busy || current.running}>Làm tiếp</button>
             )}
-            {current.running && (
+            {!isDirect && current.running && (
               <button className="stop" onClick={stop} disabled={busy} title="Dừng mọi lượt đang chạy của việc; thay đổi giữ nguyên">Dừng</button>
             )}
             {active && <button onClick={discard} disabled={busy}>Huỷ việc</button>}
-            {current.cleanup_pending && (current.status === "merged" || current.status === "discarded") && (
+            {!isDirect && current.cleanup_pending && (current.status === "merged" || current.status === "discarded") && (
               <button onClick={cleanup} disabled={busy}>Dọn lại</button>
             )}
-            {active && !isDirect && (
+            {active && (
               <button onClick={() => onShowFiles(current.id)} title="Mở cây tệp của worktree việc này">Xem cây tệp</button>
             )}
           </div>

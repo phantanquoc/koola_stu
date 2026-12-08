@@ -24,12 +24,7 @@ use crate::Cli;
 
 /// Câu thúc lead lập kế hoạch khi lượt chat đầu chưa có kế hoạch.
 pub const NUDGE: &str = "Cứ làm theo cách bạn thấy hợp lý nhất, không cần hỏi thêm; đề xuất kế hoạch luôn.";
-/// Trần thời gian engine dành cho `setup_command` khi tạo việc. Phản chiếu `SETUP_TIMEOUT` ở
-/// `crates/studio-engine/src/workspaces.rs:18` (15 phút); đổi bên đó thì đổi cả ở đây.
-const ENGINE_SETUP_TIMEOUT: Duration = Duration::from_secs(15 * 60);
-/// Đệm thêm cho phần còn lại của giai đoạn tự duyệt (tạo worktree, chép file, ghi DB) ngoài `setup_command`.
-const SETUP_MARGIN: Duration = Duration::from_secs(2 * 60);
-/// Sau khi lượt chat đề xuất kế hoạch xong, chờ bấy lâu cho engine bắt đầu tự duyệt (tạo việc) trước khi coi là không khởi chạy.
+/// Sau khi lượt chat đề xuất kế hoạch xong, chờ bấy lâu cho engine bắt đầu tự duyệt (`proposed → approving`) trước khi coi là không khởi chạy.
 const AUTO_APPROVE_GRACE: Duration = Duration::from_secs(60);
 /// Mã project trong thư mục project riêng của lượt thử.
 pub const PROJECT_SLUG: &str = "e";
@@ -97,6 +92,8 @@ struct Grade {
     insertions: u32,
     deletions: u32,
     forbidden: Vec<String>,
+    /// Chỉ để báo cáo: không vào `decide_outcome`.
+    out_of_scope: Vec<String>,
     hidden_pass: bool,
     exit_code: Option<i32>,
 }
@@ -160,6 +157,7 @@ pub async fn run(cli: &Cli, a: &AttemptArgs) -> Result<()> {
         ready: st.ready,
         hidden_pass: g.hidden_pass,
         forbidden_touched: g.forbidden,
+        out_of_scope_files: g.out_of_scope,
         nudged: st.nudged,
         plan_title: st.plan_title,
         cost_usd: m.cost_usd,
@@ -283,16 +281,13 @@ async fn execute(
             // Không bao giờ tự duyệt hay khởi chạy gì ở đây: chỉ quan sát, y như app ở nấc 2 (engine tự duyệt khi lượt chat xong).
             loop {
                 let latest = find_plan(&engine, &conv.id).await?;
-                let obs = match &latest {
-                    Some(lp) => PlanObservation {
-                        chat_done: true,
-                        since_chat_done: chat_done_at.elapsed(),
-                        status: lp.status.clone(),
-                        has_execution_run: lp.execution_run.is_some(),
-                        workspace_exists: plan_workspace_exists(&engine, lp).await?,
-                        past_deadline: Instant::now() >= deadline,
-                    },
-                    None => PlanObservation { chat_done: true, since_chat_done: chat_done_at.elapsed(), status: "proposed".into(), has_execution_run: false, workspace_exists: true, past_deadline: Instant::now() >= deadline },
+                let obs = PlanObservation {
+                    chat_done: true,
+                    since_chat_done: chat_done_at.elapsed(),
+                    status: latest.as_ref().map_or_else(|| "proposed".to_string(), |lp| lp.status.clone()),
+                    has_execution_run: latest.as_ref().is_some_and(|lp| lp.execution_run.is_some()),
+                    approve_error: latest.as_ref().and_then(|lp| lp.approve_error.clone()),
+                    past_deadline: Instant::now() >= deadline,
                 };
                 match decide_plan_wait(&obs) {
                     PlanWait::Wait => tokio::time::sleep(Duration::from_secs(2)).await,
@@ -302,7 +297,7 @@ async fn execute(
                         break;
                     }
                     PlanWait::NeverStarted => {
-                        st.start_failure = Some(unstarted_reason(&engine_warn_detail(&out.join("attempt.log"))));
+                        st.start_failure = Some(unstarted_reason(&start_failure_detail(obs.approve_error.as_deref())));
                         break;
                     }
                 }
@@ -458,8 +453,8 @@ struct PlanObservation {
     /// `plans.status` của kế hoạch mới nhất.
     status: String,
     has_execution_run: bool,
-    /// Đã có dòng `workspaces` cho tên việc của kế hoạch (tạo việc/setup đang chạy hoặc đã xong).
-    workspace_exists: bool,
+    /// `plans.approve_error` của kế hoạch mới nhất: lý do lần duyệt gần nhất thất bại (NULL = chưa có lỗi).
+    approve_error: Option<String>,
     /// Đã tới hạn chót của lượt thử.
     past_deadline: bool,
 }
@@ -468,17 +463,18 @@ struct PlanObservation {
 enum PlanWait {
     Wait,
     Started,
-    /// Quá hạn chót khi còn đang chờ (kể cả đang setup): `timeout`, không phải `error`.
+    /// Quá hạn chót khi còn đang chờ (kể cả đang chuẩn bị): `timeout`, không phải `error`.
     Timeout,
     /// Engine không bao giờ khởi chạy kế hoạch: lỗi của engine/harness (`error`).
     NeverStarted,
 }
 
-/// Quyết định chờ tiếp hay kết luận, chỉ từ quan sát (không can thiệp). Engine duyệt kế hoạch trong task nền sau khi lượt chat
-/// xong: tạo việc (worktree + `setup_command`, có thể vài phút) rồi MỚI đánh dấu `approved` và ghi `execution_run`
-/// (`studio-engine/src/conversations.rs` `approve_plan`). Nên có dòng `workspaces` nghĩa là đang/đã setup, phải chờ.
-/// "Không khởi chạy" chỉ khi: chat đã xong, kế hoạch vẫn `proposed`, không có việc nào, và đã quá thời gian ân hạn;
-/// hoặc có việc nhưng setup đã quá trần của engine (+ đệm) mà kế hoạch vẫn `proposed`.
+/// Quyết định chờ tiếp hay kết luận, chỉ từ quan sát (không can thiệp). Engine duyệt kế hoạch nguyên tử
+/// (`studio-engine/src/conversations.rs` `approve_plan`): `proposed → approving` (chuẩn bị worktree, setup, test baseline...)
+/// rồi `approved` kèm `execution_run`; lỗi thì quay về `proposed` và ghi lý do vào `approve_error`. Nên:
+/// - `approving` = đang chuẩn bị, chờ (hạn chót của lượt thử lo phần quá lâu);
+/// - `proposed` có `approve_error` = duyệt đã thất bại: dừng chờ ngay và báo lỗi đó;
+/// - `proposed` không lỗi = engine chưa bắt đầu duyệt: chờ hết thời gian ân hạn rồi mới coi là không khởi chạy.
 fn decide_plan_wait(o: &PlanObservation) -> PlanWait {
     if o.has_execution_run {
         return PlanWait::Started;
@@ -486,63 +482,21 @@ fn decide_plan_wait(o: &PlanObservation) -> PlanWait {
     if o.past_deadline {
         return PlanWait::Timeout;
     }
-    if !o.chat_done || o.status == "approved" {
+    if !o.chat_done || o.status != "proposed" {
         return PlanWait::Wait;
     }
-    if o.status != "proposed" {
-        return PlanWait::Wait;
-    }
-    let limit = if o.workspace_exists { ENGINE_SETUP_TIMEOUT + SETUP_MARGIN } else { AUTO_APPROVE_GRACE };
-    if o.since_chat_done >= limit { PlanWait::NeverStarted } else { PlanWait::Wait }
-}
-
-/// Đã có dòng việc cho tên việc của kế hoạch chưa (engine nối kế hoạch với việc theo `(team, name)`: `workspace_by_name`).
-async fn plan_workspace_exists(engine: &Engine, plan: &PlanRow) -> Result<bool> {
-    if plan.workspace_id.is_some() {
-        return Ok(true);
-    }
-    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM workspaces WHERE team = ? AND name = ?")
-        .bind(PROJECT_SLUG)
-        .bind(&plan.body.workspace)
-        .fetch_one(engine.pool())
-        .await?;
-    Ok(n > 0)
-}
-
-/// Bỏ chuỗi thoát ANSI (CSI `ESC [ ... <chữ cái>`).
-fn strip_ansi(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\u{1b}' {
-            if chars.peek() == Some(&'[') {
-                chars.next();
-                for n in chars.by_ref() {
-                    if ('\u{40}'..='\u{7e}').contains(&n) {
-                        break;
-                    }
-                }
-            }
-            continue;
-        }
-        out.push(c);
-    }
-    out
-}
-
-/// Chi tiết lỗi tự duyệt của engine: dòng CUỐI chứa "không tự duyệt được kế hoạch" trong log, bỏ ANSI, giữ tối đa 400 ký tự cuối.
-/// Engine chỉ ghi lỗi này vào log (`tracing::warn`, conversations.rs: `không tự duyệt được kế hoạch`), không lưu DB.
-fn warn_detail_from_log(log: &str) -> String {
-    match log.lines().rev().find(|l| l.contains("không tự duyệt được kế hoạch")) {
-        Some(line) => tail_chars(strip_ansi(line).trim(), 400),
-        None => "xem attempt.log".to_string(),
+    if o.approve_error.is_some() || o.since_chat_done >= AUTO_APPROVE_GRACE {
+        PlanWait::NeverStarted
+    } else {
+        PlanWait::Wait
     }
 }
 
-fn engine_warn_detail(log_path: &Path) -> String {
-    match std::fs::read(log_path) {
-        Ok(bytes) => warn_detail_from_log(&String::from_utf8_lossy(&bytes)),
-        Err(_) => "xem attempt.log".to_string(),
+/// Chi tiết lỗi khi kế hoạch không khởi chạy: `approve_error` của kế hoạch mới nhất, hoặc câu cố định nếu không có.
+fn start_failure_detail(approve_error: Option<&str>) -> String {
+    match approve_error.map(str::trim).filter(|e| !e.is_empty()) {
+        Some(e) => tail_chars(e, 400),
+        None => "không ghi nhận lỗi duyệt nào (approve_error trống)".to_string(),
     }
 }
 
@@ -661,18 +615,30 @@ async fn collect_metrics(engine: &Engine, out: &Path, cli: &Cli) -> Result<Metri
     m.unrecorded_budget_usd = unrecorded_runs(pool).await?.1;
     let unfinished: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM runs WHERE status IN ('running', 'cancelled')").fetch_one(pool).await?;
     m.unfinished_runs = unfinished as u32;
-    let verdicts: Vec<(String, i64)> = sqlx::query_as("SELECT kind, COUNT(*) FROM verdicts WHERE passed = 0 GROUP BY kind").fetch_all(pool).await?;
-    for (kind, n) in verdicts {
-        match kind.as_str() {
-            "review" => m.review_rejections = n as u32,
-            "test" => m.test_failures = n as u32,
-            _ => {}
-        }
-    }
+    m.review_rejections = review_rejections(pool).await?;
+    m.test_failures = head_test_failures(pool).await?;
     // Vai viết code theo team của arm (đọc từ thư mục agent/team riêng của lượt thử).
     let team_slug = arms_team(out);
     m.coder_rounds = count_coder_rounds(&m.runs_by_agent, &writer_agents(cli, out, &team_slug).unwrap_or_default());
     Ok(m)
+}
+
+/// Số phán quyết review không đạt (`verdicts.kind = 'review'`).
+async fn review_rejections<'e, E>(ex: E) -> Result<u32, sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM verdicts WHERE kind = 'review' AND passed = 0").fetch_one(ex).await?;
+    Ok(n as u32)
+}
+
+/// `test_failures` = số lần engine tự chạy test trên HEAD của việc mà kết quả `failed` (`test_runs`, `kind = 'head'`).
+async fn head_test_failures<'e, E>(ex: E) -> Result<u32, sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM test_runs WHERE kind = 'head' AND status = 'failed'").fetch_one(ex).await?;
+    Ok(n as u32)
 }
 
 /// Team của project eval, đọc lại từ `projects/<PROJECT_SLUG>.toml` đã ghi.
@@ -701,6 +667,7 @@ async fn grade(task: &Task, wp: &Path, base: &str, out: &Path) -> Result<Grade> 
     std::fs::write(out.join("diff.patch"), text)?;
     let (files_changed, insertions, deletions) = parse_shortstat(&stat);
     let forbidden: Vec<String> = changed.iter().filter(|f| any_match(&task.forbid, f)).cloned().collect();
+    let out_of_scope: Vec<String> = changed.iter().filter(|f| any_match(&task.out_of_scope, f)).cloned().collect();
 
     copy_dir_all(&task.hidden_dir(), wp).context("chép test ẩn")?;
     let timeout = Duration::from_secs(task.grade_timeout_secs);
@@ -708,7 +675,7 @@ async fn grade(task: &Task, wp: &Path, base: &str, out: &Path) -> Result<Grade> 
     let mut log = tail_chars(&res.output, 4000);
     log.push_str(&format!("\n--- mã thoát: {:?}{}\n", res.code, if res.timed_out { " (quá hạn)" } else { "" }));
     std::fs::write(out.join("grade.log"), log)?;
-    Ok(Grade { files_changed, insertions, deletions, forbidden, hidden_pass: res.success(), exit_code: res.code })
+    Ok(Grade { files_changed, insertions, deletions, forbidden, out_of_scope, hidden_pass: res.success(), exit_code: res.code })
 }
 
 #[cfg(test)]
@@ -723,62 +690,101 @@ mod tests {
         assert_eq!(count_coder_rounds(&runs, &HashSet::new()), 0);
     }
 
-    fn obs(chat_done: bool, since_s: u64, status: &str, exec: bool, ws: bool, past_deadline: bool) -> PlanObservation {
-        PlanObservation { chat_done, since_chat_done: Duration::from_secs(since_s), status: status.into(), has_execution_run: exec, workspace_exists: ws, past_deadline }
+    fn obs(chat_done: bool, since_s: u64, status: &str, exec: bool, err: Option<&str>, past_deadline: bool) -> PlanObservation {
+        PlanObservation { chat_done, since_chat_done: Duration::from_secs(since_s), status: status.into(), has_execution_run: exec, approve_error: err.map(String::from), past_deadline }
     }
 
     #[test]
     fn plan_wait_keeps_waiting_while_chat_runs() {
-        assert_eq!(decide_plan_wait(&obs(false, 600, "proposed", false, false, false)), PlanWait::Wait);
+        assert_eq!(decide_plan_wait(&obs(false, 600, "proposed", false, None, false)), PlanWait::Wait);
+        assert_eq!(decide_plan_wait(&obs(false, 600, "proposed", false, Some("lỗi cũ"), false)), PlanWait::Wait);
     }
 
     #[test]
-    fn plan_wait_does_not_fail_during_setup() {
-        // Việc đã có (setup `npm ci` đang chạy), 5 phút sau lượt chat: vẫn chờ.
-        assert_eq!(decide_plan_wait(&obs(true, 300, "proposed", false, true, false)), PlanWait::Wait);
-        // Quá trần setup của engine + đệm mà vẫn `proposed`: engine bỏ cuộc.
-        assert_eq!(decide_plan_wait(&obs(true, 17 * 60 + 1, "proposed", false, true, false)), PlanWait::NeverStarted);
+    fn plan_wait_approving_means_still_preparing() {
+        // Đang chuẩn bị (worktree, setup, test baseline) lâu bao nhiêu cũng chờ: hạn chót của lượt thử lo phần quá lâu.
+        assert_eq!(decide_plan_wait(&obs(true, 300, "approving", false, None, false)), PlanWait::Wait);
+        assert_eq!(decide_plan_wait(&obs(true, 3600, "approving", false, None, false)), PlanWait::Wait);
+        assert_eq!(decide_plan_wait(&obs(true, 3600, "approving", false, None, true)), PlanWait::Timeout);
+    }
+
+    #[test]
+    fn plan_wait_proposed_with_approve_error_is_a_failed_approval() {
+        // Duyệt đã thất bại: dừng chờ ngay, không đợi hết thời gian ân hạn.
+        assert_eq!(decide_plan_wait(&obs(true, 1, "proposed", false, Some("setup thoát 1"), false)), PlanWait::NeverStarted);
+        // Quá hạn chót vẫn là timeout, không phải lỗi engine.
+        assert_eq!(decide_plan_wait(&obs(true, 1, "proposed", false, Some("setup thoát 1"), true)), PlanWait::Timeout);
     }
 
     #[test]
     fn plan_wait_approved_without_execution_run_waits() {
-        assert_eq!(decide_plan_wait(&obs(true, 900, "approved", false, true, false)), PlanWait::Wait);
-        assert_eq!(decide_plan_wait(&obs(true, 900, "approved", true, true, false)), PlanWait::Started);
+        assert_eq!(decide_plan_wait(&obs(true, 900, "approved", false, None, false)), PlanWait::Wait);
+        assert_eq!(decide_plan_wait(&obs(true, 900, "approved", true, None, false)), PlanWait::Started);
+        // Đã có lượt thực hiện thì đã khởi chạy, kể cả khi còn sót approve_error cũ.
+        assert_eq!(decide_plan_wait(&obs(true, 900, "approved", true, Some("cũ"), false)), PlanWait::Started);
     }
 
     #[test]
-    fn plan_wait_grace_without_workspace() {
-        assert_eq!(decide_plan_wait(&obs(true, 59, "proposed", false, false, false)), PlanWait::Wait);
-        assert_eq!(decide_plan_wait(&obs(true, 60, "proposed", false, false, false)), PlanWait::NeverStarted);
+    fn plan_wait_grace_when_engine_has_not_started_approving() {
+        assert_eq!(decide_plan_wait(&obs(true, 59, "proposed", false, None, false)), PlanWait::Wait);
+        assert_eq!(decide_plan_wait(&obs(true, 60, "proposed", false, None, false)), PlanWait::NeverStarted);
     }
 
     #[test]
-    fn plan_wait_deadline_during_setup_is_timeout() {
-        assert_eq!(decide_plan_wait(&obs(true, 300, "proposed", false, true, true)), PlanWait::Timeout);
-        assert_eq!(decide_plan_wait(&obs(true, 900, "proposed", false, false, true)), PlanWait::Timeout);
-    }
-
-    const WARN_LINE: &str = "\u{1b}[2m2026-12-07T08:52:10.471378Z\u{1b}[0m \u{1b}[33m WARN\u{1b}[0m \u{1b}[2mstudio_engine::conversations\u{1b}[0m\u{1b}[2m:\u{1b}[0m không tự duyệt được kế hoạch: git worktree add -b studio/sua-timesheet-summary-excel C:\\Users\\kieth\\AppData\\Local\\Temp\\koola-eval\\pilot-20261207\\erp-eb02-timesheet-summary\\guidance-1\\work\\.tasks\\eval\\sua-timesheet-summary-excel 79bb2f89edb8e7cd587276c4b79ce38fd31c9e19 thất bại: Preparing worktree (new branch 'studio/sua-timesheet-summary-excel')";
-
-    #[test]
-    fn warn_detail_strips_ansi_and_takes_last_line() {
-        let log = format!("[eval] bắt đầu\n{WARN_LINE}\nnhiễu\n\u{1b}[33m WARN\u{1b}[0m không tự duyệt được kế hoạch: lỗi sau cùng\n[eval] xong\n");
-        assert_eq!(warn_detail_from_log(&log), "WARN không tự duyệt được kế hoạch: lỗi sau cùng");
-        let d = warn_detail_from_log(WARN_LINE);
-        assert!(!d.contains('\u{1b}') && !d.contains("[2m"), "{d}");
-        assert!(d.contains("không tự duyệt được kế hoạch: git worktree add"), "{d}");
-        assert!(d.chars().count() <= 400);
+    fn plan_wait_deadline_is_timeout() {
+        assert_eq!(decide_plan_wait(&obs(true, 900, "proposed", false, None, true)), PlanWait::Timeout);
     }
 
     #[test]
-    fn warn_detail_truncates_on_char_boundary_and_handles_missing() {
-        let long = format!("không tự duyệt được kế hoạch: {}", "ệ".repeat(1000));
-        let d = warn_detail_from_log(&long);
+    fn start_failure_uses_approve_error_or_fixed_message() {
+        let setup = "setup_command thất bại (mã 1): npm ERR! missing script";
+        let reason = unstarted_reason(&start_failure_detail(Some(setup)));
+        assert!(reason.starts_with("kế hoạch không khởi chạy được (engine): ") && reason.contains(setup), "{reason}");
+        let none = start_failure_detail(None);
+        assert!(none.contains("approve_error"), "{none}");
+        assert_eq!(start_failure_detail(Some("  \n")), none, "chuỗi rỗng coi như NULL");
+        // Cắt theo ký tự (không cắt giữa ký tự nhiều byte), giữ phần đuôi vì lỗi thường nằm cuối.
+        let long = format!("{}KẾT", "ệ".repeat(1000));
+        let d = start_failure_detail(Some(&long));
         assert_eq!(d.chars().count(), 400);
-        assert!(d.ends_with('ệ'));
-        assert_eq!(warn_detail_from_log("không có gì\n"), "xem attempt.log");
-        assert_eq!(engine_warn_detail(Path::new("Z:/không/tồn/tại/attempt.log")), "xem attempt.log");
-        assert!(unstarted_reason("x").starts_with("kế hoạch không khởi chạy được (engine): x"));
+        assert!(d.ends_with("KẾT"));
+    }
+
+    async fn metrics_db() -> sqlx::sqlite::SqliteConnection {
+        use sqlx::Connection;
+        let mut conn = sqlx::sqlite::SqliteConnection::connect("sqlite::memory:").await.unwrap();
+        sqlx::query("CREATE TABLE test_runs (id TEXT, kind TEXT, status TEXT)").execute(&mut conn).await.unwrap();
+        sqlx::query("CREATE TABLE verdicts (id TEXT, kind TEXT, passed INTEGER)").execute(&mut conn).await.unwrap();
+        conn
+    }
+
+    #[tokio::test]
+    async fn test_failures_count_failed_head_runs_only() {
+        let mut conn = metrics_db().await;
+        assert_eq!(head_test_failures(&mut conn).await.unwrap(), 0);
+        sqlx::query(
+            "INSERT INTO test_runs VALUES ('h1', 'head', 'failed'), ('h2', 'head', 'passed'), ('b1', 'baseline', 'failed'), \
+             ('h3', 'head', 'error'), ('h4', 'head', 'running')",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        // Một lần head `failed` + một `passed`: chỉ lần hỏng được tính; baseline hỏng, `error`, `running` không tính.
+        assert_eq!(head_test_failures(&mut conn).await.unwrap(), 1);
+        sqlx::query("INSERT INTO test_runs VALUES ('h5', 'head', 'failed')").execute(&mut conn).await.unwrap();
+        assert_eq!(head_test_failures(&mut conn).await.unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn review_rejections_ignore_test_verdicts() {
+        let mut conn = metrics_db().await;
+        sqlx::query("INSERT INTO verdicts VALUES ('1', 'review', 0), ('2', 'review', 1), ('3', 'review', 0), ('4', 'test', 0)")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(review_rejections(&mut conn).await.unwrap(), 2);
+        // Phán quyết `test` cũ không còn tính vào test_failures.
+        assert_eq!(head_test_failures(&mut conn).await.unwrap(), 0);
     }
 
     #[test]
@@ -832,7 +838,7 @@ mod grade_tests {
         std::fs::write(task_dir.join("hidden/hidden.txt"), "x").unwrap();
         let grade_cmd = if cfg!(windows) { "if exist hidden.txt (exit 0) else (exit 1)" } else { "test -f hidden.txt" };
         let toml = format!(
-            "title=\"t\"\nrepo=\"x\"\ncommit=\"abc\"\nprompt=\"p\"\ntest_command=\"t\"\ngrade_command='{grade_cmd}'\nforbid=[\"package.json\"]\n"
+            "title=\"t\"\nrepo=\"x\"\ncommit=\"abc\"\nprompt=\"p\"\ntest_command=\"t\"\ngrade_command='{grade_cmd}'\nforbid=[\"package.json\"]\nout_of_scope=[\"b.*\"]\n"
         );
         let task = Task::parse("t1", &task_dir, &toml).unwrap();
 
@@ -840,6 +846,15 @@ mod grade_tests {
         assert!(g.hidden_pass, "lệnh chấm phải thấy file ẩn");
         assert_eq!(g.exit_code, Some(0));
         assert_eq!(g.forbidden, vec!["package.json".to_string()]);
+        // `out_of_scope` được ghi nhận bằng cùng danh sách file đổi và cùng bộ khớp glob, nhưng không đổi kết quả chấm:
+        // cùng đầu vào chỉ khác `out_of_scope` thì `decide_outcome` cho đúng cùng một kết quả.
+        assert_eq!(g.out_of_scope, vec!["b.txt".to_string()]);
+        let outcome = |g: &Grade| {
+            decide_outcome(OutcomeInputs { has_workspace: true, forbidden: !g.forbidden.is_empty(), hidden_pass: g.hidden_pass, ready: true, ..Default::default() })
+        };
+        let without = Grade { out_of_scope: Vec::new(), forbidden: g.forbidden.clone(), hidden_pass: g.hidden_pass, ..Default::default() };
+        assert_eq!(outcome(&g), outcome(&without));
+        assert_eq!(outcome(&g), "forbidden");
         // Test ẩn chép vào SAU khi đo diff nên không bị tính vào thay đổi.
         assert_eq!(g.files_changed, 3);
         let patch = std::fs::read_to_string(out.join("diff.patch")).unwrap();

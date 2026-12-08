@@ -2,9 +2,9 @@
 
 /**
  * Phiên bản giao thức stdin/stdout giữa Rust và runner. Giữ khớp `PROTOCOL_VERSION` trong
- * crates/studio-runtime/src/claude_sdk.rs. Tăng khi đổi cách nói chuyện (v2: request một dòng + stdin mở + lệnh cancel; v3: MCP server ngoài + sự kiện mcp_status + probe_mcp).
+ * crates/studio-runtime/src/claude_sdk.rs. Tăng khi đổi cách nói chuyện (v2: request một dòng + stdin mở + lệnh cancel; v3: MCP server ngoài + sự kiện mcp_status + probe_mcp; v4: bỏ `git_read_only` khỏi RunRequest, guard chặn thêm lối ra ngoài worktree và ghi git toàn repo).
  */
-export const PROTOCOL_VERSION = 3;
+export const PROTOCOL_VERSION = 4;
 
 /** Dòng đầu tiên runner ghi ra stdout ngay khi chạy, trước khi chờ RunRequest. Không phải RunEvent; Rust không chuyển tiếp. */
 export interface RunnerHello {
@@ -46,8 +46,6 @@ export interface RunRequest {
   max_budget_usd?: number | null;
   /** Thư mục đọc thêm (vd. repo code của dự án khi team báo cáo chạy trong thư mục riêng). Chỉ đọc, ghi vẫn giới hạn trong cwd. */
   read_dirs?: string[] | null;
-  /** Chế độ sửa trực tiếp: làm thẳng trong repo của người dùng, guard chặn các dạng lệnh git ghi thường gặp (hàng rào chống nhầm, không phải ranh giới an ninh; app kiểm HEAD/nhánh trước khi Commit). */
-  git_read_only?: boolean;
   mcp?: { url: string; token: string } | null;
   /** MCP server ngoài (khoá = tên server). Vắng khi không có. */
   mcp_servers?: Record<string, ExternalMcp> | null;

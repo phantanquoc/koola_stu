@@ -248,10 +248,10 @@ test("stdin đóng mà không có RunRequest → error", async () => {
   assert.equal(h.events[0].type, "error");
 });
 
-test("bắt tay: runner báo ready protocol 3 ngay, trước khi nhận request", async () => {
+test("bắt tay: runner báo ready protocol 4 ngay, trước khi nhận request", async () => {
   const fake = fakeQuery({ finish: Promise.resolve(SUCCESS) });
   const h = harness(fake);
-  assert.deepEqual(h.hellos, [{ type: "ready", protocol: 3 }]);
+  assert.deepEqual(h.hellos, [{ type: "ready", protocol: 4 }]);
   assert.equal(h.events.length, 0);
   h.stdin.write(JSON.stringify(REQ) + "\n");
   await h.done;
@@ -399,13 +399,13 @@ function mcpHarness(fake: { q: typeof sdkQuery }, timing = FAST, cli?: { exe: st
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const mcpEvents = (events: RunEvent[]) => events.filter((e) => e.type === "mcp_status");
 
-test("hello báo protocol 3", async () => {
+test("hello báo protocol 4", async () => {
   const fake = mcpFake({ statuses: [[]] });
   const h = mcpHarness(fake);
   h.stdin.write(JSON.stringify(REQ) + "\n");
   fake.finish();
   await h.done;
-  assert.deepEqual(h.hellos, [{ type: "ready", protocol: 3 }]);
+  assert.deepEqual(h.hellos, [{ type: "ready", protocol: 4 }]);
 });
 
 test("server ngoài: mcpServers hợp nhất, ToolSearch, strictMcpConfig, mcp__<name>", async () => {
@@ -561,7 +561,7 @@ test("probe: không bao giờ đưa tin người dùng, một mcp_status với t
   const h = mcpHarness(fake);
   h.stdin.write(JSON.stringify({ type: "probe_mcp", servers: EXT }) + "\n");
   assert.equal(await h.done, 0);
-  assert.deepEqual(h.hellos, [{ type: "ready", protocol: 3 }]);
+  assert.deepEqual(h.hellos, [{ type: "ready", protocol: 4 }]);
   assert.deepEqual(h.events, [
     {
       type: "mcp_status",

@@ -520,10 +520,10 @@ async fn spawn_turn_uses_current_session_not_the_callers_stale_row() {
     approx(out.cost_usd, 0.15); // trừ đúng với lượt đầu cùng phiên
 }
 
-/// Lượt con đang chờ `direct_lock` (trong `open_for_run`) khi lượt cha bị dừng và kết thúc: lượt con phải bị từ chối, không có
+/// Lượt con đang chờ khoá của project (trong `open_for_run`) khi lượt cha bị dừng và kết thúc: lượt con phải bị từ chối, không có
 /// dòng nào 'running' sót lại.
 #[tokio::test]
-async fn child_waiting_on_direct_lock_is_refused_after_parent_finishes() {
+async fn child_waiting_on_project_lock_is_refused_after_parent_finishes() {
     use super::lifecycle::{full_team, new_ws};
     let f = fixture("cost-late-child").await;
     f.engine.set_cancel_grace(Duration::from_secs(1));
@@ -544,8 +544,8 @@ async fn child_waiting_on_direct_lock_is_refused_after_parent_finishes() {
         allowed: vec!["assign_task".into()],
     };
 
-    // Giữ khoá chung: lượt con dừng ở `open_for_run`.
-    let guard = f.engine.direct_lock.lock().await;
+    // Giữ khoá của project: lượt con dừng ở `open_for_run`.
+    let guard = f.engine.project_lock("coding").await;
     let engine = f.engine.clone();
     let task = tokio::spawn(async move {
         tools::call(&engine, &caller, "assign_task", &json!({ "agent": "coder", "task": "x", "workspace": "viec" })).await

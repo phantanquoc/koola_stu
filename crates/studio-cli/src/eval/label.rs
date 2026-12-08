@@ -124,15 +124,46 @@ pub fn assemble_digest(sections: &[(&str, String, usize)], cap: usize) -> String
     head_chars(out.trim_end(), cap)
 }
 
+/// Số phần tử của một mảng JSON lưu trong cột `*_json` (NULL hoặc hỏng thì 0).
+fn json_array_len(json: Option<&str>) -> usize {
+    json.and_then(|j| serde_json::from_str::<Vec<Value>>(j).ok()).map_or(0, |v| v.len())
+}
+
+/// Một dòng cho lần engine chạy test trên HEAD: trạng thái, commit ngắn, số test mới hỏng và số test biến mất so với baseline.
+fn format_head_run(status: &str, commit_sha: &str, new_failures_json: Option<&str>, missing_json: Option<&str>) -> String {
+    let short: String = commit_sha.chars().take(8).collect();
+    format!("- {status} @ {short}: {} test mới hỏng, {} test mất", json_array_len(new_failures_json), json_array_len(missing_json))
+}
+
+/// Các lần engine chạy test trên HEAD của việc (`test_runs`, `kind = 'head'`) theo thứ tự thời gian.
+async fn head_test_runs_text(pool: &sqlx::SqlitePool) -> String {
+    let runs: Vec<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT status, commit_sha, new_failures_json, missing_json FROM test_runs WHERE kind = 'head' ORDER BY started_at, rowid",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    runs.iter().map(|(s, c, n, m)| format_head_run(s, c, n.as_deref(), m.as_deref()) + "\n").collect()
+}
+
+/// Phán quyết review của lead (`verdicts`, `kind = 'review'`).
+async fn review_verdicts_text(pool: &sqlx::SqlitePool) -> String {
+    let vs: Vec<(i64, String, String)> =
+        sqlx::query_as("SELECT passed, agent, summary FROM verdicts WHERE kind = 'review' ORDER BY created_at, rowid").fetch_all(pool).await.unwrap_or_default();
+    vs.iter()
+        .map(|(passed, agent, summary)| format!("- review {} ({agent}): {}\n", if *passed != 0 { "đạt" } else { "KHÔNG đạt" }, head_chars(summary, 400)))
+        .collect()
+}
+
 /// Đọc DB và file của một lượt thử, dựng bản tóm tắt ≤ `DIGEST_CAP` ký tự.
 async fn build_digest(r: &AttemptResult, dir: &Path) -> Result<String> {
     let result_json = serde_json::to_string(&json!({
         "task": r.task, "arm": r.arm, "attempt": r.attempt, "outcome": r.outcome, "ready": r.ready, "hidden_pass": r.hidden_pass,
-        "forbidden_touched": r.forbidden_touched, "nudged": r.nudged, "cost_usd": r.cost_usd, "runs_by_agent": r.runs_by_agent,
+        "forbidden_touched": r.forbidden_touched, "out_of_scope_files": r.out_of_scope_files, "nudged": r.nudged, "cost_usd": r.cost_usd, "runs_by_agent": r.runs_by_agent,
         "coder_rounds": r.coder_rounds, "review_rejections": r.review_rejections, "test_failures": r.test_failures,
         "grade_exit_code": r.grade_exit_code, "error": r.error, "duration_s": r.duration_s,
     }))?;
-    let (mut plan, mut turns, mut verdicts) = (String::new(), String::new(), String::new());
+    let (mut plan, mut turns, mut verdicts, mut test_runs) = (String::new(), String::new(), String::new(), String::new());
     let db = dir.join("studio.db");
     if db.is_file() {
         let pool = SqlitePoolOptions::new()
@@ -155,24 +186,24 @@ async fn build_digest(r: &AttemptResult, dir: &Path) -> Result<String> {
                 turns.push_str(&format!("  lỗi: {}\n", head_chars(&e, 300)));
             }
         }
-        let vs: Vec<(String, i64, String, String)> =
-            sqlx::query_as("SELECT kind, passed, agent, summary FROM verdicts ORDER BY created_at").fetch_all(&pool).await.unwrap_or_default();
-        for (kind, passed, agent, summary) in vs {
-            verdicts.push_str(&format!("- {kind} {} ({agent}): {}\n", if passed != 0 { "đạt" } else { "KHÔNG đạt" }, head_chars(&summary, 400)));
-        }
+        verdicts = review_verdicts_text(&pool).await;
+        test_runs = head_test_runs_text(&pool).await;
         pool.close().await;
     }
     let grade = std::fs::read_to_string(dir.join("grade.log")).map(|s| tail_chars(&s, 2500)).unwrap_or_default();
     let diffstat = format!("{} file, +{} -{}", r.files_changed, r.insertions, r.deletions);
-    let forbidden = if r.forbidden_touched.is_empty() { String::new() } else { r.forbidden_touched.join(", ") };
+    let forbidden = r.forbidden_touched.join(", ");
+    let out_of_scope = r.out_of_scope_files.join(", ");
     Ok(assemble_digest(
         &[
             ("Kết quả", result_json, 2500),
             ("Kế hoạch của lead", plan, 1800),
             ("Các lượt của lead (câu trả lời cuối)", turns, 3600),
-            ("Phán quyết test/review", verdicts, 1500),
+            ("Engine chạy test trên HEAD", test_runs, 800),
+            ("Phán quyết review", verdicts, 1500),
             ("Đuôi grade.log", grade, 2500),
             ("File bị cấm đã đụng", forbidden, 300),
+            ("File ngoài phạm vi đã đụng (chỉ ghi nhận, không đổi kết quả)", out_of_scope, 300),
             ("Diffstat", diffstat, 100),
         ],
         DIGEST_CAP,
@@ -255,7 +286,6 @@ async fn ask(rt: Arc<dyn AgentRuntime>, def: AgentDef, prompt: String, cwd: Path
         mcp: None,
         session: None,
         read_dirs: Vec::new(),
-        git_read_only: false,
         mcp_servers: Default::default(),
     };
     let (tx, mut rx) = mpsc::channel(64);
@@ -333,6 +363,40 @@ mod tests {
         let d = assemble_digest(&[("A", big.clone(), 8000), ("B", "".into(), 10), ("C", big, 8000)], DIGEST_CAP);
         assert!(d.chars().count() <= DIGEST_CAP + 1);
         assert!(d.contains("## A") && !d.contains("## B"));
+    }
+
+    #[test]
+    fn head_run_line_counts_new_failures_and_missing() {
+        assert_eq!(
+            format_head_run("failed", "0123456789abcdef", Some(r#"["a.test.js::x","b.test.js::y"]"#), Some(r#"["c.test.js::z"]"#)),
+            "- failed @ 01234567: 2 test mới hỏng, 1 test mất"
+        );
+        assert_eq!(format_head_run("passed", "abc", None, Some("không phải json")), "- passed @ abc: 0 test mới hỏng, 0 test mất");
+    }
+
+    #[tokio::test]
+    async fn digest_sections_come_from_test_runs_and_review_verdicts() {
+        let pool = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        sqlx::query("CREATE TABLE test_runs (kind TEXT, status TEXT, commit_sha TEXT, new_failures_json TEXT, missing_json TEXT, started_at TEXT)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE verdicts (kind TEXT, passed INTEGER, agent TEXT, summary TEXT, created_at TEXT)").execute(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO test_runs VALUES ('baseline', 'failed', 'b0b0b0b0b0', NULL, NULL, '1'), \
+             ('head', 'failed', 'aaaaaaaaaaaa', '[\"t::1\"]', '[]', '2'), ('head', 'passed', 'bbbbbbbbbbbb', '[]', '[]', '3')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO verdicts VALUES ('test', 0, 'tester', 'cũ', '1'), ('review', 0, 'tech-lead', 'thiếu test', '2')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let runs = head_test_runs_text(&pool).await;
+        assert_eq!(runs, "- failed @ aaaaaaaa: 1 test mới hỏng, 0 test mất\n- passed @ bbbbbbbb: 0 test mới hỏng, 0 test mất\n");
+        let verdicts = review_verdicts_text(&pool).await;
+        assert_eq!(verdicts, "- review KHÔNG đạt (tech-lead): thiếu test\n");
     }
 
     #[test]

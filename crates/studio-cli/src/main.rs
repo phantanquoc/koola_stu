@@ -115,8 +115,7 @@ enum WsCmd {
     Diff { id: String },
     /// Merge việc vào nhánh gốc (người dùng duyệt). Không push.
     Merge { id: String },
-    /// Huỷ việc. Việc nhánh riêng: xoá worktree và nhánh việc. Việc sửa trực tiếp: dừng các lượt đang chạy rồi bỏ thay đổi của
-    /// việc trong repo của bạn (khôi phục file đã sửa/xoá, xoá file việc đã tạo).
+    /// Huỷ việc: dừng các lượt đang chạy, xoá worktree và nhánh việc.
     Discard { id: String },
 }
 
@@ -356,7 +355,7 @@ async fn run_one(
 ) -> Result<()> {
     let run_id = uuid::Uuid::new_v4();
     eprintln!("\n=== {} · {} · {} · run {run_id}", def.name, rt.name(), def.model);
-    let req = RunRequest { run_id, agent: def.clone(), prompt: prompt.to_string(), cwd: cwd.clone(), max_budget_usd: budget, mcp: None, session: None, read_dirs: Vec::new(), git_read_only: false, mcp_servers: Default::default() };
+    let req = RunRequest { run_id, agent: def.clone(), prompt: prompt.to_string(), cwd: cwd.clone(), max_budget_usd: budget, mcp: None, session: None, read_dirs: Vec::new(), mcp_servers: Default::default() };
     let (tx, mut rx) = mpsc::channel(256);
     let rt2 = rt.clone();
     let task = tokio::spawn(async move { rt2.run(req, tx).await });

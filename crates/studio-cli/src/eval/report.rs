@@ -127,6 +127,14 @@ pub fn render(round: &str, results: &[AttemptResult], labels: &[Label], aborted:
         }
     }
 
+    let scoped: Vec<&AttemptResult> = results.iter().filter(|r| !r.out_of_scope_files.is_empty()).collect();
+    if !scoped.is_empty() {
+        md.push_str(&format!("\n{} lượt đụng file ngoài phạm vi (`out_of_scope`; chỉ ghi nhận, không đổi kết quả):\n", scoped.len()));
+        for r in scoped {
+            md.push_str(&format!("- {}/{} lần {} ({}): {}\n", r.task, r.arm, r.attempt, r.outcome, r.out_of_scope_files.join(", ")));
+        }
+    }
+
     md.push_str("\n## Bài × arm\n\n");
     let tasks: BTreeSet<&str> = results.iter().map(|r| r.task.as_str()).collect();
     md.push_str(&format!("| bài | {} |\n|---|{}\n", stats.iter().map(|s| s.arm.as_str()).collect::<Vec<_>>().join(" | "), "---|".repeat(stats.len())));
@@ -301,6 +309,18 @@ mod tests {
         // Không cờ thì không có cột nào bị đánh dấu.
         let clean = render("r1", &sample(), &[], &[]);
         assert!(!clean.contains("có dấu hiệu") && !clean.contains("$1.00 ⚠"), "{clean}");
+    }
+
+    #[test]
+    fn lists_out_of_scope_files_without_touching_stats() {
+        let mut rs = sample();
+        let before = arm_stats(&rs);
+        rs[1].out_of_scope_files = vec!["frontend/src/app.tsx".into()];
+        let md = render("r1", &rs, &[], &[]);
+        assert!(md.contains("1 lượt đụng file ngoài phạm vi"), "{md}");
+        assert!(md.contains("- t1/guidance lần 1 (failed_tests): frontend/src/app.tsx"), "{md}");
+        assert_eq!(arm_stats(&rs), before, "out_of_scope không đổi số liệu");
+        assert!(!render("r1", &sample(), &[], &[]).contains("ngoài phạm vi"));
     }
 
     #[test]

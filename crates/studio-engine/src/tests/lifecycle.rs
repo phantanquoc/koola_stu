@@ -9,8 +9,8 @@ pub(super) async fn full_team(f: &Fixture, extra_toml: &str) -> PathBuf {
     let repo = make_repo(f).await;
     let agents = f.root.join("agents");
     write_agent(&agents, "lead", "Read, studio.create_workspace, studio.assign_task, studio.wait_task, studio.workspace_diff, studio.request_merge");
-    write_agent(&agents, "coder", "Read, Write, Edit, Bash, studio.report_test_result");
-    write_agent(&agents, "tester", "Read, Bash, studio.report_test_result");
+    write_agent(&agents, "coder", "Read, Write, Edit, Bash");
+    write_agent(&agents, "tester", "Read, Bash");
     write_agent(&agents, "reviewer", "Read, Grep, studio.report_review, studio.workspace_diff");
     write_agent(&agents, "scribe", "Read");
     write_agent(&agents, "slow", "Read");
@@ -42,7 +42,28 @@ pub(super) async fn run_in_ws(f: &Fixture, agent: &str, ws: &str, prompt: &str) 
         })
         .await
         .unwrap();
-    f.engine.wait_for(&started.id, Duration::from_secs(60)).await.unwrap().expect("lượt chạy không xong trong 60 giây")
+    let out = f.engine.wait_for(&started.id, Duration::from_secs(60)).await.unwrap().expect("lượt chạy không xong trong 60 giây");
+    // Lượt có quyền sửa vừa xong đã đăng ký lần chạy test nền cho HEAD mới: chờ nó xong để test không chạy chồng lên việc test làm
+    // tiếp trong worktree (lần chạy test dọn mọi file mới nó thấy).
+    f.engine.settle_tests().await;
+    out
+}
+
+/// Ghi một dòng `test_runs` (head) như engine ghi sau khi chạy test, để dựng các tình huống của cổng mà không phải chạy test thật.
+pub(super) async fn put_test_run(f: &Fixture, ws: &WorkspaceRow, sha: &str, status: &str, new_failures: &[&str], missing: &[&str]) {
+    sqlx::query(
+        "INSERT INTO test_runs (id, project, workspace_id, commit_sha, command, kind, status, exit_code, report_format,          new_failures_json, missing_json, output_tail, finished_at)          VALUES (?, 'coding', ?, ?, 'node --test', 'head', ?, ?, 'node-test', ?, ?, 'đầu ra của test', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(&ws.id)
+    .bind(sha)
+    .bind(status)
+    .bind(if status == "passed" { 0 } else { 1 })
+    .bind(serde_json::to_string(new_failures).unwrap())
+    .bind(serde_json::to_string(missing).unwrap())
+    .execute(f.engine.pool())
+    .await
+    .unwrap();
 }
 
 pub(super) fn caller_of(agent: &str) -> Caller {
@@ -52,15 +73,49 @@ pub(super) fn caller_of(agent: &str) -> Caller {
         team_template: "coding".into(),
         agent: agent.into(),
         depth: 0,
-        allowed: ["report_test_result", "report_review", "request_merge", "list_workspaces", "assign_task", "wait_task"]
+        allowed: ["report_review", "request_merge", "list_workspaces", "assign_task", "wait_task"]
             .iter()
             .map(|s| s.to_string())
             .collect(),
     }
 }
 
+/// Caller của một lượt reviewer giả đã chạy trong việc `ws_name`, bắt đầu ở commit `head_at_start` (mặc định là HEAD hiện tại):
+/// ghi dòng `runs` có `workspace_id` và `head_at_start` như `spawn_run_with` làm cho lượt thật.
+pub(super) async fn reviewer_caller(f: &Fixture, ws_name: &str, head_at_start: Option<&str>) -> Caller {
+    let ws = f.engine.workspace_by_name("coding", ws_name).await.unwrap().expect("việc phải có");
+    let head = match head_at_start {
+        Some(h) => h.to_string(),
+        None => git(Path::new(&ws.path), &["rev-parse", "HEAD"]).await,
+    };
+    let mut caller = caller_of("reviewer");
+    caller.run_id = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO runs (id, team, agent, runtime, model, prompt, worktree, workspace_id, status, head_at_start) \
+         VALUES (?, 'coding', 'reviewer', 'claude-sdk', 'm', 'p', ?, ?, 'done', ?)",
+    )
+    .bind(&caller.run_id)
+    .bind(&ws.path)
+    .bind(&ws.id)
+    .bind(&head)
+    .execute(f.engine.pool())
+    .await
+    .unwrap();
+    caller
+}
+
+/// Gọi tool như `agent`. Với `report_review` của reviewer: dựng lượt reviewer giả đã chạy trong đúng việc (xem `reviewer_caller`)
+/// nếu việc tồn tại, giống lượt thật được giao kèm tham số `workspace`.
 pub(super) async fn tool(f: &Fixture, agent: &str, name: &str, args: Value) -> Result<String, String> {
-    tools::call(&f.engine, &caller_of(agent), name, &args).await
+    let existing = match args.get("workspace").and_then(Value::as_str) {
+        Some(ws) if agent == "reviewer" && name == "report_review" => f.engine.workspace_by_name("coding", ws).await.unwrap().map(|w| w.name),
+        _ => None,
+    };
+    let caller = match existing {
+        Some(ws) => reviewer_caller(f, &ws, None).await,
+        None => caller_of(agent),
+    };
+    tools::call(&f.engine, &caller, name, &args).await
 }
 
 pub(super) async fn commit_file(dir: &Path, file: &str, content: &str) {
@@ -69,12 +124,11 @@ pub(super) async fn commit_file(dir: &Path, file: &str, content: &str) {
     git(dir, &["-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-m", &format!("sửa {file}")]).await;
 }
 
-/// Việc đã được coder làm, tester báo test (team có vai kiểm thử thì coder không tự báo), reviewer duyệt và lead xin merge: trạng thái `ready`.
+/// Việc đã được coder làm (engine tự chạy test cho HEAD, xong khi `run_in_ws` trả về), reviewer duyệt và lead xin merge: trạng thái `ready`.
 pub(super) async fn ready_ws(f: &Fixture, name: &str) -> WorkspaceRow {
     let ws = new_ws(f, name).await;
     let out = run_in_ws(f, "coder", name, "thêm b").await;
     assert_eq!(out.status, "done", "{:?}", out.error);
-    tool(f, "tester", "report_test_result", json!({ "workspace": name, "passed": true, "command": "node --test", "summary": "qua hết" })).await.unwrap();
     tool(f, "reviewer", "report_review", json!({ "workspace": name, "approved": true, "summary": "ổn" })).await.unwrap();
     tool(f, "lead", "request_merge", json!({ "workspace": name, "summary": "xong" })).await.unwrap();
     let ws = reload(f, &ws.id).await;
@@ -172,16 +226,12 @@ async fn verdict_eligibility_rules() {
     let f = fixture("verdict-rules").await;
     full_team(&f, "").await;
     new_ws(&f, "viec-1").await;
-    let test = |ok: bool| json!({ "workspace": "viec-1", "passed": ok, "command": "node --test", "summary": "3 qua" });
     let review = |ok: bool| json!({ "workspace": "viec-1", "approved": ok, "summary": "đọc kỹ" });
 
-    // Kết quả test: vai chạy được lệnh; team có vai kiểm thử (chạy lệnh, không sửa file) thì chỉ vai đó báo.
-    assert!(tool(&f, "reviewer", "report_test_result", test(true)).await.unwrap_err().contains("không chạy được lệnh"));
-    assert!(tool(&f, "lead", "report_test_result", test(true)).await.is_err());
-    let err = tool(&f, "coder", "report_test_result", test(true)).await.unwrap_err();
-    assert!(err.contains("team có vai kiểm thử (tester): chỉ vai đó báo kết quả test; vai viết code không tự báo"), "{err}");
-    tool(&f, "tester", "report_test_result", test(true)).await.unwrap();
-    tool(&f, "tester", "report_test_result", test(false)).await.unwrap();
+    // Kết quả test không còn do agent báo: tool `report_test_result` không còn trong danh sách tool, và gọi nó là lỗi.
+    assert!(!tools::assignable_tool_names().contains(&"report_test_result".to_string()));
+    let old = json!({ "workspace": "viec-1", "passed": true, "command": "node --test", "summary": "3 qua" });
+    assert!(tool(&f, "tester", "report_test_result", old).await.is_err());
 
     // Review: vai chỉ đọc trong team; lead không tự duyệt khi team có vai review.
     assert!(tool(&f, "coder", "report_review", review(true)).await.unwrap_err().contains("có quyền sửa"));
@@ -190,30 +240,24 @@ async fn verdict_eligibility_rules() {
     tool(&f, "reviewer", "report_review", review(false)).await.unwrap();
 
     // Thiếu hoặc sai tham số.
-    let no_cmd = json!({ "workspace": "viec-1", "passed": true, "summary": "x" });
-    assert!(tool(&f, "tester", "report_test_result", no_cmd).await.unwrap_err().contains("'command'"));
-    let bad_bool = json!({ "workspace": "viec-1", "passed": "có", "command": "c", "summary": "x" });
-    assert!(tool(&f, "tester", "report_test_result", bad_bool).await.unwrap_err().contains("'passed'"));
+    let bad_bool = json!({ "workspace": "viec-1", "approved": "có", "summary": "x" });
+    assert!(tool(&f, "reviewer", "report_review", bad_bool).await.unwrap_err().contains("'approved'"));
     assert!(tool(&f, "reviewer", "report_review", json!({ "workspace": "khong-co", "approved": true, "summary": "x" })).await.is_err());
-    let mut not_allowed = caller_of("tester");
+    let mut not_allowed = caller_of("reviewer");
     not_allowed.allowed.clear();
-    assert!(tools::call(&f.engine, &not_allowed, "report_test_result", &test(true)).await.unwrap_err().contains("không được dùng"));
+    assert!(tools::call(&f.engine, &not_allowed, "report_review", &review(true)).await.unwrap_err().contains("không được dùng"));
 
     // Team không có vai chỉ đọc nào khác lead: lead được tự báo review.
     write_template(&f.root, "coding", "lead", &["coder", "tester"], "code");
     tool(&f, "lead", "report_review", review(true)).await.unwrap();
     assert!(tool(&f, "coder", "report_review", review(true)).await.is_err());
 
-    // Team không có vai kiểm thử: vai viết code được tự báo kết quả test như trước.
-    write_template(&f.root, "coding", "lead", &["coder", "reviewer"], "code");
-    tool(&f, "coder", "report_test_result", test(false)).await.unwrap();
-    write_template(&f.root, "coding", "lead", &["coder", "tester"], "code");
-
     // Việc đã merge hay huỷ không nhận thêm kết luận.
     sqlx::query("UPDATE workspaces SET status = 'discarded'").execute(f.engine.pool()).await.unwrap();
-    assert!(tool(&f, "tester", "report_test_result", test(true)).await.unwrap_err().contains("đã discarded"));
+    write_template(&f.root, "coding", "lead", &["coder", "tester", "reviewer"], "code");
+    assert!(tool(&f, "reviewer", "report_review", review(true)).await.unwrap_err().contains("đã discarded"));
     let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM verdicts").fetch_one(f.engine.pool()).await.unwrap();
-    assert_eq!(n, 5, "chỉ các kết luận hợp lệ được lưu");
+    assert_eq!(n, 2, "chỉ các kết luận hợp lệ được lưu");
 }
 
 #[tokio::test]
@@ -229,12 +273,15 @@ async fn gate_names_every_missing_reason_and_clears_for_current_code() {
     for want in ["diff trống", "chưa có kết quả test cho bản code hiện tại", "chưa có review duyệt bản code hiện tại"] {
         assert!(g.missing.iter().any(|m| m == want), "thiếu '{want}' trong {:?}", g.missing);
     }
-    assert!(g.test.is_none() && g.review.is_none());
+    assert!(g.test_run.is_none() && g.review.is_none());
 
-    // Code đã commit (coder không tự báo test).
+    // Code đã commit; lượt sửa xong thì engine tự chạy test cho HEAD mới (project thử không có test nào: thoát 0).
     assert_eq!(run_in_ws(&f, "coder", "viec-1", "KHONG_BAO").await.status, "done");
     let g = f.engine.gate(&ws, None).await.unwrap();
     assert!(!g.missing.contains(&"diff trống".to_string()), "{:?}", g.missing);
+    let t = g.test_run.as_ref().expect("engine phải đã chạy test cho HEAD");
+    assert!(t.current && t.status == "passed" && t.new_failures.is_empty(), "{t:?}");
+    assert!(!g.missing.iter().any(|m| m.contains("test")), "{:?}", g.missing);
 
     // Thay đổi chưa commit.
     std::fs::write(wt.join("tam.txt"), "x").unwrap();
@@ -245,39 +292,64 @@ async fn gate_names_every_missing_reason_and_clears_for_current_code() {
     std::fs::write(wt.join("node_modules/p/i.js"), "x").unwrap();
     assert!(!reasons(&f.engine.gate(&ws, None).await.unwrap()).contains(&"còn thay đổi chưa commit".to_string()));
 
-    // Kết luận xấu cho đúng bản code hiện tại.
-    tool(&f, "tester", "report_test_result", json!({ "workspace": "viec-1", "passed": false, "command": "node --test", "summary": "1 hỏng" })).await.unwrap();
+    // Test hỏng và review xin sửa, cùng áp dụng cho đúng bản code hiện tại.
+    let head = git(&wt, &["rev-parse", "HEAD"]).await;
+    super::lifecycle::put_test_run(&f, &ws, &head, "failed", &["src/a.test.js::sum adds"], &["src/b.test.js::sum subs"]).await;
     tool(&f, "reviewer", "report_review", json!({ "workspace": "viec-1", "approved": false, "summary": "thiếu test" })).await.unwrap();
     let g = f.engine.gate(&ws, None).await.unwrap();
-    assert!(g.missing.contains(&"test gần nhất HỎNG".to_string()) && g.missing.contains(&"reviewer yêu cầu sửa".to_string()), "{:?}", g.missing);
-    assert!(g.test.as_ref().unwrap().current && !g.test.as_ref().unwrap().passed);
+    assert!(
+        g.missing.contains(&"test HỎNG: 1 test mới hỏng, 1 test đang qua ở nhánh gốc nay biến mất".to_string())
+            && g.missing.contains(&"reviewer yêu cầu sửa".to_string()),
+        "{:?}",
+        g.missing
+    );
+    let t = g.test_run.as_ref().unwrap();
+    assert!(t.current && t.status == "failed" && t.new_failures == ["src/a.test.js::sum adds"] && t.blocking());
+
+    // Lần chạy test lỗi (không chạy được) cũng chặn, với lý do riêng; đang chạy thì nói đang chạy.
+    super::lifecycle::put_test_run(&f, &ws, &head, "error", &[], &[]).await;
+    assert!(f.engine.gate(&ws, None).await.unwrap().missing.contains(&"không chạy được test (xem đầu ra test)".to_string()));
+    sqlx::query("UPDATE test_runs SET status = 'running', finished_at = NULL WHERE id = (SELECT id FROM test_runs ORDER BY rowid DESC LIMIT 1)")
+        .execute(f.engine.pool())
+        .await
+        .unwrap();
+    assert!(f.engine.gate(&ws, None).await.unwrap().missing.contains(&"test đang chạy".to_string()));
 
     // Kết luận tốt: cổng qua; thông tin kết luận đủ.
-    tool(&f, "tester", "report_test_result", json!({ "workspace": "viec-1", "passed": true, "command": "node --test", "summary": "5 qua" })).await.unwrap();
+    super::lifecycle::put_test_run(&f, &ws, &head, "passed", &[], &[]).await;
     tool(&f, "reviewer", "report_review", json!({ "workspace": "viec-1", "approved": true, "summary": "ổn" })).await.unwrap();
     let g = f.engine.gate(&ws, None).await.unwrap();
     assert!(g.ok && g.missing.is_empty(), "{:?}", g.missing);
-    let t = g.test.as_ref().unwrap();
-    assert_eq!((t.passed, t.agent.as_str(), t.command.as_deref(), t.summary.as_str(), t.current), (true, "tester", Some("node --test"), "5 qua", true));
+    let t = g.test_run.as_ref().unwrap();
+    assert_eq!((t.status.as_str(), t.current, t.commit_sha.as_str(), t.report_format.as_deref()), ("passed", true, head.as_str(), Some("node-test")));
     let r = g.review.as_ref().unwrap();
-    assert_eq!((r.passed, r.agent.as_str(), r.command.as_deref()), (true, "reviewer", None));
+    assert_eq!((r.passed, r.agent.as_str(), r.summary.as_str()), (true, "reviewer", "ổn"));
 
-    // Sửa code sau đó: kết luận cũ hết hiệu lực dù vẫn là "tốt".
+    // File chưa commit không đổi HEAD: kết quả vẫn áp dụng cho commit hiện tại, nhưng cổng chặn vì còn thay đổi chưa commit.
     assert_eq!(run_in_ws(&f, "scribe", "viec-1", "x").await.status, "done"); // làm rơi zz.txt chưa commit
     let g = f.engine.gate(&reload(&f, &ws.id).await, None).await.unwrap();
-    assert!(!g.ok && !g.test.as_ref().unwrap().current && !g.review.as_ref().unwrap().current);
-    assert!(g.missing.contains(&"còn thay đổi chưa commit".to_string()));
-    assert!(g.missing.contains(&"chưa có kết quả test cho bản code hiện tại".to_string()));
-    assert!(g.missing.contains(&"chưa có review duyệt bản code hiện tại".to_string()));
-    // Commit nó vào cũng không làm kết luận cũ sống lại.
+    assert!(!g.ok && g.test_run.as_ref().unwrap().current && g.review.as_ref().unwrap().current);
+    assert_eq!(g.missing, vec!["còn thay đổi chưa commit".to_string()]);
+    // Sửa code sau đó (commit mới): review cũ hết hiệu lực dù vẫn là "tốt"; engine đã chạy lại test cho HEAD mới.
     assert_eq!(run_in_ws(&f, "coder", "viec-1", "KHONG_BAO").await.status, "done");
     let g = f.engine.gate(&ws, None).await.unwrap();
-    assert!(!g.missing.contains(&"còn thay đổi chưa commit".to_string()) && !g.ok, "{:?}", g.missing);
-    tool(&f, "tester", "report_test_result", json!({ "workspace": "viec-1", "passed": true, "command": "node --test", "summary": "lại qua" })).await.unwrap();
+    assert!(!g.ok && g.test_run.as_ref().unwrap().current && !g.review.as_ref().unwrap().current);
+    assert!(!g.missing.contains(&"còn thay đổi chưa commit".to_string()), "{:?}", g.missing);
+    assert_eq!(g.missing, vec!["chưa có review duyệt bản code hiện tại".to_string()]);
     tool(&f, "reviewer", "report_review", json!({ "workspace": "viec-1", "approved": true, "summary": "lại ổn" })).await.unwrap();
     assert!(f.engine.gate(&ws, None).await.unwrap().ok);
 
+    // Test của HEAD cũ không tính cho HEAD mới.
+    commit_file(&wt, "c.txt", "mới\n").await;
+    let g = f.engine.gate(&ws, None).await.unwrap();
+    assert!(!g.test_run.as_ref().unwrap().current);
+    assert!(g.missing.contains(&"chưa có kết quả test cho bản code hiện tại".to_string()), "{:?}", g.missing);
+
     // Lượt đang chạy tính vào cổng, trừ lượt của chính người gọi.
+    f.engine.start_head_run(&ws.id).await.unwrap();
+    f.engine.settle_tests().await;
+    tool(&f, "reviewer", "report_review", json!({ "workspace": "viec-1", "approved": true, "summary": "ổn nữa" })).await.unwrap();
+    assert!(f.engine.gate(&ws, None).await.unwrap().ok);
     insert_running(&f.engine, "chay-1", &ws, false).await;
     let g = f.engine.gate(&ws, None).await.unwrap();
     assert_eq!(g.missing, vec!["còn lượt đang chạy".to_string()]);
@@ -299,16 +371,17 @@ async fn gate_names_every_missing_reason_and_clears_for_current_code() {
     assert_eq!((v["mode"].as_str(), v["cleanup_pending"].as_bool(), v["running"].as_bool(), v["can_resume"].as_bool()), (Some("worktree"), Some(false), Some(false), Some(false)));
     assert!(v["conflict_files"].is_null());
     assert_eq!(v["gate"]["ok"], true);
-    assert!(v["gate"]["test"]["current"].as_bool().unwrap() && v["gate"]["test_required"].as_bool().unwrap());
+    assert!(v["gate"]["test_run"]["current"].as_bool().unwrap() && v["gate"]["test_required"].as_bool().unwrap());
+    assert_eq!(v["gate"]["test_run"]["status"], "passed");
     assert_eq!(v["name"], "viec-1", "WorkspaceRow được trải phẳng vào view");
     let listed: Vec<Value> = serde_json::from_str(&tool(&f, "lead", "list_workspaces", json!({})).await.unwrap()).unwrap();
     assert_eq!(listed[0]["gate"]["ok"], true);
 
     // Project không có lệnh test: không đòi kết quả test.
     write_project(&f.root, "coding", "repo = \"repo\"\nteams = [\"coding\"]\n");
-    sqlx::query("DELETE FROM verdicts WHERE kind = 'test'").execute(f.engine.pool()).await.unwrap();
+    sqlx::query("DELETE FROM test_runs").execute(f.engine.pool()).await.unwrap();
     let g = f.engine.gate(&ws, None).await.unwrap();
-    assert!(g.ok && !g.test_required, "{:?}", g.missing);
+    assert!(g.ok && !g.test_required && g.test_run.is_none(), "{:?}", g.missing);
 }
 
 #[tokio::test]
@@ -318,19 +391,17 @@ async fn request_merge_is_refused_until_the_gate_passes() {
     let ws = new_ws(&f, "viec-1").await;
     let ask = || tool(&f, "lead", "request_merge", json!({ "workspace": "viec-1", "summary": "xong" }));
 
+    // Chưa có thay đổi nào: request_merge tự chạy test cho HEAD (đang là commit gốc) rồi nêu mọi thứ còn thiếu.
     let err = ask().await.unwrap_err();
-    assert!(err.contains("diff trống") && err.contains("chưa có kết quả test"), "{err}");
+    assert!(err.contains("diff trống") && err.contains("chưa có review duyệt bản code hiện tại") && !err.contains("kết quả test"), "{err}");
     assert_eq!(reload(&f, &ws.id).await.status, "open");
 
+    // Coder xong: engine tự chạy test, không agent nào phải báo; còn thiếu review.
     assert_eq!(run_in_ws(&f, "coder", "viec-1", "x").await.status, "done");
-    // Team có vai kiểm thử: lời gọi report_test_result của coder bị từ chối nên chưa có kết quả test nào.
-    let err = ask().await.unwrap_err();
-    assert!(err.contains("chưa có kết quả test cho bản code hiện tại"), "{err}");
-    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM verdicts").fetch_one(f.engine.pool()).await.unwrap();
-    assert_eq!(n, 0, "coder không tự ghi được kết quả test");
-    tool(&f, "tester", "report_test_result", json!({ "workspace": "viec-1", "passed": true, "command": "node --test", "summary": "qua hết" })).await.unwrap();
     let err = ask().await.unwrap_err();
     assert!(err.contains("chưa có review duyệt bản code hiện tại") && !err.contains("test"), "{err}");
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM verdicts").fetch_one(f.engine.pool()).await.unwrap();
+    assert_eq!(n, 0);
 
     tool(&f, "reviewer", "report_review", json!({ "workspace": "viec-1", "approved": true, "summary": "ổn" })).await.unwrap();
     assert!(ask().await.unwrap().contains("chờ người dùng duyệt"));
@@ -447,11 +518,11 @@ async fn merge_refusals_and_force() {
     let err = f.engine.merge_workspace(&open.id, false).await.unwrap_err().to_string();
     assert!(err.contains("chưa xin merge"), "{err}");
 
-    // Việc đã xin merge nhưng mã đổi sau đó: cổng chặn, ép thì qua.
+    // Việc đã xin merge nhưng còn file chưa commit: cổng chặn, ép thì qua.
     let ws = ready_ws(&f, "viec-1").await;
     std::fs::write(Path::new(&ws.path).join("tam.txt"), "chưa commit").unwrap();
     let err = f.engine.merge_workspace(&ws.id, false).await.unwrap_err().to_string();
-    assert!(err.contains("còn thay đổi chưa commit") && err.contains("chưa có kết quả test"), "{err}");
+    assert!(err.contains("còn thay đổi chưa commit") && !err.contains("chưa có kết quả test"), "{err}");
     assert_eq!(reload(&f, &ws.id).await.status, "ready");
 
     // Lượt đang chạy: không merge, kể cả ép.
@@ -580,9 +651,10 @@ async fn sync_up_to_date_then_clean_merge_starts_recheck() {
     let linked: Option<String> = sqlx::query_scalar("SELECT lead_workspace_id FROM runs WHERE id = ?").bind(&run_id).fetch_one(f.engine.pool()).await.unwrap();
     assert_eq!(linked.as_deref(), Some(ws.id.as_str()));
 
-    // Mã đã đổi nên kết luận cũ hết hiệu lực; cổng đòi kiểm lại.
+    // Mã đã đổi nên review cũ hết hiệu lực (cổng đòi review lại) và engine tự chạy lại test cho HEAD mới.
+    f.engine.settle_tests().await;
     let g = f.engine.gate(&after, None).await.unwrap();
-    assert!(!g.ok && !g.test.unwrap().current && !g.review.unwrap().current);
+    assert!(!g.ok && g.test_run.unwrap().current && !g.review.unwrap().current, "test chạy lại cho HEAD mới, review thì phải làm lại");
     assert_eq!(f.engine.sync_workspace(&ws.id).await.unwrap().state, "up_to_date");
 
     // Không cập nhật khi còn lượt chạy hoặc đã merge.
@@ -683,7 +755,7 @@ async fn planned_open_ws(f: &Fixture) -> (WorkspaceRow, String) {
     let first = chat(f, &conv.id, "thêm b.txt").await;
     assert_eq!(first["planError"], false, "{}", first["plan"]);
     let plan = f.engine.conversation(&conv.id).await.unwrap().unwrap().plans.remove(0);
-    let started = f.engine.approve_plan(&plan.id, "user", None).await.unwrap();
+    let started = f.engine.approve_plan(&plan.id, "user").await.unwrap();
     let out = f.engine.wait_for(&started.id, Duration::from_secs(60)).await.unwrap().unwrap();
     let r = parse(&out);
     assert!(r["ready"].as_str().unwrap().contains("chưa xin merge được"), "{}", r["ready"]);
@@ -731,24 +803,23 @@ async fn resume_needs_open_idle_workspace_with_approved_plan() {
     assert!(f.engine.resume_workspace(&bare.id).await.unwrap_err().to_string().contains("kế hoạch"));
 }
 
+/// Kế hoạch cũ có `mode: "direct"` vẫn đọc được và được duyệt như việc nhánh riêng: trường đó bị bỏ qua.
 #[tokio::test]
-async fn unknown_mode_is_rejected_and_the_plan_stays_proposed() {
-    let f = fixture("bad-mode").await;
+async fn legacy_plan_with_direct_mode_is_approved_as_a_worktree_task() {
+    let f = fixture("legacy-mode").await;
     full_team(&f, "").await;
     let conv = f.engine.create_conversation("coding", None).await.unwrap();
     chat(&f, &conv.id, "thêm b.txt").await;
     let plan = f.engine.conversation(&conv.id).await.unwrap().unwrap().plans.remove(0);
 
-    assert!(f.engine.approve_plan(&plan.id, "user", Some("zzz")).await.is_err());
-    assert_eq!(f.engine.plan(&plan.id).await.unwrap().unwrap().status, "proposed", "từ chối thì kế hoạch giữ nguyên");
-    assert!(f.engine.list_workspaces(Some("coding")).await.unwrap().is_empty(), "chưa tạo việc nào");
-
-    // Chọn worktree rõ ràng thì làm trong nhánh riêng dù kế hoạch gợi ý direct (xem tests/direct.rs cho chế độ sửa trực tiếp).
     sqlx::query("UPDATE plans SET body = json_set(body, '$.mode', 'direct') WHERE id = ?").bind(&plan.id).execute(f.engine.pool()).await.unwrap();
     assert_eq!(f.engine.plan(&plan.id).await.unwrap().unwrap().body.mode.as_deref(), Some("direct"));
-    let started = f.engine.approve_plan(&plan.id, "user", Some("worktree")).await.unwrap();
+    let started = f.engine.approve_plan(&plan.id, "user").await.unwrap();
     f.engine.wait_for(&started.id, Duration::from_secs(60)).await.unwrap().unwrap();
-    assert_eq!(f.engine.list_workspaces(Some("coding")).await.unwrap()[0].mode, "worktree");
+    let ws = &f.engine.list_workspaces(Some("coding")).await.unwrap()[0];
+    assert_eq!(ws.mode, "worktree");
+    assert_eq!(ws.branch, format!("studio/{}", ws.name));
+    assert!(!std::path::Path::new(&ws.path).starts_with(f.root.join("repo")), "worktree nằm ngoài repo của người dùng");
 }
 
 #[tokio::test]
@@ -809,7 +880,7 @@ async fn startup_marks_finished_workspaces_that_still_have_a_folder() {
 }
 
 #[test]
-fn plan_mode_values() {
+fn plan_mode_is_read_but_not_offered() {
     let mut body = json!({
         "title": "t", "goal": "g", "workspace": "ws", "steps": ["a"], "acceptance_criteria": ["b"], "risk_level": "low"
     });
@@ -819,12 +890,11 @@ fn plan_mode_values() {
         body["mode"] = ok.into();
         assert_eq!(parse(&body).mode.as_deref(), Some(ok));
     }
-    // `propose_plan` công bố trường mode cho agent.
+    // `propose_plan` không còn công bố trường mode cho agent (chỉ còn một cách làm: nhánh riêng).
     let defs = tools::definitions(&["propose_plan".to_string()]);
-    assert_eq!(defs[0]["inputSchema"]["properties"]["mode"]["enum"], json!(["worktree", "direct"]));
-    // Công cụ báo kết luận nằm trong danh sách gán được cho vai.
+    assert!(defs[0]["inputSchema"]["properties"].get("mode").is_none());
     let assignable = tools::assignable_tool_names();
-    assert!(assignable.contains(&"report_test_result".to_string()) && assignable.contains(&"report_review".to_string()));
+    assert!(!assignable.contains(&"report_test_result".to_string()) && assignable.contains(&"report_review".to_string()));
 }
 
 /// Nút Dừng: dừng mọi lượt đang chạy của việc (lead và lượt con) nhưng việc, worktree và thay đổi giữ nguyên.
@@ -1053,27 +1123,16 @@ async fn abort_sync_after_the_agent_concluded_the_merge_checks_the_markers() {
     assert_eq!(row.base_commit, git(&repo, &["rev-parse", "main"]).await);
 }
 
-/// Merge giữ khoá `direct_lock` từ đầu: chờ khoá (Commit của việc trực tiếp đang chạy hook chậm) rồi kiểm lại mọi điều kiện, nên một lượt
-/// chạy bắt đầu trong việc worktree lúc Merge đang chờ làm Merge thất bại; worktree còn nguyên.
+/// Merge giữ khoá của project từ đầu: chờ khoá (một thao tác khác của cùng project đang giữ, ví dụ merge chạy hook chậm) rồi kiểm lại mọi
+/// điều kiện, nên một lượt chạy bắt đầu trong việc lúc Merge đang chờ làm Merge thất bại; worktree còn nguyên.
 #[tokio::test]
 async fn merge_waits_for_the_lock_and_rechecks_running_runs() {
     let f = fixture("merge-race").await;
-    let repo = full_team(&f, "").await;
+    full_team(&f, "").await;
     let wt = new_ws(&f, "viec-wt").await;
-    let direct = {
-        let project = f.engine.project("coding").unwrap().unwrap();
-        let template = f.engine.team_template("coding").unwrap().unwrap();
-        f.engine.create_direct_workspace(&project, &template, "truc-tiep", None).await.unwrap()
-    };
-    assert_eq!(run_in_ws(&f, "coder", "truc-tiep", "WS=truc-tiep KHONG_BAO SUA_A").await.status, "done");
-    std::fs::write(repo.join(".git/hooks/pre-commit"), "#!/bin/sh\necho 1 > hook-bat-dau.marker\nsleep 2\nexit 0\n").unwrap();
+    let guard = f.engine.project_lock("coding").await;
 
-    let engine = f.engine.clone();
-    let id = direct.id.clone();
-    let commit = tokio::spawn(async move { engine.commit_direct(&id, true).await.map(|w| w.status) });
-    wait_until(|| repo.join("hook-bat-dau.marker").exists(), "commit đang chạy hook").await;
-
-    // Lượt chạy chậm bắt đầu trong việc worktree (xếp hàng chờ khoá), rồi Merge bấm sau đó (cũng chờ khoá, đứng sau).
+    // Lượt chạy chậm bắt đầu trong việc (xếp hàng chờ khoá), rồi Merge bấm sau đó (cũng chờ khoá, đứng sau).
     let engine = f.engine.clone();
     let start = tokio::spawn(async move {
         engine
@@ -1082,11 +1141,14 @@ async fn merge_waits_for_the_lock_and_rechecks_running_runs() {
             .map(|r| r.id)
     });
     tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(!start.is_finished(), "lượt chạy phải đang chờ khoá");
     let engine = f.engine.clone();
     let wt_id = wt.id.clone();
     let merge = tokio::spawn(async move { engine.merge_workspace(&wt_id, true).await.map(|w| w.status) });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!merge.is_finished(), "merge phải đang chờ khoá");
+    drop(guard);
 
-    assert_eq!(commit.await.unwrap().unwrap(), "merged");
     let run_id = start.await.unwrap().expect("lượt chạy bắt đầu được (việc vẫn mở)");
     let err = merge.await.unwrap().unwrap_err().to_string();
     assert!(err.contains("đang chạy"), "{err}");
@@ -1094,4 +1156,22 @@ async fn merge_waits_for_the_lock_and_rechecks_running_runs() {
     assert_eq!(reload(&f, &wt.id).await.status, "open");
     let _ = run_id;
     f.engine.stop_workspace(&wt.id).await.unwrap();
+}
+
+/// Khoá theo project: project B không phải chờ khi project A đang giữ khoá; cùng project thì tuần tự.
+#[tokio::test]
+async fn project_locks_isolate_projects_but_serialize_one_project() {
+    let f = fixture("project-lock").await;
+    let guard_a = f.engine.project_lock("a").await;
+    // Cùng project: phải chờ.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), f.engine.project_lock("a")).await.is_err(),
+        "cùng project phải chờ khoá"
+    );
+    // Project khác: có khoá ngay.
+    let guard_b = tokio::time::timeout(Duration::from_secs(2), f.engine.project_lock("b")).await.expect("project B không được chờ project A");
+    drop(guard_b);
+    // Nhả khoá A thì lần chờ sau lấy được ngay.
+    drop(guard_a);
+    tokio::time::timeout(Duration::from_secs(2), f.engine.project_lock("a")).await.expect("khoá A đã được nhả");
 }

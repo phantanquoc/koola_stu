@@ -26,6 +26,8 @@ struct Raw {
     grade_timeout_secs: Option<u64>,
     #[serde(default)]
     forbid: Vec<String>,
+    #[serde(default)]
+    out_of_scope: Vec<String>,
     solution: Option<String>,
     solution_patch: Option<String>,
     difficulty: Option<String>,
@@ -51,6 +53,8 @@ pub struct Task {
     pub grade_command: String,
     pub grade_timeout_secs: u64,
     pub forbid: Vec<String>,
+    /// Glob (cùng cú pháp `forbid`) cho file ngoài phạm vi: chỉ ghi nhận vào kết quả/báo cáo, KHÔNG đổi `outcome`.
+    pub out_of_scope: Vec<String>,
     pub solution: Option<String>,
     pub solution_patch: Option<String>,
     pub difficulty: Option<String>,
@@ -110,6 +114,7 @@ impl Task {
             grade_command: required(raw.grade_command, "grade_command")?,
             grade_timeout_secs: raw.grade_timeout_secs.unwrap_or(DEFAULT_GRADE_TIMEOUT_SECS),
             forbid: raw.forbid,
+            out_of_scope: raw.out_of_scope,
             solution: raw.solution.filter(|s| !s.trim().is_empty()),
             solution_patch: raw.solution_patch.filter(|s| !s.trim().is_empty()),
             difficulty: raw.difficulty,
@@ -210,6 +215,7 @@ prompt = "làm đi"
 test_command = "npm test"
 grade_command = "node --test x.js"
 forbid = ["package.json"]
+out_of_scope = ["frontend/**"]
 solution_patch = "solution.patch"
 difficulty = "easy"
 tags = ["smoke"]
@@ -226,6 +232,11 @@ tags = ["smoke"]
         assert_eq!(t.base_branch, "main");
         assert_eq!(t.grade_timeout_secs, 600);
         assert!(t.setup_command.is_none());
+        assert_eq!(t.forbid, vec!["package.json".to_string()]);
+        assert_eq!(t.out_of_scope, vec!["frontend/**".to_string()]);
+        let bare = GOOD.replace("out_of_scope = [\"frontend/**\"]
+", "");
+        assert!(parse(&bare).unwrap().out_of_scope.is_empty(), "mặc định rỗng");
         assert!(t.matches("smoke") && t.matches("todo-reopen") && !t.matches("hard"));
     }
 

@@ -1,12 +1,10 @@
-//! Git cho vòng đời một việc: commit điểm kiểm sau lượt chạy, dấu vân tay mã, kiểm merge trước,
+//! Git cho vòng đời một việc: commit điểm kiểm sau lượt chạy, kiểm "đã commit hết chưa", kiểm merge trước,
 //! cập nhật việc từ nhánh gốc.
 //!
 //! Mọi hàm ở đây chỉ gọi `git` CLI trong worktree (hoặc repo chính khi chỉ đọc). Không hàm nào push.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
@@ -38,13 +36,15 @@ impl GitOut {
     }
 }
 
-/// Chạy git, giữ nguyên đầu ra và mã thoát. `index` đặt `GIT_INDEX_FILE` (index tạm không đụng index thật).
-pub(crate) async fn git_raw(dir: &Path, args: &[&str], index: Option<&Path>, stdin: Option<Vec<u8>>) -> Result<GitOut> {
+/// Chạy git, giữ nguyên đầu ra và mã thoát.
+pub(crate) async fn git_raw(dir: &Path, args: &[&str], stdin: Option<Vec<u8>>) -> Result<GitOut> {
+    git_raw_env(dir, args, stdin, &[]).await
+}
+
+/// Như `git_raw`, thêm biến môi trường cho riêng lệnh này.
+async fn git_raw_env(dir: &Path, args: &[&str], stdin: Option<Vec<u8>>, env: &[(&str, &str)]) -> Result<GitOut> {
     let mut cmd = Command::new("git");
-    hide_console(&mut cmd).arg("-C").arg(dir).args(args).env("GIT_TERMINAL_PROMPT", "0");
-    if let Some(index) = index {
-        cmd.env("GIT_INDEX_FILE", index);
-    }
+    hide_console(&mut cmd).arg("-C").arg(dir).args(args).env("GIT_TERMINAL_PROMPT", "0").envs(env.iter().copied());
     cmd.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().context("không chạy được git")?;
     if let (Some(data), Some(mut pipe)) = (stdin, child.stdin.take()) {
@@ -60,8 +60,18 @@ pub(crate) async fn git_raw(dir: &Path, args: &[&str], index: Option<&Path>, std
 }
 
 /// Như `git_raw` nhưng thoát khác 0 là lỗi; đầu ra không bị cắt khoảng trắng (cần cho `-z`).
-pub(crate) async fn git_ok(dir: &Path, args: &[&str], index: Option<&Path>, stdin: Option<Vec<u8>>) -> Result<String> {
-    let out = git_raw(dir, args, index, stdin).await?;
+pub(crate) async fn git_ok(dir: &Path, args: &[&str], stdin: Option<Vec<u8>>) -> Result<String> {
+    let out = git_raw(dir, args, stdin).await?;
+    if !out.ok() {
+        bail!("git {} thất bại: {}", args.join(" "), out.stderr.trim());
+    }
+    Ok(out.stdout)
+}
+
+/// Lệnh git CHỈ ĐỌC (`status`, `diff`...) mà engine chạy trong worktree đang có việc khác đụng tới (lần chạy test, khôi phục sau test):
+/// `GIT_OPTIONAL_LOCKS=0` để git không lấy `.git/index.lock` chỉ để làm mới index, khỏi va với `checkout`/`add` đang chạy cùng lúc.
+async fn git_ro(dir: &Path, args: &[&str]) -> Result<String> {
+    let out = git_raw_env(dir, args, None, &[("GIT_OPTIONAL_LOCKS", "0")]).await?;
     if !out.ok() {
         bail!("git {} thất bại: {}", args.join(" "), out.stderr.trim());
     }
@@ -84,12 +94,12 @@ pub(crate) fn nul_bytes(paths: &[String]) -> Vec<u8> {
 
 /// Đang giữa một lần merge chưa kết thúc (có `MERGE_HEAD`), ví dụ sau khi cập nhật từ nhánh gốc bị xung đột.
 pub async fn merge_in_progress(worktree: &Path) -> Result<bool> {
-    Ok(git_raw(worktree, &["rev-parse", "-q", "--verify", "MERGE_HEAD"], None, None).await?.ok())
+    Ok(git_raw(worktree, &["rev-parse", "-q", "--verify", "MERGE_HEAD"], None).await?.ok())
 }
 
 /// Các đường dẫn đang xung đột (index còn mục chưa gộp).
 pub async fn unmerged_files(worktree: &Path) -> Result<Vec<String>> {
-    let mut files = nul_list(&git_ok(worktree, &["diff", "--name-only", "--diff-filter=U", "-z"], None, None).await?);
+    let mut files = nul_list(&git_ro(worktree, &["diff", "--name-only", "--diff-filter=U", "-z"]).await?);
     files.sort();
     files.dedup();
     Ok(files)
@@ -119,23 +129,18 @@ fn too_big(worktree: &Path, rel: &str) -> bool {
     std::fs::metadata(worktree.join(rel)).is_ok_and(|m| m.len() > MAX_NEW_FILE_BYTES)
 }
 
-/// Đưa mọi thay đổi vào index (`index` = None là index thật), trừ `keep_out` và file MỚI là rác
-/// (thư mục build, file quá lớn). File đã được theo dõi không bao giờ bị bỏ qua. Trả về các đường dẫn đã bỏ.
+/// Đưa mọi thay đổi vào index, trừ `keep_out` và file MỚI là rác (thư mục build, file quá lớn).
+/// File đã được theo dõi không bao giờ bị bỏ qua. Trả về các đường dẫn đã bỏ.
 ///
-/// `exact_out`: file riêng lẻ cũng bị bỏ khỏi index (chế độ sửa trực tiếp: file chưa theo dõi có sẵn của người dùng).
-/// Danh sách có thể rất dài nên truyền qua stdin chứ không qua dòng lệnh.
-async fn stage_filtered(worktree: &Path, keep_out: &[String], exact_out: &[String], index: Option<&Path>) -> Result<Vec<String>> {
-    git_ok(worktree, &["add", "-A"], index, None).await?;
+/// Danh sách bỏ qua có thể rất dài nên truyền qua stdin chứ không qua dòng lệnh.
+async fn stage_filtered(worktree: &Path, keep_out: &[String]) -> Result<Vec<String>> {
+    git_ok(worktree, &["add", "-A"], None).await?;
     if !keep_out.is_empty() {
         let mut args = vec!["reset", "-q", "--"];
         args.extend(keep_out.iter().map(String::as_str));
-        git_ok(worktree, &args, index, None).await?;
+        git_ok(worktree, &args, None).await?;
     }
-    if !exact_out.is_empty() {
-        let args = ["--literal-pathspecs", "reset", "-q", "--pathspec-from-file=-", "--pathspec-file-nul"];
-        git_ok(worktree, &args, index, Some(nul_bytes(exact_out))).await?;
-    }
-    let added = nul_list(&git_ok(worktree, &["diff", "--cached", "--name-only", "--no-renames", "--diff-filter=A", "-z"], index, None).await?);
+    let added = nul_list(&git_ok(worktree, &["diff", "--cached", "--name-only", "--no-renames", "--diff-filter=A", "-z"], None).await?);
     let merging = merge_in_progress(worktree).await?;
     let mut skipped = Vec::new();
     for path in added {
@@ -143,13 +148,13 @@ async fn stage_filtered(worktree: &Path, keep_out: &[String], exact_out: &[Strin
             continue;
         }
         // Đang gộp nhánh gốc: file mới do nhánh gốc mang tới là file đã theo dõi của nhánh kia.
-        if merging && git_raw(worktree, &["cat-file", "-e", &format!("MERGE_HEAD:{path}")], None, None).await?.ok() {
+        if merging && git_raw(worktree, &["cat-file", "-e", &format!("MERGE_HEAD:{path}")], None).await?.ok() {
             continue;
         }
         skipped.push(path);
     }
     if !skipped.is_empty() {
-        git_ok(worktree, &["--literal-pathspecs", "reset", "-q", "--pathspec-from-file=-", "--pathspec-file-nul"], index, Some(nul_bytes(&skipped))).await?;
+        git_ok(worktree, &["--literal-pathspecs", "reset", "-q", "--pathspec-from-file=-", "--pathspec-file-nul"], Some(nul_bytes(&skipped))).await?;
     }
     Ok(skipped)
 }
@@ -197,8 +202,8 @@ pub async fn commit_checkpoint_concluding(
             bail!("còn dấu xung đột trong: {}", marked.join(", "));
         }
     }
-    let skipped = stage_filtered(worktree, keep_out, &[], None).await?;
-    if !merging && git_ok(worktree, &["diff", "--cached", "--name-only"], None, None).await?.trim().is_empty() {
+    let skipped = stage_filtered(worktree, keep_out).await?;
+    if !merging && git_ok(worktree, &["diff", "--cached", "--name-only"], None).await?.trim().is_empty() {
         return Ok(CommitOutcome { sha: None, skipped });
     }
     let [c1, n, c2, e] = fallback_identity_args();
@@ -207,105 +212,116 @@ pub async fn commit_checkpoint_concluding(
         Some((subject, body)) => args.extend([subject, "-m", body]),
         None => args.push(message),
     }
-    git_ok(worktree, &args, None, None).await?;
+    git_ok(worktree, &args, None).await?;
     Ok(CommitOutcome { sha: Some(git(worktree, &["rev-parse", "--short", "HEAD"]).await?), skipped })
 }
 
-static TEMP_INDEX_SEQ: AtomicU64 = AtomicU64::new(0);
+/// Mã commit đầy đủ của `HEAD` trong worktree.
+pub async fn head_sha(worktree: &Path) -> Result<String> {
+    git(worktree, &["rev-parse", "HEAD"]).await
+}
 
-/// Index tạm bị bỏ lại (app bị tắt giữa chừng, hoặc phần mềm khác giữ file lúc xoá) quá lâu thì dọn.
-const STALE_TEMP_INDEX: Duration = Duration::from_secs(600);
+/// `path` thuộc `keep_out`: trùng tên, hoặc nằm dưới một thư mục có trong danh sách (cùng luật với `git reset -- <keep_out>`).
+fn in_keep_out(path: &str, keep_out: &[String]) -> bool {
+    keep_out.iter().any(|k| {
+        let k = k.trim_start_matches("./").trim_end_matches('/');
+        !k.is_empty() && (path == k || path.strip_prefix(k).is_some_and(|rest| rest.starts_with('/')))
+    })
+}
 
-fn sweep_stale_temp_indexes(git_dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(git_dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if !entry.file_name().to_string_lossy().starts_with("studio-fp-") {
+/// Các file trong worktree còn thay đổi chưa commit: file đã theo dõi bị sửa/xoá/đổi tên (kể cả đã stage) và file mới chưa
+/// bị ignore. Bỏ `keep_out` (file chỉ để trên máy) và những file mới mà commit điểm kiểm cũng bỏ qua (rác như
+/// `node_modules`, file quá lớn). Chỉ đọc: không đụng index hay file nào.
+pub async fn uncommitted_files(worktree: &Path, keep_out: &[String]) -> Result<Vec<String>> {
+    let raw = git_ro(worktree, &["status", "--porcelain=v1", "-z", "--untracked-files=all"]).await?;
+    let mut parts = raw.split('\0').filter(|p| !p.is_empty());
+    let mut files = Vec::new();
+    while let Some(entry) = parts.next() {
+        if entry.len() < 4 {
             continue;
         }
-        let stale = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > STALE_TEMP_INDEX);
-        if stale {
-            let _ = std::fs::remove_file(entry.path());
+        let (status, path) = entry.split_at(3);
+        let (x, y) = (status.as_bytes()[0], status.as_bytes()[1]);
+        if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
+            parts.next(); // đường dẫn cũ của file đổi tên
+        }
+        if in_keep_out(path, keep_out) {
+            continue;
+        }
+        if status.starts_with("??") && (is_junk_path(path) || too_big(worktree, path)) {
+            continue;
+        }
+        files.push(path.to_string());
+    }
+    files.sort();
+    files.dedup();
+    Ok(files)
+}
+
+/// Mọi đường dẫn đang có thay đổi chưa commit trong worktree (đã theo dõi bị sửa/xoá/đổi tên, đã stage, và file mới chưa bị
+/// ignore), KHÔNG lọc gì: dùng làm ảnh chụp trước khi chạy lệnh có thể làm rơi file (xem `restore_after_test`).
+pub async fn dirty_paths(worktree: &Path) -> Result<Vec<String>> {
+    Ok(status_entries(worktree).await?.into_iter().map(|(_, path)| path).collect())
+}
+
+/// `(là file mới chưa theo dõi, đường dẫn)` của từng mục trong `git status`.
+async fn status_entries(worktree: &Path) -> Result<Vec<(bool, String)>> {
+    let raw = git_ro(worktree, &["status", "--porcelain=v1", "-z", "--untracked-files=all"]).await?;
+    let mut parts = raw.split('\0').filter(|p| !p.is_empty());
+    let mut out = Vec::new();
+    while let Some(entry) = parts.next() {
+        if entry.len() < 4 {
+            continue;
+        }
+        let (status, path) = entry.split_at(3);
+        let (x, y) = (status.as_bytes()[0], status.as_bytes()[1]);
+        if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
+            parts.next(); // đường dẫn cũ của file đổi tên
+        }
+        out.push((status.starts_with("??"), path.to_string()));
+    }
+    Ok(out)
+}
+
+/// Dọn những gì một lệnh chạy trong worktree (như lệnh test) để lại, so với ảnh chụp `before` (xem `dirty_paths`) lấy trước khi chạy:
+/// file đã theo dõi mà lệnh sửa hoặc xoá được khôi phục về HEAD, file mới chưa bị ignore mà lệnh tạo ra bị xoá. Bỏ qua `keep_out`
+/// (file chỉ để trên máy như `.env`), mọi đường dẫn đã có trong `before`, và file bị ignore (`node_modules`...: không bao giờ dùng `-x`).
+/// Lỗi từng file không dừng việc dọn; trả về các đường dẫn không dọn được.
+pub async fn restore_after_run(worktree: &Path, before: &[String], keep_out: &[String]) -> Result<Vec<String>> {
+    let (mut tracked, mut untracked) = (Vec::new(), Vec::new());
+    for (is_new, path) in status_entries(worktree).await? {
+        if before.contains(&path) || in_keep_out(&path, keep_out) {
+            continue;
+        }
+        if is_new { untracked.push(path) } else { tracked.push(path) }
+    }
+    let mut failed = Vec::new();
+    if !tracked.is_empty()
+        && git_ok(worktree, &["--literal-pathspecs", "checkout", "HEAD", "--pathspec-from-file=-", "--pathspec-file-nul"], Some(nul_bytes(&tracked))).await.is_err()
+    {
+        failed.extend(tracked);
+    }
+    for path in untracked {
+        let full = worktree.join(&path);
+        if std::fs::remove_file(&full).is_err() && full.exists() {
+            failed.push(path);
+            continue;
+        }
+        // Thư mục tạo ra chỉ để chứa file đó mà giờ rỗng thì bỏ nốt (git không theo dõi thư mục rỗng).
+        let mut dir = full.parent();
+        while let Some(d) = dir {
+            if d == worktree || std::fs::remove_dir(d).is_err() {
+                break;
+            }
+            dir = d.parent();
         }
     }
-}
-
-/// Xoá file tạm; thử lại vài lần vì trình diệt virus hay chỉ mục tìm kiếm có thể giữ file ngắn hạn trên Windows.
-/// Vẫn không xoá được thì để lại: lần tính sau `sweep_stale_temp_indexes` sẽ dọn.
-async fn remove_temp_index(path: &Path) {
-    for _ in 0..5 {
-        match std::fs::remove_file(path) {
-            Ok(()) => return,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
-            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
-        }
-    }
-}
-
-/// Index tạm (`GIT_INDEX_FILE`) dựng từ index thật: dựng cây hoặc diff thử mà không đụng index thật.
-/// Phải gọi `dispose` khi xong (file nằm trong thư mục git; sót lại thì lần sau `create` dọn).
-pub(crate) struct TempIndex {
-    path: PathBuf,
-}
-
-impl TempIndex {
-    pub(crate) async fn create(worktree: &Path) -> Result<Self> {
-        let git_dir = PathBuf::from(git(worktree, &["rev-parse", "--absolute-git-dir"]).await?);
-        sweep_stale_temp_indexes(&git_dir);
-        let tmp = git_dir.join(format!("studio-fp-{}-{}.idx", std::process::id(), TEMP_INDEX_SEQ.fetch_add(1, Ordering::Relaxed)));
-        // Chép nội dung index thật để giữ thông tin stat (nhanh; ghi mới nên mtime là bây giờ); không đọc được thì dựng từ HEAD.
-        let copied = match tokio::fs::read(git_dir.join("index")).await {
-            Ok(bytes) => tokio::fs::write(&tmp, bytes).await.is_ok(),
-            Err(_) => false,
-        };
-        let this = Self { path: tmp };
-        if !copied
-            && let Err(e) = git_ok(worktree, &["read-tree", "HEAD"], Some(&this.path), None).await
-        {
-            this.dispose().await;
-            return Err(e);
-        }
-        Ok(this)
-    }
-
-    pub(crate) fn path(&self) -> &Path {
-        &self.path
-    }
-
-    pub(crate) async fn dispose(self) {
-        remove_temp_index(&self.path).await;
-        remove_temp_index(&self.path.with_extension("idx.lock")).await;
-    }
-}
-
-/// Dấu vân tay của mã trong worktree: mã băm cây (tree) của nội dung hiện có (file đã theo dõi và file
-/// mới chưa bị ignore, trừ `keep_out` và rác như `commit_checkpoint` bỏ qua). Tính bằng index tạm
-/// (`GIT_INDEX_FILE`) nên index thật không bị đụng; worktree sạch thì bằng `HEAD^{tree}`.
-pub async fn fingerprint(worktree: &Path, keep_out: &[String]) -> Result<String> {
-    fingerprint_excluding(worktree, keep_out, &[]).await
-}
-
-/// Như `fingerprint`, và bỏ thêm các file riêng lẻ `exclude` (chế độ sửa trực tiếp: file chưa theo dõi có sẵn của người dùng).
-pub async fn fingerprint_excluding(worktree: &Path, keep_out: &[String], exclude: &[String]) -> Result<String> {
-    let tmp = TempIndex::create(worktree).await?;
-    let result = async {
-        stage_filtered(worktree, keep_out, exclude, Some(tmp.path())).await?;
-        Ok(git_ok(worktree, &["write-tree"], Some(tmp.path()), None).await?.trim().to_string())
-    }
-    .await;
-    tmp.dispose().await;
-    result
-}
-
-/// `HEAD^{tree}`: dấu vân tay của bản đã commit.
-pub async fn head_tree(worktree: &Path) -> Result<String> {
-    git(worktree, &["rev-parse", "HEAD^{tree}"]).await
+    Ok(failed)
 }
 
 /// Các file khác nhau giữa `base_commit` và `HEAD` (phần đã commit của việc).
 pub async fn committed_changes(worktree: &Path, base_commit: &str) -> Result<Vec<String>> {
-    Ok(nul_list(&git_ok(worktree, &["diff", "--name-only", "-z", base_commit, "HEAD"], None, None).await?))
+    Ok(nul_list(&git_ro(worktree, &["diff", "--name-only", "-z", base_commit, "HEAD"]).await?))
 }
 
 /// Commit gốc chung của `HEAD` và `branch`.
@@ -321,7 +337,7 @@ pub async fn is_ancestor(dir: &Path, ancestor: &str, descendant: &str) -> Result
     if ancestor.starts_with('-') || descendant.starts_with('-') {
         bail!("tên nhánh không hợp lệ");
     }
-    let out = git_raw(dir, &["merge-base", "--is-ancestor", ancestor, descendant], None, None).await?;
+    let out = git_raw(dir, &["merge-base", "--is-ancestor", ancestor, descendant], None).await?;
     match out.code {
         Some(0) => Ok(true),
         Some(1) => Ok(false),
@@ -361,7 +377,7 @@ pub async fn check_merge(repo: &Path, base_branch: &str, branch: &str) -> MergeC
         return MergeCheck::unknown("tên nhánh không hợp lệ");
     }
     let args = ["merge-tree", "--write-tree", "--name-only", "--no-messages", base_branch, branch];
-    match git_raw(repo, &args, None, None).await {
+    match git_raw(repo, &args, None).await {
         Err(e) => MergeCheck::unknown(format!("{e:#}")),
         Ok(out) => match out.code {
             Some(0) => MergeCheck { state: MergeState::Clean, files: Vec::new(), error: None },
@@ -402,7 +418,7 @@ pub async fn sync_from_base(worktree: &Path, base_branch: &str) -> Result<SyncOu
         return Ok(SyncOutcome::UpToDate);
     }
     let [c1, n, c2, e] = fallback_identity_args();
-    let out = git_raw(worktree, &[&c1, &n, &c2, &e, "merge", "--no-edit", "--no-verify", base_branch], None, None).await?;
+    let out = git_raw(worktree, &[&c1, &n, &c2, &e, "merge", "--no-edit", "--no-verify", base_branch], None).await?;
     if out.ok() {
         return Ok(SyncOutcome::Merged);
     }
@@ -420,6 +436,7 @@ pub async fn abort_merge(worktree: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     use crate::TeamRepo;
 
     async fn user_repo(dir: &Path) -> TeamRepo {
@@ -501,31 +518,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fingerprint_is_content_based_and_leaves_index_alone() {
-        let base = tmp("fp");
+    async fn uncommitted_files_ignores_keep_out_junk_and_leaves_index_alone() {
+        let base = tmp("unc");
         let repo = user_repo(&base.join("repo")).await;
         let wt = &repo.root;
-        let keep = vec![".env".to_string()];
-        let clean = fingerprint(wt, &keep).await.unwrap();
-        assert_eq!(clean, head_tree(wt).await.unwrap(), "worktree sạch: bằng cây của HEAD");
+        let keep = vec![".env".to_string(), "certs".to_string()];
+        assert!(uncommitted_files(wt, &keep).await.unwrap().is_empty(), "worktree sạch");
 
-        std::fs::write(wt.join("b.txt"), "hai\n").unwrap();
-        let dirty = fingerprint(wt, &keep).await.unwrap();
-        assert_ne!(dirty, clean);
-        // Rác và file chỉ để trên máy không đổi dấu vân tay.
+        // File chỉ để trên máy, rác mới và file quá lớn không tính.
         std::fs::write(wt.join(".env"), "SECRET=1\n").unwrap();
+        std::fs::create_dir_all(wt.join("certs/dev")).unwrap();
+        std::fs::write(wt.join("certs/dev/key.pem"), "khoá\n").unwrap();
         std::fs::create_dir_all(wt.join("node_modules")).unwrap();
         std::fs::write(wt.join("node_modules/x.js"), "x").unwrap();
-        assert_eq!(fingerprint(wt, &keep).await.unwrap(), dirty);
-        // Index thật không bị đụng, không để lại file tạm.
-        assert_eq!(git(wt, &["diff", "--cached", "--name-only"]).await.unwrap(), "");
+        std::fs::write(wt.join("lon.bin"), vec![0u8; (MAX_NEW_FILE_BYTES + 1) as usize]).unwrap();
+        assert!(uncommitted_files(wt, &keep).await.unwrap().is_empty());
+
+        // File đã theo dõi bị sửa, file mới, và file đã stage đều tính.
+        std::fs::write(wt.join("a.txt"), "sửa\n").unwrap();
+        std::fs::write(wt.join("b.txt"), "mới\n").unwrap();
+        std::fs::write(wt.join("c.txt"), "đã stage\n").unwrap();
+        git(wt, &["add", "c.txt"]).await.unwrap();
+        assert_eq!(uncommitted_files(wt, &keep).await.unwrap(), vec!["a.txt", "b.txt", "c.txt"]);
+        // Hàm chỉ đọc: index vẫn chỉ có c.txt, không có file tạm.
+        assert_eq!(git(wt, &["diff", "--cached", "--name-only"]).await.unwrap(), "c.txt");
         let leftovers: Vec<_> = std::fs::read_dir(wt.join(".git")).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains("studio-fp")).collect();
         assert!(leftovers.is_empty());
 
-        // Commit không đổi dấu vân tay: nó mô tả nội dung, không phải lịch sử.
-        commit_checkpoint(wt, "b", &keep).await.unwrap();
-        assert_eq!(fingerprint(wt, &keep).await.unwrap(), dirty);
-        assert_eq!(head_tree(wt).await.unwrap(), dirty);
+        commit_checkpoint(wt, "điểm kiểm", &keep).await.unwrap();
+        assert!(uncommitted_files(wt, &keep).await.unwrap().is_empty(), "commit điểm kiểm xong là sạch");
+        assert_eq!(head_sha(wt).await.unwrap().len(), 40);
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -608,7 +630,8 @@ mod tests {
         assert!(unknown.error.is_some());
         assert_eq!(check_merge(&repo.root, "-x", "main").await.state, MergeState::Unknown);
 
-        repo.merge_task(&task.branch, "main", "merge").await.unwrap();
+        // Merge `--no-ff` kiểu cũ: nhánh việc thành tổ tiên của nhánh gốc (việc merge trước khi có squash vẫn nhận ra được).
+        git(&repo.root, &["-c", "user.name=T", "-c", "user.email=t@example.com", "merge", "--no-ff", "-m", "merge", &task.branch]).await.unwrap();
         assert!(is_ancestor(&repo.root, &task.branch, "main").await.unwrap());
         assert_eq!(MergeCheck::not_applicable().state, MergeState::NotApplicable);
         let _ = std::fs::remove_dir_all(&base);

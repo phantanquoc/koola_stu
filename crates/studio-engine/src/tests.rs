@@ -14,7 +14,7 @@ use super::*;
 const FAKE_RUNNER: &str = r##"
 // Giao thức mới: dòng đầu của stdin là RunRequest, stdin GIỮ MỞ; các dòng sau là lệnh điều khiển (`cancel`).
 // Bắt tay: báo sẵn sàng ngay khi chạy (HELLO_MODE=none: không chào như runner cũ; =wrong: sai phiên bản giao thức).
-if (process.env.HELLO_MODE !== "none") process.stdout.write(JSON.stringify({ type: "ready", protocol: process.env.HELLO_MODE === "wrong" ? 1 : 3 }) + "\n");
+if (process.env.HELLO_MODE !== "none") process.stdout.write(JSON.stringify({ type: "ready", protocol: process.env.HELLO_MODE === "wrong" ? 1 : 4 }) + "\n");
 let buf = "", started = false, onCancel = null;
 process.stdin.on("data", d => {
   buf += d;
@@ -86,8 +86,7 @@ async function main(r) {
       fs.mkdirSync(path.join(r.cwd, "node_modules/p"), { recursive: true });
       fs.writeFileSync(path.join(r.cwd, "node_modules/p/i.js"), "x");
     }
-    // Coder tự chạy test rồi báo kết quả có cấu trúc (team thử không có vai kiểm thử riêng).
-    // Việc sửa trực tiếp: cwd là repo của người dùng nên tên việc đi kèm trong lời giao (WS=<tên>).
+    // Ghi/xoá file theo cờ trong lời giao (SUA_A, XOA_A).
     if (r.prompt.includes("SUA_A")) fs.writeFileSync(path.join(r.cwd, "a.txt"), "đã sửa\n");
     if (r.prompt.includes("XOA_A")) fs.unlinkSync(path.join(r.cwd, "a.txt"));
     // Agent tự `git add` mọi thứ (kể cả file đang xung đột mà còn dấu): index không còn báo file đó chưa gộp.
@@ -98,11 +97,14 @@ async function main(r) {
       fs.mkdirSync(path.join(r.cwd, "moi/sau"), { recursive: true });
       fs.writeFileSync(path.join(r.cwd, "moi/sau/c.txt"), "c\n");
     }
-    if (r.mcp && !r.prompt.includes("KHONG_BAO")) {
-      const ws = (r.prompt.match(/WS=([a-z0-9-]+)/) || [])[1] || path.basename(r.cwd);
-      await mcpCall("report_test_result", { workspace: ws, passed: true, command: "node --test", summary: "qua hết" });
+    // Lời giao có TU_COMMIT thì lượt này tự commit code của nó (như agent thật tự commit), trừ file chỉ để trên máy.
+    if (r.prompt.includes("TU_COMMIT") && !r.prompt.includes("KHONG_BAO")) {
+      const sh = (c) => { try { require("child_process").execSync(c, { cwd: r.cwd, stdio: "ignore" }); } catch (e) {} };
+      sh("git add -A");
+      for (const keep of [".env", "khong-co.json", "node_modules", "deps"]) sh("git reset -q -- " + keep);
+      sh("git -c user.name=T -c user.email=t@example.com commit -q -m tu-commit");
     }
-    out({ type: "done", result: "đã thêm b.txt" + (r.git_read_only ? " [git chỉ đọc]" : ""), num_turns: 1, cost_usd: 0.001, usage, duration_ms: 5 });
+    out({ type: "done", result: "đã thêm b.txt", num_turns: 1, cost_usd: 0.001, usage, duration_ms: 5 });
     return;
   }
   if (r.agent.name === "reporter") {
@@ -153,7 +155,7 @@ async function main(r) {
   if (r.agent.name === "lead" && r.session) {
     // Lượt thực hiện kế hoạch đã duyệt: việc đã được engine tạo sẵn.
     const ws = (r.prompt.match(/Việc '([a-z0-9-]+)'/) || [])[1];
-    const a = JSON.parse((await call("assign_task", { agent: "coder", task: "thêm b.txt WS=" + ws, workspace: ws })).content[0].text);
+    const a = JSON.parse((await call("assign_task", { agent: "coder", task: "thêm b.txt TU_COMMIT WS=" + ws, workspace: ws })).content[0].text);
     const w = JSON.parse((await call("wait_task", { run_ids: [a.run_id], timeout_seconds: 30 })).content[0].text);
     await call("report_review", { workspace: ws, approved: true, summary: "đạt tiêu chí" });
     const ready = (await call("request_merge", { workspace: ws, summary: "xong theo kế hoạch" })).content[0].text;
@@ -169,7 +171,7 @@ async function main(r) {
       out({ type: "done", num_turns: 1, cost_usd: 0, usage, duration_ms: 5, result: JSON.stringify({ ws }) });
       return;
     }
-    const a = JSON.parse((await call("assign_task", { agent: "coder", task: "thêm b.txt", workspace: "them-b" })).content[0].text);
+    const a = JSON.parse((await call("assign_task", { agent: "coder", task: "thêm b.txt TU_COMMIT", workspace: "them-b" })).content[0].text);
     const w = JSON.parse((await call("wait_task", { run_ids: [a.run_id], timeout_seconds: 30 })).content[0].text);
     const diff = (await call("workspace_diff", { workspace: "them-b" })).content[0].text;
     await call("report_review", { workspace: "them-b", approved: true, summary: "đạt" });
@@ -382,7 +384,7 @@ fn code_template(f: &Fixture) {
         "lead",
         "Read, studio.create_workspace, studio.assign_task, studio.wait_task, studio.workspace_diff, studio.request_merge, studio.report_review",
     );
-    write_agent(&agents, "coder", "Read, Write, Edit, Bash, studio.report_test_result");
+    write_agent(&agents, "coder", "Read, Write, Edit, Bash");
 }
 
 /// Project `coding` trỏ tới repo của "người dùng", gắn team mẫu `coding`.
@@ -453,7 +455,7 @@ copy_files = [".env", "khong-co.json"]
     let context: String = sqlx::query_scalar("SELECT prompt FROM runs WHERE agent = 'coder'").fetch_one(f.engine.pool()).await.unwrap();
     assert!(context.contains("không bao giờ được commit: .env, khong-co.json"), "{context}");
     assert!(context.contains("đã chạy sẵn `node -e"), "{context}");
-    assert!(r["ready"].as_str().unwrap().contains("chờ người dùng duyệt"));
+    assert!(r["ready"].as_str().unwrap().contains("chờ người dùng duyệt"), "{}", r["ready"]);
     // Lead đọc repo chính và không commit gì vào đó.
     assert_eq!(PathBuf::from(r["cwd"].as_str().unwrap()), std::path::absolute(&repo).unwrap());
     assert_eq!(git(&repo, &["rev-list", "--count", "main"]).await, "1");
@@ -510,10 +512,10 @@ async fn chat_plan_approve_execute() {
     assert_eq!(detail.turns[0].user_message.as_deref(), Some("thêm b.txt\nchi tiết"));
     let plans: Vec<_> = detail.plans.iter().map(|p| (p.version, p.status.as_str(), p.body.workspace.as_str())).collect();
     assert_eq!(plans, vec![(1, "superseded", "them-b"), (2, "proposed", "them-c")]);
-    assert!(f.engine.approve_plan(&detail.plans[0].id, "user", None).await.is_err(), "không duyệt bản đã bị thay");
+    assert!(f.engine.approve_plan(&detail.plans[0].id, "user").await.is_err(), "không duyệt bản đã bị thay");
     assert!(f.engine.list_workspaces(Some("coding")).await.unwrap().is_empty(), "chưa duyệt thì chưa có việc");
 
-    let started = f.engine.approve_plan(&detail.plans[1].id, "user", None).await.unwrap();
+    let started = f.engine.approve_plan(&detail.plans[1].id, "user").await.unwrap();
     let out = f.engine.wait_for(&started.id, Duration::from_secs(60)).await.unwrap().unwrap();
     assert_eq!(out.status, "done", "{:?}", out.error);
     let r: Value = serde_json::from_str(out.result.as_deref().unwrap()).unwrap();
@@ -523,13 +525,19 @@ async fn chat_plan_approve_execute() {
     assert_eq!(r["createError"], true, "lượt thực hiện không tự tạo việc ngoài kế hoạch");
     let ws = f.engine.list_workspaces(Some("coding")).await.unwrap().remove(0);
     assert_eq!((ws.name.as_str(), ws.status.as_str()), ("them-c", "ready"));
+    // Duyệt việc mới: baseline của test chạy ngay trong worktree của việc, XONG trước khi lượt lead bắt đầu.
+    let (baseline_status, baseline_ws, baseline_done): (String, Option<String>, Option<String>) =
+        sqlx::query_as("SELECT status, workspace_id, finished_at FROM test_runs WHERE kind = 'baseline'").fetch_one(f.engine.pool()).await.unwrap();
+    assert_eq!((baseline_status.as_str(), baseline_ws.as_deref()), ("passed", Some(ws.id.as_str())));
+    let lead_started: String = sqlx::query_scalar("SELECT started_at FROM runs WHERE id = ?").bind(&started.id).fetch_one(f.engine.pool()).await.unwrap();
+    assert!(baseline_done.unwrap() <= lead_started, "baseline phải xong trước lượt lead");
 
     let plan = f.engine.plan(&detail.plans[1].id).await.unwrap().unwrap();
     assert_eq!(plan.status, "approved");
     assert_eq!(plan.approved_by.as_deref(), Some("user"));
     assert_eq!(plan.workspace_id.as_deref(), Some(ws.id.as_str()));
     assert_eq!(plan.execution_run.as_deref(), Some(started.id.as_str()));
-    assert!(f.engine.approve_plan(&plan.id, "user", None).await.is_err(), "không duyệt lại");
+    assert!(f.engine.approve_plan(&plan.id, "user").await.is_err(), "không duyệt lại");
     let turns = f.engine.conversation(&conv.id).await.unwrap().unwrap().turns;
     assert_eq!(turns.last().unwrap().turn, "execute");
     assert_eq!(turns.last().unwrap().user_message.as_deref(), Some("Đã duyệt kế hoạch v2"));
@@ -852,7 +860,7 @@ async fn report_team_plan_creates_task_in_report_repo() {
     let first = chat(&f, &conv.id, "thêm b.txt").await;
     assert_eq!(first["planError"], false, "{}", first["plan"]);
     let plan = f.engine.conversation(&conv.id).await.unwrap().unwrap().plans.remove(0);
-    let started = f.engine.approve_plan(&plan.id, "user", None).await.unwrap();
+    let started = f.engine.approve_plan(&plan.id, "user").await.unwrap();
     let out = f.engine.wait_for(&started.id, Duration::from_secs(60)).await.unwrap().unwrap();
     assert_eq!(out.status, "done", "{:?}", out.error);
     let r: Value = serde_json::from_str(out.result.as_deref().unwrap()).unwrap();
@@ -1660,8 +1668,10 @@ async fn reset_custom_has_distinct_message_and_capability_and_tools() {
     e.save_agent(ai("du", &tools_list.iter().map(String::as_str).collect::<Vec<_>>()), true).await.unwrap();
 }
 
-mod direct;
+mod approve_merge;
+mod commit_identity;
 mod cost;
 mod guidance;
 mod lifecycle;
 mod mcp;
+mod test_runs;

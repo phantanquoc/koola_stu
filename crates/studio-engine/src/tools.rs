@@ -90,13 +90,17 @@ fn all_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "request_merge",
-            "description": "Báo việc đã xong (test qua, review duyệt) và chờ người dùng duyệt merge. \
-                            Agent không tự merge được.",
+            "description": "Báo việc đã xong (review duyệt; engine tự chạy test và không được có test nào hỏng thêm so với nhánh gốc) \
+                            và chờ người dùng duyệt merge. Test của bản code hiện tại còn đang chạy thì chờ tối đa 10 phút rồi báo gọi lại \
+                            sau. Agent không tự merge được.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "workspace": { "type": "string" },
-                    "summary": { "type": "string", "description": "Tóm tắt thay đổi, kết quả test và kết luận review cho người duyệt." }
+                    "summary": { "type": "string", "description": "Tóm tắt thay đổi, kết quả test (engine chạy) và kết luận review cho người duyệt." },
+                    "commit_title": { "type": "string",
+                                      "description": "Tuỳ chọn: tiêu đề của commit gộp khi người dùng merge, MỘT dòng tối đa 100 ký tự, viết theo phong cách các commit gần đây \
+                                                      của nhánh gốc (xem lời dặn đầu lượt). Bỏ trống thì dùng tiêu đề kế hoạch." }
                 },
                 "required": ["workspace", "summary"],
                 "additionalProperties": false
@@ -147,31 +151,11 @@ fn all_definitions() -> Vec<Value> {
                     "acceptance_criteria": { "type": "array", "items": { "type": "string" }, "minItems": 1,
                                              "description": "Tiêu chí nghiệm thu kiểm được: test nào phải qua, hành vi nào phải đúng." },
                     "risks": { "type": "array", "items": { "type": "string" } },
-                    "mode": { "type": "string", "enum": ["worktree", "direct"],
-                              "description": "worktree (mặc định): làm trong nhánh và worktree riêng. direct: sửa thẳng trong repo chính, chỉ đề xuất cho thay đổi nhỏ rủi ro thấp (tối đa 3 file, không migration, không auth)." },
                     "risk_level": { "type": "string", "enum": ["low", "medium", "high"],
                                     "description": "high nếu đụng auth, secret, thanh toán, migration dữ liệu, API công khai hoặc nhiều module; \
                                                     low nếu thay đổi nhỏ, cục bộ và có test bao." }
                 },
                 "required": ["title", "goal", "workspace", "steps", "acceptance_criteria", "risk_level"],
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "report_test_result",
-            "description": "Báo kết quả chạy test của một việc, áp dụng cho bản code hiện tại trong worktree. Vai kiểm thử (hoặc vai viết code khi \
-                            team không có vai kiểm thử) gọi sau khi chạy lệnh test thật; team đã có vai kiểm thử thì chỉ vai đó báo. \
-                            Sửa code sau đó thì kết quả này hết hiệu lực. \
-                            request_merge chỉ được nhận khi test gần nhất QUA trên đúng bản code hiện tại.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "workspace": { "type": "string" },
-                    "passed": { "type": "boolean", "description": "true nếu toàn bộ test qua." },
-                    "command": { "type": "string", "description": "Lệnh test đã chạy." },
-                    "summary": { "type": "string", "description": "Số test qua/hỏng; mỗi lỗi: tên test, thông báo, file liên quan." }
-                },
-                "required": ["workspace", "passed", "command", "summary"],
                 "additionalProperties": false
             }
         }),
@@ -315,20 +299,14 @@ pub(crate) async fn call(engine: &Arc<Engine>, caller: &Caller, name: &str, args
         "request_merge" => {
             let name = str_arg(args, "workspace")?;
             let summary = str_arg(args, "summary")?;
-            let ws = engine.mark_ready(&caller.team, name, summary, &caller.run_id).await.map_err(|e| format!("{e:#}"))?;
-            if ws.mode == "direct" {
-                return Ok(format!(
-                    "việc '{}' (sửa trực tiếp trong repo) đang chờ người dùng xem thay đổi rồi Commit lên {} hoặc Bỏ thay đổi",
-                    ws.name, ws.base_branch
-                ));
-            }
+            let commit_title = args.get("commit_title").and_then(Value::as_str);
+            let ws = engine.mark_ready(&caller.team, name, summary, commit_title, &caller.run_id).await.map_err(|e| format!("{e:#}"))?;
             Ok(format!(
                 "việc '{}' (nhánh {}) đang chờ người dùng duyệt merge vào {}",
                 ws.name, ws.branch, ws.base_branch
             ))
         }
-        "report_test_result" => engine.record_verdict(caller, "test", args).await.map_err(|e| format!("{e:#}")),
-        "report_review" => engine.record_verdict(caller, "review", args).await.map_err(|e| format!("{e:#}")),
+        "report_review" => engine.record_review(caller, args).await.map_err(|e| format!("{e:#}")),
         "assign_task" => {
             if caller.depth >= MAX_DELEGATION_DEPTH {
                 return Err("chỉ lượt chạy gốc mới được giao việc; hãy tự làm hoặc trả kết quả cho người giao".into());

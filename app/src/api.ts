@@ -140,15 +140,14 @@ export interface PlanBody {
   acceptance_criteria: string[];
   risks: string[];
   risk_level: "low" | "medium" | "high";
-  /** Cách làm lead gợi ý; mặc định "worktree". */
-  mode?: WorkspaceMode;
 }
 
 export interface PlanRow {
   id: string;
   conversation_id: string;
   version: number;
-  status: "proposed" | "approved" | "superseded";
+  /** `approving`: engine đang tạo/chuẩn bị việc và mở lượt lead; lỗi thì quay về `proposed` kèm `approve_error`. */
+  status: "proposed" | "approving" | "approved" | "superseded";
   body: PlanBody;
   created_by_run: string | null;
   approved_at: string | null;
@@ -156,6 +155,8 @@ export interface PlanRow {
   execution_run: string | null;
   workspace_id: string | null;
   created_at: string;
+  /** Lý do lần duyệt gần nhất thất bại (kế hoạch đã quay về `proposed`); null khi không có lỗi. */
+  approve_error: string | null;
 }
 
 export interface TurnRow {
@@ -222,17 +223,37 @@ export interface WorkspaceRow {
   conflict_files: string[] | null;
   /** Đã merge/huỷ nhưng chưa dọn được thư mục việc. */
   cleanup_pending: boolean;
+  /** Lúc worktree chuẩn bị xong (chép file, setup); null = chưa xong, duyệt lại sẽ chuẩn bị lại. */
+  prepared_at: string | null;
+  /** Tiêu đề commit gộp do lead đặt lúc xin merge; null thì dùng tiêu đề kế hoạch. */
+  commit_title: string | null;
   created_at: string;
   updated_at: string;
 }
 
+/** `direct` chỉ còn ở việc cũ (chế độ sửa trực tiếp đã bị gỡ): hiện như lịch sử. */
 export type WorkspaceMode = "worktree" | "direct";
-export interface Verdict { passed: boolean; summary: string; agent: string; command: string | null; at: string; current: boolean }
-export interface Gate { ok: boolean; missing: string[]; test: Verdict | null; review: Verdict | null; test_required: boolean }
+export interface Verdict { passed: boolean; summary: string; agent: string; at: string; current: boolean }
+/** Lần chạy test của engine cho HEAD của việc (so với baseline của commit gốc). */
+export interface TestRun {
+  id: string;
+  status: "running" | "passed" | "failed" | "error" | "cancelled";
+  commit_sha: string;
+  /** Áp dụng đúng bản code hiện tại của worktree. */
+  current: boolean;
+  /** Test hỏng mà baseline không hỏng. */
+  new_failures: string[];
+  /** Test đang qua ở baseline mà HEAD không còn. */
+  missing: string[];
+  report_format: "jest-json" | "junit" | "node-test" | "exit-code" | null;
+  output_tail: string | null;
+  started_at: string;
+  finished_at: string | null;
+}
+export interface Gate { ok: boolean; missing: string[]; test_run: TestRun | null; review: Verdict | null; test_required: boolean }
 export type WorkspaceView = WorkspaceRow & { gate: Gate; can_resume: boolean; running: boolean; merge_in_progress: boolean };
 export interface MergeCheck { state: "clean" | "conflict" | "unknown" | "not_applicable"; files: string[]; error: string | null }
 export interface SyncResult { state: "up_to_date" | "merged" | "conflict"; files: string[]; run_id: string | null }
-export interface DirectChanges { modified: string[]; created: string[]; deleted: string[] }
 
 export interface WorkspaceDiff {
   stat: string;
@@ -423,9 +444,6 @@ export const api = {
   cleanupWorkspace: (id: string) => invoke<WorkspaceView>("cleanup_workspace", { id }),
   stopWorkspace: (id: string) => invoke<WorkspaceView>("stop_workspace", { id }),
   resumeWorkspace: (id: string) => invoke<{ run_id: string }>("resume_workspace", { id }),
-  directChanges: (id: string) => invoke<DirectChanges>("direct_changes", { id }),
-  commitDirect: (id: string, force: boolean) => invoke<WorkspaceView>("commit_direct", { id, force }),
-  revertDirect: (id: string) => invoke<WorkspaceView>("revert_direct", { id }),
   cancelRun: (id: string) => invoke<number>("cancel_run", { id }),
   conversations: (team: string) => invoke<ConversationRow[]>("list_conversations", { team }),
   createConversation: (project: string, teamTemplate?: string | null) =>
@@ -433,8 +451,8 @@ export const api = {
   conversation: (id: string) => invoke<ConversationDetail | null>("get_conversation", { id }),
   sendChat: (conversationId: string, text: string) =>
     invoke<{ id: string; worktree: string }>("send_chat", { conversationId, text }),
-  approvePlan: (planId: string, mode?: WorkspaceMode) =>
-    invoke<{ id: string; worktree: string }>("approve_plan", { planId, mode: mode ?? null }),
+  approvePlan: (planId: string) =>
+    invoke<{ id: string; worktree: string }>("approve_plan", { planId }),
   settings: () => invoke<Settings>("get_settings"),
   saveSettings: (apiKey: string | null, sdkUsesApiKey: boolean) =>
     invoke<Settings>("save_settings", { apiKey, sdkUsesApiKey }),

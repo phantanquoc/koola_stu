@@ -15,10 +15,13 @@ use serde_json::Value;
 use sqlx::types::Json;
 use studio_core::{AgentDef, ProjectDef, STUDIO_TOOL_PREFIX, SessionSpec, TeamKind, TeamTemplate, is_modifying_tool};
 
-use crate::workspaces::WorktreePrep;
+use crate::workspaces::{WorktreePrep, ensure_not_legacy_direct};
 use crate::{Caller, Engine, RunExtras, StartRun, StartedRun, StudioEvent, WorkspaceRow};
 
 const DEFAULT_TITLE: &str = "Hội thoại mới";
+
+/// Số tiêu đề commit gần nhất của nhánh gốc đưa vào lời dặn đầu lượt thực hiện.
+const RECENT_SUBJECTS: usize = 8;
 
 /// Lỗi khi hội thoại đã có một lượt lead đang chạy.
 pub(crate) const BUSY_MESSAGE: &str = "lead đang làm trong hội thoại này; chờ xong hoặc bấm Dừng";
@@ -63,7 +66,7 @@ pub struct PlanBody {
     pub risks: Vec<String>,
     /// low | medium | high
     pub risk_level: String,
-    /// worktree (mặc định) | direct (sửa trực tiếp trong repo chính, cho thay đổi nhỏ rủi ro thấp).
+    /// Chỉ còn để đọc được kế hoạch cũ (có thể ghi `direct`); bị bỏ qua: mọi việc đều làm trong nhánh + worktree riêng.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
 }
@@ -83,9 +86,6 @@ impl PlanBody {
         if !matches!(self.risk_level.as_str(), "low" | "medium" | "high") {
             bail!("'risk_level' chỉ nhận low, medium hoặc high");
         }
-        if !self.mode.as_deref().is_none_or(|m| matches!(m, "worktree" | "direct")) {
-            bail!("'mode' chỉ nhận worktree hoặc direct");
-        }
         Ok(())
     }
 }
@@ -95,7 +95,7 @@ pub struct PlanRow {
     pub id: String,
     pub conversation_id: String,
     pub version: i64,
-    /// proposed | approved | superseded
+    /// proposed | approving | approved | superseded
     pub status: String,
     pub body: Json<PlanBody>,
     pub created_by_run: Option<String>,
@@ -105,6 +105,8 @@ pub struct PlanRow {
     pub execution_run: Option<String>,
     pub workspace_id: Option<String>,
     pub created_at: String,
+    /// Lý do lần duyệt gần nhất thất bại (kế hoạch quay về `proposed`); NULL khi chưa có lỗi hoặc đã duyệt xong.
+    pub approve_error: Option<String>,
 }
 
 /// Một lượt của lead trong hội thoại (bản rút gọn của `RunRow`).
@@ -145,7 +147,7 @@ pub struct ConversationDetail {
 const CONVERSATION_COLUMNS: &str = "id, team, team_template, title, session_id, created_at, updated_at";
 
 const PLAN_COLUMNS: &str = "id, conversation_id, version, status, body, created_by_run, approved_at, approved_by, \
-     execution_run, workspace_id, created_at";
+     execution_run, workspace_id, created_at, approve_error";
 
 /// Tool cho một lượt của lead: tool có sẵn nhưng bỏ mọi tool sửa file/chạy lệnh, cộng đúng bộ tool studio của lượt.
 fn turn_tools(lead: &AgentDef, studio: &[&str]) -> Vec<String> {
@@ -166,36 +168,11 @@ fn title_from(text: &str) -> String {
     title
 }
 
-/// Hướng dẫn thêm cho lead khi việc sửa trực tiếp: team làm thẳng trong repo của người dùng và không được commit.
-fn direct_instructions(ws: &WorkspaceRow) -> String {
-    if ws.mode != "direct" {
-        return String::new();
-    }
-    format!(
-        "- CHẾ ĐỘ SỬA TRỰC TIẾP: việc '{name}' sửa thẳng trong repo của người dùng ({path}) trên nhánh {base}; không có nhánh hay worktree riêng. \
-         Khi giao việc cho coder và tester, nói rõ họ sửa trực tiếp trong repo của người dùng, KHÔNG chạy lệnh git ghi (add, commit, checkout, stash...) \
-         và chỉ đụng file thuộc phạm vi kế hoạch. request_merge dùng như thường (test + review phải qua trên bản code hiện tại); \
-         sau đó người dùng xem thay đổi rồi Commit hoặc Bỏ thay đổi trong app.\n",
-        name = ws.name,
-        path = ws.path,
-        base = ws.base_branch,
-    )
-}
-
 fn prep_note(prep: &WorktreePrep) -> String {
     let mut s = String::new();
-    if let Some(setup) = &prep.setup {
-        if setup.ok {
-            s.push_str(&format!("- Worktree đã chạy xong `{}` ({} giây).\n", setup.command, setup.seconds));
-        } else {
-            s.push_str(&format!(
-                "- Lệnh setup `{}` LỖI{}. Phần cuối log:\n{}\n  Lỗi do code hay thư viện của repo thì giao coder sửa trước; \
-                 lỗi do môi trường (thiếu công cụ, mạng) thì dừng và báo người dùng.\n",
-                setup.command,
-                if setup.timed_out { " (quá giờ)".to_string() } else { setup.exit_code.map(|c| format!(" (mã {c})")).unwrap_or_default() },
-                setup.output_tail.as_deref().unwrap_or("")
-            ));
-        }
+    // Chuẩn bị lỗi (chép file, setup) làm hỏng việc duyệt ngay từ `approve_steps`: đến đây worktree đã sẵn sàng, chỉ còn cảnh báo.
+    if let Some(setup) = prep.setup.as_ref().filter(|s| s.ok) {
+        s.push_str(&format!("- Worktree đã chạy xong `{}` ({} giây).\n", setup.command, setup.seconds));
     }
     if !prep.missing_files.is_empty() {
         s.push_str(&format!("- Không thấy các file cục bộ sau trong repo chính: {}.\n", prep.missing_files.join(", ")));
@@ -394,6 +371,7 @@ impl Engine {
         if let Some(plan) = self.latest_plan(&conv.id).await? {
             let status = match plan.status.as_str() {
                 "approved" => "đã duyệt",
+                "approving" => "đang được duyệt",
                 "superseded" => "đã bị thay",
                 _ => "đang chờ duyệt",
             };
@@ -442,6 +420,16 @@ impl Engine {
         let conv_id = conv_id.context("propose_plan chỉ dùng được trong hội thoại với người dùng")?;
         let body: PlanBody = serde_json::from_value(args.clone()).map_err(|e| anyhow!("kế hoạch sai dạng: {e}"))?;
         body.validate()?;
+        // Tên việc đã merge hoặc huỷ không dùng lại được (nhánh và lịch sử của nó vẫn còn); việc đang mở thì được làm tiếp.
+        if let Some(used) = self.workspace_by_name(&caller.team, &body.workspace).await? {
+            if used.status == "merged" || used.status == "discarded" {
+                bail!(
+                    "tên việc '{}' đã dùng cho một việc {} trước đây; đặt tên việc khác cho kế hoạch này",
+                    used.name,
+                    if used.status == "merged" { "đã merge" } else { "đã huỷ" }
+                );
+            }
+        }
 
         let id = uuid::Uuid::new_v4().to_string();
         let mut tx = self.pool.begin().await?;
@@ -477,7 +465,7 @@ impl Engine {
                     if outcome.status == "done" {
                         match engine.plan(&plan_id).await {
                             Ok(Some(p)) if p.status == "proposed" => {
-                                if let Err(e) = engine.approve_plan(&plan_id, "auto", None).await {
+                                if let Err(e) = engine.approve_plan(&plan_id, "auto").await {
                                     tracing::warn!(plan = %plan_id, "không tự duyệt được kế hoạch: {e:#}");
                                 }
                             }
@@ -490,25 +478,76 @@ impl Engine {
         Ok((plan, auto))
     }
 
-    /// Duyệt kế hoạch (người dùng bấm, hoặc `by = "auto"` ở nấc 2): tạo hoặc mở lại việc theo
-    /// kế hoạch, rồi giao lead thực hiện trong cùng phiên hội thoại.
-    ///
-    /// `mode` bỏ trống thì theo `mode` trong kế hoạch (mặc định worktree).
-    pub async fn approve_plan(self: &Arc<Self>, plan_id: &str, by: &str, mode: Option<&str>) -> Result<StartedRun> {
-        let plan = self.plan(plan_id).await?.context("không có kế hoạch này")?;
-        if plan.status != "proposed" {
+    /// Duyệt kế hoạch (người dùng bấm, hoặc `by = "auto"` ở nấc 2): tạo hoặc mở lại việc theo kế hoạch, rồi giao lead thực hiện trong
+    /// cùng phiên hội thoại. NGUYÊN TỬ và quan sát được:
+    /// 1. `proposed → approving` bằng MỘT lệnh có điều kiện: hai lần duyệt đồng thời thì chỉ một lần đi tiếp, lần kia bị từ chối.
+    /// 2. Mọi bước sau (tạo/chuẩn bị worktree, baseline test, mở lượt lead) chạy trong `approve_steps`, một đường lỗi duy nhất.
+    /// 3. Xong: `approved` kèm `workspace_id`, `execution_run`, xoá `approve_error`. Lỗi: quay về `proposed`, ghi lý do vào `approve_error`.
+    /// Cả ba bước đều phát sự kiện Plan. Nấc tự động 2 gọi đúng hàm này nên lỗi của nó cũng nằm ở `approve_error`.
+    pub async fn approve_plan(self: &Arc<Self>, plan_id: &str, by: &str) -> Result<StartedRun> {
+        let claimed = sqlx::query("UPDATE plans SET status = 'approving', approve_error = NULL WHERE id = ? AND status = 'proposed'")
+            .bind(plan_id)
+            .execute(&self.pool)
+            .await?;
+        if claimed.rows_affected() != 1 {
+            let plan = self.plan(plan_id).await?.context("không có kế hoạch này")?;
             bail!(
                 "kế hoạch v{} {}",
                 plan.version,
-                if plan.status == "approved" { "đã được duyệt rồi" } else { "đã bị thay bằng bản mới hơn" }
+                match plan.status.as_str() {
+                    "approved" => "đã được duyệt rồi",
+                    "approving" => "đang được duyệt (đã có một lần duyệt đang chạy); chờ nó xong",
+                    _ => "đã bị thay bằng bản mới hơn",
+                }
             );
         }
-        // Bỏ trống thì theo `mode` của kế hoạch, thiếu nữa thì worktree.
-        let want = match mode.or(plan.body.mode.as_deref()).unwrap_or("worktree") {
-            "worktree" => "worktree",
-            "direct" => "direct",
-            other => bail!("chế độ '{other}' không hợp lệ; chỉ nhận worktree hoặc direct"),
+        self.emit_plan(plan_id).await;
+
+        let finished = match self.approve_steps(plan_id, by).await {
+            Ok((started, workspace_id)) => sqlx::query(
+                "UPDATE plans SET status = 'approved', approved_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), approved_by = ?, \
+                 workspace_id = ?, execution_run = ?, approve_error = NULL WHERE id = ? AND status = 'approving'",
+            )
+            .bind(by)
+            .bind(&workspace_id)
+            .bind(&started.id)
+            .bind(plan_id)
+            .execute(&self.pool)
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|r| {
+                if r.rows_affected() == 1 { Ok(started) } else { Err(anyhow!("kế hoạch vừa đổi trạng thái trong lúc duyệt; tải lại hội thoại")) }
+            }),
+            Err(e) => Err(e),
         };
+        match finished {
+            Ok(started) => {
+                self.emit_plan(plan_id).await;
+                Ok(started)
+            }
+            Err(e) => {
+                let reason = format!("{e:#}");
+                // Chỉ kế hoạch còn `approving` mới được trả về `proposed`: kế hoạch đã đổi (bị thay, app mở lại) thì không đụng.
+                sqlx::query("UPDATE plans SET status = 'proposed', approve_error = ? WHERE id = ? AND status = 'approving'")
+                    .bind(&reason)
+                    .bind(plan_id)
+                    .execute(&self.pool)
+                    .await?;
+                self.emit_plan(plan_id).await;
+                Err(e)
+            }
+        }
+    }
+
+    async fn emit_plan(&self, plan_id: &str) {
+        if let Ok(Some(p)) = self.plan(plan_id).await {
+            (self.sink)(StudioEvent::Plan(p));
+        }
+    }
+
+    /// Thân của `approve_plan` (bước 2): trả về lượt lead đã mở và mã việc. Không ghi trạng thái kế hoạch; lỗi ở bất kỳ đâu đều trả `Err`.
+    async fn approve_steps(self: &Arc<Self>, plan_id: &str, by: &str) -> Result<(StartedRun, String)> {
+        let plan = self.plan(plan_id).await?.context("không có kế hoạch này")?;
         let conv = self.conversation_row(&plan.conversation_id).await?.context("không có hội thoại của kế hoạch")?;
         let (project, team) = self.conversation_context(&conv)?;
         let lead = self.lead_of(&team)?;
@@ -517,77 +556,14 @@ impl Engine {
 
         // Tên việc trùng một việc đang mở: làm tiếp trên việc đó (sửa thêm). Không thì tạo việc mới
         // (team báo cáo: việc nằm trong thư mục work/<project>).
-        // Việc sửa trực tiếp có sẵn: giữ `direct_lock` từ lúc kiểm tới khi lượt lead đã được tạo, để Commit/Bỏ thay đổi
-        // không chen vào giữa (lượt lead không tự lấy khoá này nên không khoá chết).
-        let mut direct_guard = None;
-        let (ws, note): (WorkspaceRow, String) = match self.workspace_by_name(&conv.team, &body.workspace).await? {
-            Some(ws) if ws.status == "open" || ws.status == "ready" => {
-                // Mọi chế độ: Merge/Commit đang chạy thì chờ xong rồi kiểm lại trạng thái.
-                direct_guard = Some(self.direct_lock.lock().await);
-                let ws = self.workspace(&ws.id).await?.with_context(|| format!("việc '{}' không còn", ws.name))?;
-                if ws.status != "open" && ws.status != "ready" {
-                    bail!("việc '{}' đã {}; cần kế hoạch với tên việc khác", ws.name, ws.status);
-                }
-                let ws_team = ws.team_template.clone().unwrap_or_else(|| project.default_team().to_string());
-                if ws_team != team.slug {
-                    bail!("việc '{}' thuộc team '{ws_team}'; cần kế hoạch với tên việc khác", ws.name);
-                }
-                // Người dùng chọn rõ một chế độ khác với việc có sẵn thì không đổi chế độ giữa chừng được.
-                if mode.is_some() && ws.mode != want {
-                    bail!(
-                        "việc '{}' đang làm ở chế độ {}; không đổi chế độ giữa chừng, hãy chọn đúng chế độ đó hoặc dùng tên việc khác{}",
-                        ws.name,
-                        if ws.mode == "direct" { "sửa trực tiếp" } else { "nhánh riêng" },
-                        if want == "direct" { crate::direct::WORKTREE_HINT } else { "" }
-                    );
-                }
-                let note = if ws.mode == "direct" { "- Đây là việc sửa trực tiếp có sẵn: làm tiếp trên repo.\n" } else { "- Đây là việc có sẵn: làm tiếp trên nhánh này.\n" };
-                (ws, note.into())
-            }
+        // Cả hai nhánh trả kèm khoá của project, giữ từ lúc kiểm tới khi lượt lead đã được tạo, để Merge/Huỷ không chen vào giữa
+        // (lượt lead không tự lấy khoá này nên không khoá chết). Phần chuẩn bị lâu (setup, baseline) chạy KHÔNG giữ khoá, được che bằng
+        // dấu "đang chuẩn bị" (xem `mark_preparing`).
+        let (ws, note, project_guard) = match self.workspace_by_name(&conv.team, &body.workspace).await? {
+            Some(ws) if ws.status == "open" || ws.status == "ready" => self.approve_reuse(&conv.team, &ws, &project, &team).await?,
             Some(ws) => bail!("việc '{}' đã {}; cần kế hoạch với tên việc khác", ws.name, ws.status),
-            None => {
-                let direct = if want == "direct" {
-                    match self.create_direct_workspace(&project, &team, &body.workspace, plan.created_by_run.as_deref()).await {
-                        Ok(ws) => Some(Ok(ws)),
-                        // Tự duyệt (nấc 2) không có người để hỏi: không sửa trực tiếp được thì làm trong nhánh riêng, và nói cho lead biết.
-                        // Lý do đưa cho lead không kèm gợi ý "duyệt lại với Nhánh riêng": đã rơi về nhánh riêng rồi.
-                        Err(e) if by == "auto" => Some(Err(format!("{e:#}").trim_end_matches(crate::direct::WORKTREE_HINT).to_string())),
-                        Err(e) => return Err(e),
-                    }
-                } else {
-                    None
-                };
-                match direct {
-                    Some(Ok(ws)) => (ws, "- Việc sửa trực tiếp: repo của người dùng đã được kiểm sạch và ghi lại các file có sẵn của họ.\n".into()),
-                    fallback => {
-                        let (ws, prep) = self
-                            .create_workspace(&conv.team, &body.workspace, None, plan.created_by_run.as_deref(), Some(&team.slug))
-                            .await?;
-                        let mut note = String::new();
-                        if let Some(Err(why)) = fallback {
-                            note.push_str(&format!(
-                                "- Kế hoạch gợi ý sửa trực tiếp nhưng không dùng được lúc này ({why}); việc được làm trong nhánh riêng như thường.\n"
-                            ));
-                        }
-                        note.push_str(&prep_note(&prep));
-                        (ws, note)
-                    }
-                }
-            }
+            None => self.approve_new(&conv.team, &body.workspace, plan.created_by_run.as_deref(), &team).await?,
         };
-
-        let marked = sqlx::query(
-            "UPDATE plans SET status = 'approved', approved_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), \
-             approved_by = ?, workspace_id = ? WHERE id = ? AND status = 'proposed'",
-        )
-        .bind(by)
-        .bind(&ws.id)
-        .bind(plan_id)
-        .execute(&self.pool)
-        .await?;
-        if marked.rows_affected() != 1 {
-            bail!("kế hoạch v{} vừa đổi trạng thái; tải lại hội thoại", plan.version);
-        }
 
         let who = if by == "auto" { "tự duyệt ở nấc tự động 2" } else { "người dùng đã duyệt" };
         let plan_json = serde_json::to_string_pretty(body).unwrap_or_default();
@@ -602,22 +578,26 @@ impl Engine {
                 "kết quả gồm những file nào, nguồn đã dùng, kết luận rà soát",
             ),
         };
+        let commit_style = self.commit_style_note(&ws).await;
         let preamble = format!(
             "Chế độ: THỰC HIỆN KẾ HOẠCH v{v} ({who}).\n\
              - Việc '{name}' trên nhánh {branch} đã được tạo sẵn; KHÔNG tạo việc mới. Giao mọi việc kèm workspace '{name}'.\n\
-             {note}{direct}\
+             {note}\
              - {assign}; \
              sửa tối đa {rounds} vòng.\n\
-             - request_merge chỉ được nhận khi kết quả test và review áp dụng đúng bản code hiện tại \
-             (vai kiểm thử báo bằng report_test_result, vai review báo bằng report_review); sửa code sau đó thì phải kiểm lại.\n\
+             - Test do KOOLA_Studio tự chạy sau mỗi lượt sửa (không agent nào báo kết quả test). request_merge chỉ được nhận khi review \
+             (vai review báo bằng report_review) áp dụng đúng bản code hiện tại và test của bản code đó không có test nào hỏng thêm so với \
+             nhánh gốc; test hỏng sẵn từ trước không chặn. Bị từ chối vì test thì request_merge liệt kê test hỏng mới: giao vai viết code sửa. \
+             Sửa code sau đó thì phải review lại.\n\
              - Đạt mọi tiêu chí nghiệm thu thì gọi request_merge, tóm tắt gồm: {summary}, \
              và đối chiếu từng tiêu chí nghiệm thu.\n\
+             {commit_style}\
              - Phải đổi phạm vi đáng kể so với kế hoạch thì dừng, không request_merge, và giải thích để người dùng quyết.\n\
              Kế hoạch đã duyệt:\n{plan_json}",
+            commit_style = commit_style,
             v = plan.version,
             name = ws.name,
             branch = ws.branch,
-            direct = direct_instructions(&ws),
             rounds = team.max_review_rounds,
         );
         let label = if by == "auto" {
@@ -650,24 +630,141 @@ impl Engine {
                 },
             )
             .await;
-        drop(direct_guard);
-        let started = match started {
-            Ok(s) => s,
-            Err(e) => {
-                // Không chạy được: trả kế hoạch về trạng thái chờ để người dùng thử lại.
-                sqlx::query("UPDATE plans SET status = 'proposed', approved_at = NULL, approved_by = NULL WHERE id = ?")
-                    .bind(plan_id)
-                    .execute(&self.pool)
-                    .await?;
-                return Err(e);
-            }
-        };
-        sqlx::query("UPDATE plans SET execution_run = ? WHERE id = ?").bind(&started.id).bind(plan_id).execute(&self.pool).await?;
-        self.touch(&conv.id).await?;
-        if let Some(p) = self.plan(plan_id).await? {
-            (self.sink)(StudioEvent::Plan(p));
+        drop(project_guard);
+        let started = started?;
+        // Lượt lead đã chạy: lỗi ghi phụ (cập nhật giờ hội thoại) không được biến thành lỗi duyệt rồi đưa kế hoạch về `proposed`.
+        if let Err(e) = self.touch(&conv.id).await {
+            tracing::warn!(conversation = %conv.id, "không cập nhật được giờ hội thoại: {e:#}");
         }
-        Ok(started)
+        Ok((started, ws.id))
+    }
+
+    /// Duyệt kế hoạch cho một việc có sẵn (làm tiếp). Trả về việc, ghi chú cho preamble và khoá project đang giữ (người gọi giữ tới khi
+    /// lượt lead được tạo).
+    ///
+    /// Việc đã chuẩn bị xong (`prepared_at` có giá trị): chỉ cần khoá, KHÔNG tắt test đang chạy (lượt lead không sửa gì; lượt sửa sau đó tự
+    /// tắt qua `open_for_run`). Việc chuẩn bị dở (`prepared_at` NULL): chép file, chạy setup lại và baseline rồi mới lượt lead bắt đầu.
+    /// Bước này đụng worktree và lâu (setup tới 15 phút, baseline cả lần chạy test), nên: dưới khoá, kiểm điều kiện, tắt test đang chạy và
+    /// đặt dấu "đang chuẩn bị"; RỒI nhả khoá chuẩn bị. Dấu chặn mọi thao tác khác đụng việc này (`lock_and_quiesce`, `open_for_run`,
+    /// đăng ký chạy test: xem `mark_preparing`), còn các việc khác của project không phải chờ. Chuẩn bị xong thì lấy lại khoá, bỏ dấu
+    /// (theo thứ tự này để không có khe hở) và kiểm lại việc còn mở.
+    async fn approve_reuse(
+        self: &Arc<Self>,
+        project_slug: &str,
+        hint: &WorkspaceRow,
+        project: &ProjectDef,
+        team: &TeamTemplate,
+    ) -> Result<(WorkspaceRow, String, tokio::sync::OwnedMutexGuard<()>)> {
+        const REUSE: &str = "- Đây là việc có sẵn: làm tiếp trên nhánh này.\n";
+        let guard = self.project_lock(project_slug).await;
+        let ws = self.workspace(&hint.id).await?.with_context(|| format!("việc '{}' không còn", hint.name))?;
+        ensure_not_legacy_direct(&ws)?;
+        if ws.status != "open" && ws.status != "ready" {
+            bail!("việc '{}' đã {}; cần kế hoạch với tên việc khác", ws.name, ws.status);
+        }
+        let ws_team = ws.team_template.clone().unwrap_or_else(|| project.default_team().to_string());
+        if ws_team != team.slug {
+            bail!("việc '{}' thuộc team '{ws_team}'; cần kế hoạch với tên việc khác", ws.name);
+        }
+        self.ensure_not_preparing(&ws.id).await?;
+        if ws.prepared_at.is_some() {
+            return Ok((ws, REUSE.into(), guard));
+        }
+        self.cancel_tests(&ws.id).await;
+        let preparing = self.mark_preparing(&ws.id);
+        drop(guard);
+
+        let prepared = async {
+            let prep = self.prepare_workspace(&ws).await?;
+            if let Some(why) = prep.failure() {
+                bail!("chuẩn bị lại việc '{}' lỗi: {why}", ws.name);
+            }
+            let fresh = self.workspace(&ws.id).await?.unwrap_or_else(|| ws.clone());
+            self.baseline_for_new_task(&fresh, true).await;
+            Ok::<_, anyhow::Error>(prep)
+        }
+        .await;
+        let guard = self.project_lock(project_slug).await;
+        drop(preparing);
+        match prepared {
+            Ok(prep) => {
+                let ws = self.workspace(&ws.id).await?.with_context(|| format!("việc '{}' không còn", ws.name))?;
+                if ws.status != "open" && ws.status != "ready" {
+                    bail!("việc '{}' đã {} trong lúc duyệt; cần kế hoạch với tên việc khác", ws.name, ws.status);
+                }
+                Ok((ws, format!("{REUSE}{}", prep_note(&prep)), guard))
+            }
+            Err(e) => {
+                // Đã tắt lần chạy test đang dở mà rồi không làm tiếp được: chạy lại cho HEAD (bỏ qua nếu việc đã đóng).
+                drop(guard);
+                self.spawn_head_trigger(&ws.id);
+                Err(e)
+            }
+        }
+    }
+
+    /// Duyệt kế hoạch cho một việc MỚI: tạo việc, chuẩn bị (chép file, setup), baseline của test, tất cả dưới dấu "đang chuẩn bị" mà
+    /// KHÔNG giữ khoá project. Xong thì lấy khoá, bỏ dấu và đọc lại việc: nếu việc đã bị huỷ hay merge trong lúc đó thì duyệt lỗi
+    /// (`approve_error`), không mở lượt lead trên một việc đã chết.
+    async fn approve_new(
+        self: &Arc<Self>,
+        project_slug: &str,
+        name: &str,
+        created_by_run: Option<&str>,
+        team: &TeamTemplate,
+    ) -> Result<(WorkspaceRow, String, tokio::sync::OwnedMutexGuard<()>)> {
+        let (ws, prep, preparing) = self.create_workspace_preparing(project_slug, name, None, created_by_run, Some(&team.slug)).await?;
+        // Chuẩn bị worktree lỗi (chép file, setup) là lỗi duyệt: việc vẫn còn (`prepared_at` NULL) để lần duyệt sau chuẩn bị lại.
+        if let Some(why) = prep.failure() {
+            bail!("chuẩn bị worktree của việc '{}' lỗi: {why}", ws.name);
+        }
+        // Việc mới còn nguyên ở commit gốc: chạy baseline của test ngay tại đây (dùng lại nếu đã có cho commit này) TRƯỚC khi lead
+        // bắt đầu. Baseline lỗi không làm hỏng việc duyệt (so sánh rơi về "HEAD phải thoát 0").
+        self.baseline_for_new_task(&ws, true).await;
+        let guard = self.project_lock(project_slug).await;
+        drop(preparing);
+        let ws = self.workspace(&ws.id).await?.with_context(|| format!("việc '{}' không còn", ws.name))?;
+        if ws.status != "open" && ws.status != "ready" {
+            bail!("việc '{}' đã {} trong lúc duyệt; không mở lượt lead trên việc đã đóng", ws.name, ws.status);
+        }
+        let note = prep_note(&prep);
+        Ok((ws, note, guard))
+    }
+
+    /// Dòng lời dặn về phong cách tiêu đề commit: tối đa `RECENT_SUBJECTS` tiêu đề commit gần nhất của nhánh gốc. Rỗng khi không đọc được
+    /// (repo mới chưa có commit, project bị gỡ...): chỉ là gợi ý, không bao giờ làm hỏng việc mở lượt.
+    pub(crate) async fn commit_style_note(&self, ws: &WorkspaceRow) -> String {
+        let subjects = async {
+            let (project, template) = self.workspace_context(ws).await?;
+            let repo = self.repo_for(&project, template.kind).await?;
+            repo.recent_subjects(&ws.base_branch, RECENT_SUBJECTS).await
+        }
+        .await
+        .unwrap_or_default();
+        let list = if subjects.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " Các commit gần đây của {} (theo phong cách này):\n{}",
+                ws.base_branch,
+                subjects.iter().map(|s| format!("    {s}")).collect::<Vec<_>>().join("\n")
+            )
+        };
+        format!(
+            "- Khi người dùng merge, việc được gộp thành MỘT commit trên {}. Truyền `commit_title` cho request_merge: một dòng, tối đa 100 ký tự, \
+             mô tả thay đổi theo kiểu các commit gần đây của repo; bỏ trống thì dùng tên kế hoạch.{list}\n",
+            ws.base_branch
+        )
+    }
+
+    /// Kế hoạch đã duyệt gần nhất của việc.
+    pub(crate) async fn approved_plan_of(&self, workspace_id: &str) -> Result<Option<PlanRow>> {
+        Ok(sqlx::query_as::<_, PlanRow>(&format!(
+            "SELECT {PLAN_COLUMNS} FROM plans WHERE workspace_id = ? AND status = 'approved' ORDER BY approved_at DESC, version DESC LIMIT 1"
+        ))
+        .bind(workspace_id)
+        .fetch_optional(&self.pool)
+        .await?)
     }
 }
 
@@ -695,12 +792,7 @@ impl Engine {
     pub(crate) async fn prepare_lead_turn(&self, ws: &WorkspaceRow) -> Result<LeadTurn> {
         let (_, team) = self.workspace_context(ws).await?;
         let lead = self.lead_of(&team)?;
-        let plan = sqlx::query_as::<_, PlanRow>(&format!(
-            "SELECT {PLAN_COLUMNS} FROM plans WHERE workspace_id = ? AND status = 'approved' ORDER BY approved_at DESC, version DESC LIMIT 1"
-        ))
-        .bind(&ws.id)
-        .fetch_optional(&self.pool)
-        .await?;
+        let plan = self.approved_plan_of(&ws.id).await?;
         let conv = match &plan {
             Some(p) => self.conversation_row(&p.conversation_id).await?,
             None => None,
@@ -725,15 +817,18 @@ impl Engine {
         let mut preamble = format!(
             "Chế độ: {mode}.\n\
              - Việc '{name}' trên nhánh {branch} (gốc {base}) đã có sẵn; KHÔNG tạo việc mới. Giao mọi việc kèm workspace '{name}'.\n\
-             {direct}{detail}\n\
-             - request_merge chỉ được nhận khi kết quả test và review áp dụng đúng bản code hiện tại \
-             (vai kiểm thử báo bằng report_test_result, vai review báo bằng report_review); sửa code sau đó thì phải kiểm lại.\n\
+             {detail}\n\
+             - Test do KOOLA_Studio tự chạy sau mỗi lượt sửa (không agent nào báo kết quả test). request_merge chỉ được nhận khi review \
+             (vai review báo bằng report_review) áp dụng đúng bản code hiện tại và test của bản code đó không có test nào hỏng thêm so với \
+             nhánh gốc; test hỏng sẵn từ trước không chặn. Bị từ chối vì test thì request_merge liệt kê test hỏng mới: giao vai viết code sửa. \
+             Sửa code sau đó thì phải review lại.\n\
              - Sửa tối đa {rounds} vòng trong lượt này; hết vòng mà chưa đạt thì dừng và báo người dùng còn vướng gì.\n\
+             {commit_style}\
              - Phải đổi phạm vi đáng kể so với kế hoạch thì dừng, không request_merge, và giải thích để người dùng quyết.",
+            commit_style = self.commit_style_note(ws).await,
             name = ws.name,
             branch = ws.branch,
             base = ws.base_branch,
-            direct = direct_instructions(ws),
             rounds = team.max_review_rounds,
         );
         if let Some(plan) = &plan {
@@ -798,14 +893,12 @@ mod tests {
         let mut bad = ok.clone();
         bad["risk_level"] = "thấp".into();
         assert!(serde_json::from_value::<PlanBody>(bad).unwrap().validate().is_err());
+        // Kế hoạch cũ còn trường `mode`: vẫn đọc được và trường đó bị bỏ qua.
         for good in ["worktree", "direct"] {
             let mut with_mode = ok.clone();
             with_mode["mode"] = good.into();
             serde_json::from_value::<PlanBody>(with_mode).unwrap().validate().unwrap();
         }
-        let mut bad = ok.clone();
-        bad["mode"] = "tuỳ ý".into();
-        assert!(serde_json::from_value::<PlanBody>(bad).unwrap().validate().is_err(), "mode lạ phải bị từ chối");
         let mut bad = ok;
         bad["la"] = "trường lạ".into();
         assert!(serde_json::from_value::<PlanBody>(bad).is_err(), "trường lạ phải bị từ chối");

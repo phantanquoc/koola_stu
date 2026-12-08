@@ -18,6 +18,8 @@ uuid.workspace = true
 axum.workspace = true
 # Sửa teams/<slug>.toml mà vẫn giữ chú thích người dùng viết.
 toml_edit = "0.25"
+# Đọc báo cáo test JUnit XML (chỉ đọc, DOM nhỏ, không phụ thuộc thêm).
+roxmltree = "0.21"
 # Kho bí mật trên keyring của hệ điều hành (app và CLI bật feature `keyring`).
 keyring = { version = "4", optional = true }
 

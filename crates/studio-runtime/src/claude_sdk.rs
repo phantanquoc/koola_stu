@@ -45,12 +45,12 @@ pub struct ClaudeSdkRuntime {
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Phiên bản giao thức runner mà bản Rust này nói. Giữ khớp `PROTOCOL_VERSION` trong `runner-claude/src/protocol.ts`.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// Thời gian chờ dòng `ready` mặc định.
 pub const READY_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Dòng đầu tiên runner ghi ra stdout: `{"type":"ready","protocol":3}`. Không phải `RunEvent`, không chuyển tiếp.
+/// Dòng đầu tiên runner ghi ra stdout: `{"type":"ready","protocol":4}`. Không phải `RunEvent`, không chuyển tiếp.
 #[derive(Debug, Deserialize)]
 struct Hello {
     #[serde(rename = "type")]
@@ -671,7 +671,7 @@ mod tests {
         assert_error_and_killed(
             "wrongproto",
             r#"process.stdout.write(JSON.stringify({type:'ready',protocol:1})+String.fromCharCode(10)); setInterval(() => {}, 1000);"#,
-            &["không đúng phiên bản giao thức (cần protocol 3)", "npm run build", "npm run package"],
+            &["không đúng phiên bản giao thức (cần protocol 4)", "npm run build", "npm run package"],
         )
         .await;
     }
@@ -727,7 +727,7 @@ mod tests {
     #[tokio::test]
     async fn runner_with_matching_hello_runs_normally() {
         let body = r#"
-process.stdout.write(JSON.stringify({type:'ready',protocol:3})+'\n');
+process.stdout.write(JSON.stringify({type:'ready',protocol:4})+'\n');
 let buf = '';
 process.stdin.on('data', d => {
   buf += d;
@@ -758,7 +758,7 @@ process.stdin.on('data', d => {
     #[tokio::test]
     async fn probe_returns_mcp_status() {
         let body = r#"
-process.stdout.write(JSON.stringify({type:'ready',protocol:3})+'\n');
+process.stdout.write(JSON.stringify({type:'ready',protocol:4})+'\n');
 let buf = '';
 process.stdin.on('data', d => {
   buf += d;
@@ -781,7 +781,7 @@ process.stdin.on('data', d => {
     #[tokio::test]
     async fn probe_error_event_becomes_err() {
         let body = r#"
-process.stdout.write(JSON.stringify({type:'ready',protocol:3})+'\n');
+process.stdout.write(JSON.stringify({type:'ready',protocol:4})+'\n');
 process.stdin.on('data', () => {
   process.stdout.write(JSON.stringify({type:'error',message:'hỏng rồi'})+'\n');
   process.exit(1);
@@ -797,7 +797,7 @@ process.stdin.on('data', () => {
     #[tokio::test]
     async fn probe_timeout_kills_runner() {
         let body = r#"
-process.stdout.write(JSON.stringify({type:'ready',protocol:3})+'\n');
+process.stdout.write(JSON.stringify({type:'ready',protocol:4})+'\n');
 process.stdin.resume();
 setInterval(() => {}, 1000);
 "#;

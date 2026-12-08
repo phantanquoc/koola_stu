@@ -9,7 +9,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use studio_core::{McpServerState, McpSource, ProjectDef};
 use studio_engine::{
-    AgentInput, AgentView, DirectChanges, SaveAgentResult, SaveTeamResult, TeamInput, TeamView, ConversationDetail, ConversationRow, DirListing, Engine, EngineConfig, FileContent, FileDiff, FileRoot, FileRootRef, FileStat, FileStatus,
+    AgentInput, AgentView, SaveAgentResult, SaveTeamResult, TeamInput, TeamView, ConversationDetail, ConversationRow, DirListing, Engine, EngineConfig, FileContent, FileDiff, FileRoot, FileRootRef, FileStat, FileStatus,
     MergeCheck, ProjectInput, ProjectView, RepoInspection, ResumeStarted, RunDetail, RunRow, RuntimeSettings, StartRun, StartedRun,
     Lesson, Lessons, SyncResult, TreeStatus, WorkspaceDiff, WorkspaceView, ImportCandidate, ImportGroup, ImportResult, KeyringSecretStore, McpScope, McpServerInput, McpServerItem, SaveMcpResult,
 };
@@ -299,27 +299,6 @@ async fn discard_workspace(state: tauri::State<'_, AppState>, id: String) -> Res
     state.0.workspace_view(row).await.map_err(anyhow_err)
 }
 
-/// Thay đổi của việc sửa trực tiếp so với lúc bắt đầu: file sửa, file mới, file xoá.
-#[tauri::command]
-async fn direct_changes(state: tauri::State<'_, AppState>, id: String) -> Result<DirectChanges, String> {
-    state.0.direct_changes(&id).await.map_err(anyhow_err)
-}
-
-/// Chỉ người dùng gọi được (nút Commit): commit đúng các thay đổi của việc sửa trực tiếp lên nhánh gốc, chưa push.
-/// `force` bỏ qua cổng (test/review).
-#[tauri::command]
-async fn commit_direct(state: tauri::State<'_, AppState>, id: String, force: bool) -> Result<WorkspaceView, String> {
-    let row = state.0.commit_direct(&id, force).await.map_err(anyhow_err)?;
-    state.0.workspace_view(row).await.map_err(anyhow_err)
-}
-
-/// Chỉ người dùng gọi được (nút Bỏ thay đổi): trả file đã sửa về như cũ và xoá file việc tạo ra.
-#[tauri::command]
-async fn revert_direct(state: tauri::State<'_, AppState>, id: String) -> Result<WorkspaceView, String> {
-    let row = state.0.revert_direct(&id).await.map_err(anyhow_err)?;
-    state.0.workspace_view(row).await.map_err(anyhow_err)
-}
-
 /// Dọn lại worktree và nhánh của việc đã merge/huỷ mà lần dọn trước lỗi.
 #[tauri::command]
 async fn cleanup_workspace(state: tauri::State<'_, AppState>, id: String) -> Result<WorkspaceView, String> {
@@ -366,8 +345,8 @@ async fn send_chat(state: tauri::State<'_, AppState>, conversation_id: String, t
 
 /// Chỉ người dùng gọi được (qua nút Duyệt): lead không có đường nào tự duyệt kế hoạch của mình.
 #[tauri::command]
-async fn approve_plan(state: tauri::State<'_, AppState>, plan_id: String, mode: Option<String>) -> Result<StartedRun, String> {
-    state.0.approve_plan(&plan_id, "user", mode.as_deref()).await.map_err(anyhow_err)
+async fn approve_plan(state: tauri::State<'_, AppState>, plan_id: String) -> Result<StartedRun, String> {
+    state.0.approve_plan(&plan_id, "user").await.map_err(anyhow_err)
 }
 
 /// Người dùng dừng một lượt chạy (và các lượt con của nó).
@@ -621,9 +600,6 @@ fn main() {
             cleanup_workspace,
             stop_workspace,
             resume_workspace,
-            direct_changes,
-            commit_direct,
-            revert_direct,
             cancel_run,
             list_conversations,
             create_conversation,

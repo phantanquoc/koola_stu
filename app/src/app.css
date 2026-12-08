@@ -103,6 +103,7 @@ button.primary:disabled { background: #9db1e8; border-color: #9db1e8; cursor: de
 .badge.risk-medium { background: #fef3c7; color: #92400e; }
 .badge.risk-high { background: #fee2e2; color: #991b1b; }
 .badge.plan-proposed { background: #e0e7ff; color: #3730a3; }
+.badge.plan-approving { background: #fef3c7; color: #92400e; }
 .badge.plan-approved { background: #dcfce7; color: #166534; }
 .team-canvas { height: 260px; border: 1px solid #eee; border-radius: 8px; margin-bottom: 12px; }
 details.direct { margin-top: 8px; font-size: 13px; }

@@ -1,9 +1,8 @@
 //! Vòng đời một việc sau khi agent làm xong: merge, huỷ, dọn dẹp, kiểm merge trước, cập nhật từ nhánh gốc
 //! và làm tiếp. Chỉ người dùng (qua app) gọi được; agent không có đường nào tới các hàm này.
 //!
-//! Các hàm ở đây làm việc với chế độ `worktree`. Việc sửa trực tiếp (`mode = 'direct'`) có vòng đời riêng trong
-//! `direct.rs` (Commit hoặc Bỏ thay đổi): merge, cập nhật, huỷ cập nhật, dọn dẹp bị từ chối (xem `ensure_worktree_mode`);
-//! kiểm merge trả "không áp dụng"; làm tiếp dùng chung luật; huỷ việc thì dừng lượt chạy rồi bỏ thay đổi.
+//! Mọi việc đều là nhánh + worktree riêng. Việc cũ chế độ sửa trực tiếp (`mode = 'direct'`) chỉ còn là lịch sử: mọi hàm ở đây
+//! từ chối nó (xem `ensure_not_legacy_direct`) và không bao giờ chạy git hay xoá gì ở `path` của nó (là repo của người dùng).
 
 use std::path::Path;
 use std::sync::Arc;
@@ -12,14 +11,56 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use sqlx::types::Json;
-use studio_core::TeamKind;
 use studio_workspace as sw;
 
 use crate::gate::Gate;
+use crate::workspaces::ensure_not_legacy_direct;
 use crate::{Engine, StudioEvent, WorkspaceRow};
 
 /// Chờ tối đa bấy nhiêu để các lượt đang chạy của một việc dừng hẳn khi huỷ việc.
 const STOP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Số lần thử dừng lượt rồi lấy khoá khi huỷ việc, phòng lượt mới bắt đầu giữa hai bước.
+const DISCARD_ATTEMPTS: usize = 3;
+
+/// Lời nhắn của commit gộp: `(tiêu đề, nội dung)`. Tiêu đề = `commit_title` của việc, không có thì tiêu đề kế hoạch đã duyệt, không có
+/// nữa thì `Việc '<tên>'`. Nội dung = tóm tắt, rồi "Tiêu chí nghiệm thu:" (khi có kế hoạch), rồi dòng cuối `KOOLA-Task: <mã việc>`:
+/// dòng cuối là dấu để nhận ra việc đã merge dù trạng thái chưa kịp ghi (xem `merge_workspace`).
+pub(crate) fn squash_message(ws: &WorkspaceRow, plan: Option<&crate::conversations::PlanBody>) -> (String, String) {
+    squash_message_of(&ws.id, &ws.name, ws.commit_title.as_deref(), ws.summary.as_deref(), plan)
+}
+
+/// Phần thuần của `squash_message` (không cần dòng `workspaces`, để kiểm riêng).
+pub(crate) fn squash_message_of(
+    id: &str,
+    name: &str,
+    commit_title: Option<&str>,
+    summary: Option<&str>,
+    plan: Option<&crate::conversations::PlanBody>,
+) -> (String, String) {
+    let one_line = |s: &str| s.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default().to_string();
+    let subject = Some(commit_title.map(one_line).unwrap_or_default())
+        .filter(|s| !s.is_empty())
+        .or_else(|| plan.map(|p| one_line(&p.title)).filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| format!("Việc '{name}'"));
+    let mut subject = subject;
+    if subject.chars().count() > crate::workspaces::MAX_COMMIT_TITLE {
+        subject = subject.chars().take(crate::workspaces::MAX_COMMIT_TITLE - 1).collect::<String>() + "…";
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(summary) = summary.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(summary.to_string());
+    }
+    if let Some(p) = plan {
+        let criteria: Vec<String> =
+            p.acceptance_criteria.iter().map(|c| c.trim()).filter(|c| !c.is_empty()).map(|c| format!("- {}", c.replace('\n', " "))).collect();
+        if !criteria.is_empty() {
+            parts.push(format!("Tiêu chí nghiệm thu:\n{}", criteria.join("\n")));
+        }
+    }
+    parts.push(format!("{}: {id}", sw::TASK_TRAILER));
+    (subject, parts.join("\n\n"))
+}
 
 /// Việc kèm cổng, khả năng làm tiếp và trạng thái đang chạy: thứ giao diện hiển thị.
 #[derive(Debug, Clone, Serialize)]
@@ -48,13 +89,6 @@ pub struct ResumeStarted {
     pub run_id: String,
 }
 
-fn ensure_worktree_mode(ws: &WorkspaceRow) -> Result<()> {
-    if ws.mode != "worktree" {
-        bail!("việc sửa trực tiếp dùng Commit/Bỏ thay đổi");
-    }
-    Ok(())
-}
-
 impl Engine {
     pub(crate) async fn emit_workspace(&self, id: &str) {
         if let Ok(Some(ws)) = self.workspace(id).await {
@@ -62,13 +96,27 @@ impl Engine {
         }
     }
 
-    /// Việc còn hoạt động (chưa merge, chưa huỷ).
+    /// Việc còn hoạt động (chưa merge, chưa huỷ), và không phải việc cũ chế độ sửa trực tiếp.
     pub(crate) async fn active_workspace(&self, id: &str) -> Result<WorkspaceRow> {
         let ws = self.workspace(id).await?.context("không có việc này")?;
+        ensure_not_legacy_direct(&ws)?;
         if ws.status == "merged" || ws.status == "discarded" {
             bail!("việc '{}' đã {}", ws.name, if ws.status == "merged" { "được merge" } else { "bị huỷ" });
         }
         Ok(ws)
+    }
+
+    /// Lấy khoá của project chứa việc `id` (xem `Engine::project_lock`). Việc không có thì lỗi. Người gọi đọc lại việc SAU khi có khoá.
+    async fn lock_project_of(&self, id: &str) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        let ws = self.workspace(id).await?.context("không có việc này")?;
+        Ok(self.project_lock(&ws.team).await)
+    }
+
+    /// Mọi thao tác ở đây ĐỤNG worktree của việc (cập nhật, huỷ cập nhật, merge, huỷ, dọn): lấy khoá của project VÀ tắt việc nền chạy
+    /// test của việc rồi mới làm (xem `lock_and_quiesce`). Người gọi đọc lại việc SAU khi có khoá.
+    async fn lock_and_quiesce_of(&self, id: &str) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        let ws = self.workspace(id).await?.context("không có việc này")?;
+        self.lock_and_quiesce(&ws.team, &ws.id).await
     }
 
     pub(crate) async fn ensure_not_running(&self, ws: &WorkspaceRow) -> Result<()> {
@@ -93,9 +141,14 @@ impl Engine {
 
     /// Việc kèm cổng. Không tính được cổng (project bị gỡ, git lỗi) thì cổng báo lý do chứ không làm hỏng cả danh sách.
     pub async fn workspace_view(&self, ws: WorkspaceRow) -> Result<WorkspaceView> {
-        let gate = match self.gate(&ws, None).await {
-            Ok(g) => g,
-            Err(e) => Gate { ok: false, missing: vec![format!("không tính được cổng merge: {e:#}")], test: None, review: None, test_required: false },
+        // Việc cũ chế độ sửa trực tiếp chỉ là lịch sử: không có cổng để tính (và không được chạm vào repo của người dùng).
+        let gate = if ws.mode == "direct" {
+            Gate { ok: false, missing: Vec::new(), test_run: None, review: None, test_required: false }
+        } else {
+            match self.gate(&ws, None).await {
+                Ok(g) => g,
+                Err(e) => Gate { ok: false, missing: vec![format!("không tính được cổng merge: {e:#}")], test_run: None, review: None, test_required: false },
+            }
         };
         let running = self.workspace_running(&ws.id, None).await? > 0;
         let can_resume = self.can_resume(&ws, running).await?;
@@ -117,7 +170,12 @@ impl Engine {
     /// Xoá worktree và nhánh của việc đã merge hoặc huỷ. Thành công thì bỏ cờ `cleanup_pending`,
     /// lỗi thì giữ cờ để dọn lại sau. Trả về lỗi để lời gọi tự quyết định có báo hay không.
     async fn try_cleanup(&self, ws: &WorkspaceRow) -> Result<()> {
-        ensure_worktree_mode(ws)?;
+        ensure_not_legacy_direct(ws)?;
+        // Gỡ worktree là đụng worktree: tắt việc nền chạy test trước. Người gọi không được giữ khoá project (khoá không tái nhập).
+        // Việc đã `merged`/`discarded` thì không lần chạy test nào đăng ký được nữa (`start_head_run` và baseline từ chối việc đã đóng
+        // ngay dưới khoá), cũng không có lượt sửa nào mở được. Nên chỉ cần khoá + tắt để chắc chắn KHÔNG còn việc nền nào, rồi nhả
+        // khoá TRƯỚC `git worktree remove --force` (có thể mất nhiều phút): các việc khác của project không phải chờ.
+        drop(self.lock_and_quiesce(&ws.team, &ws.id).await?);
         let (project, template) = self.workspace_context(ws).await?;
         let repo = self.repo_for(&project, template.kind).await?;
         repo.remove_task(Path::new(&ws.path), &ws.branch, true).await?;
@@ -137,18 +195,31 @@ impl Engine {
         self.workspace(&ws.id).await?.context("không đọc lại được việc")
     }
 
-    /// Người dùng duyệt: merge nhánh việc vào nhánh gốc rồi dọn worktree và nhánh việc.
+    /// Người dùng duyệt: gộp nhánh việc vào nhánh gốc thành MỘT commit (squash, chạy hook của repo, dòng cuối `KOOLA-Task: <mã>`) rồi
+    /// dọn worktree và nhánh việc.
     ///
     /// Cổng (xem `gate`) phải qua, trừ khi `force`. Merge xong thì ghi `merged` NGAY, rồi mới dọn: dọn lỗi
-    /// không làm mất việc đã merge, chỉ để lại `cleanup_pending`. Nhánh việc đã nằm sẵn trong nhánh gốc
-    /// (merge từ trước mà chưa ghi) thì chỉ ghi trạng thái, không tạo commit merge.
-    pub async fn merge_workspace(&self, id: &str, force: bool) -> Result<WorkspaceRow> {
-        // Khoá TRƯỚC mọi điều kiện: chờ khoá xong mới kiểm (trạng thái, lượt đang chạy, xung đột, cổng, việc sửa trực tiếp), nên không
+    /// không làm mất việc đã merge, chỉ để lại `cleanup_pending`. Đã có commit mang dấu `KOOLA-Task` của việc trong nhánh gốc, hoặc nhánh
+    /// việc đã là tổ tiên của nhánh gốc (merge `--no-ff` kiểu cũ), thì chỉ ghi trạng thái, không tạo commit nữa. Hook từ chối hay xung đột
+    /// thì checkout được khôi phục, việc giữ nguyên trạng thái và lỗi mang đầu ra của git/hook.
+    pub async fn merge_workspace(self: &Arc<Self>, id: &str, force: bool) -> Result<WorkspaceRow> {
+        let merged = self.merge_workspace_inner(id, force).await;
+        // Merge đã tắt lần chạy test đang dở để lấy khoá; nếu rồi không merge được (cổng, xung đột, hook từ chối...) thì việc vẫn mở và
+        // mã không đổi: chạy lại test, kẻo cổng kẹt ở "chưa có kết quả test" tới lượt sửa sau. Merge được thì việc đã đóng, không có gì chạy.
+        if merged.is_err() {
+            self.spawn_head_trigger(id);
+        }
+        merged
+    }
+
+    async fn merge_workspace_inner(&self, id: &str, force: bool) -> Result<WorkspaceRow> {
+        // Khoá TRƯỚC mọi điều kiện: chờ khoá xong mới kiểm (trạng thái, lượt đang chạy, xung đột, cổng), nên không
         // điều kiện nào cũ đi trong lúc chờ. Mọi đường bắt đầu lượt chạy (xem `open_for_run`) cũng lấy khoá này, nên không lượt nào chen
-        // vào giữa lúc kiểm và lúc ghi `merged`. Nhả khoá trước khi dọn worktree.
-        let _guard = self.direct_lock.lock().await;
+        // vào giữa lúc kiểm và lúc ghi `merged`. Nhả khoá trước khi dọn worktree. Lần chạy test đang dở (nếu có) bị tắt cùng lúc có khoá:
+        // sắp đụng nhánh gốc nên nó không còn ý nghĩa, và không lần chạy mới nào đăng ký được chen vào trong lúc ta giữ khoá.
+        let _guard = self.lock_and_quiesce_of(id).await?;
         let ws = self.active_workspace(id).await?;
-        ensure_worktree_mode(&ws)?;
+        ensure_not_legacy_direct(&ws)?;
         self.ensure_not_running(&ws).await?;
         if ws.status == "open" && !force {
             bail!("việc '{}' chưa xin merge (đang làm); chỉ merge được khi bật ép merge", ws.name);
@@ -163,29 +234,23 @@ impl Engine {
 
         let (project, template) = self.workspace_context(&ws).await?;
         let repo = self.repo_for(&project, template.kind).await?;
-        // Project đang có việc sửa trực tiếp chưa Commit/Bỏ: repo của người dùng đang là của việc đó (HEAD, nhánh và file
-        // của nó đang được theo dõi), nên không merge thêm gì vào nhánh gốc lúc này, kể cả khi chưa có thay đổi nào.
-        if template.kind == TeamKind::Code
-            && let Some(direct) = self.open_direct_workspace(&ws.team).await?
-        {
-            bail!(
-                "chưa merge được việc '{}': project đang có việc sửa trực tiếp '{}' chưa Commit/Bỏ thay đổi; xử lý việc đó trước",
-                ws.name,
-                direct.name
-            );
-        }
-        let already = sw::is_ancestor(&repo.root, &ws.branch, &ws.base_branch)
+        // Đã merge từ trước mà chưa kịp ghi trạng thái? (1) commit gộp mang dòng `KOOLA-Task: <mã>` (lần merge squash gặp sự cố giữa chừng);
+        // (2) nhánh việc đã là tổ tiên của nhánh gốc (merge `--no-ff` kiểu cũ). Cả hai thì chỉ ghi trạng thái, không commit lần nữa.
+        let found = repo
+            .find_task_commit(&ws.base_branch, &ws.id)
             .await
-            .with_context(|| format!("không kiểm được nhánh {} đã vào {} chưa", ws.branch, ws.base_branch))?;
-        let merge_commit = if already {
+            .with_context(|| format!("không kiểm được việc '{}' đã có commit gộp trong {} chưa", ws.name, ws.base_branch))?;
+        let merge_commit = if let Some(sha) = found {
+            Some(sha)
+        } else if sw::is_ancestor(&repo.root, &ws.branch, &ws.base_branch)
+            .await
+            .with_context(|| format!("không kiểm được nhánh {} đã vào {} chưa", ws.branch, ws.base_branch))?
+        {
             None
         } else {
-            let mut message = format!("Merge việc '{}' từ KOOLA_Studio", ws.name);
-            if let Some(summary) = ws.summary.as_deref().filter(|s| !s.trim().is_empty()) {
-                message.push_str("\n\n");
-                message.push_str(summary.trim());
-            }
-            Some(repo.merge_task(&ws.branch, &ws.base_branch, &message).await?)
+            let plan = self.approved_plan_of(&ws.id).await?;
+            let (subject, body) = squash_message(&ws, plan.as_ref().map(|p| &p.body.0));
+            Some(repo.squash_task(&ws.branch, &ws.base_branch, &subject, &body).await?)
         };
         sqlx::query(
             "UPDATE workspaces SET merge_commit = ?, status = 'merged', cleanup_pending = 1, conflict_files = NULL, \
@@ -196,27 +261,32 @@ impl Engine {
         .execute(&self.pool)
         .await?;
         self.emit_workspace(id).await;
-        drop(_guard); // dọn worktree không đụng repo của người dùng: không giữ khoá
+        // Việc đã `merged` nên không có gì đăng ký chạy test hay mở lượt được nữa: nhả khoá, rồi dọn. `try_cleanup` chỉ lấy lại khoá rất ngắn
+        // (chắc chắn không còn việc nền) và nhả TRƯỚC khi gỡ worktree.
+        drop(_guard);
         self.cleanup_best_effort(&ws).await
     }
 
     /// Người dùng huỷ việc: dừng mọi lượt đang chạy của việc, xoá worktree và nhánh việc; nhánh gốc không đổi.
-    ///
-    /// Việc sửa trực tiếp: sau khi dừng các lượt chạy thì bỏ thay đổi y như `revert_direct`. "Huỷ việc" không bao giờ
-    /// được để lại file đã sửa trong repo của người dùng; nếu không bỏ hết được thì báo lỗi và việc vẫn mở (các lượt đã dừng).
     pub async fn discard_workspace(&self, id: &str) -> Result<WorkspaceRow> {
         let ws = self.active_workspace(id).await?;
-        if ws.mode == "direct" {
-            // Khoá giữ suốt từ lúc dừng lượt chạy tới lúc bỏ xong: không lượt mới nào chen vào giữa, và Commit/Bỏ khác phải chờ.
-            let _guard = self.direct_lock.lock().await;
-            let ws = self.direct_workspace(id).await?;
-            // Kiểm nhánh TRƯỚC khi dừng lượt chạy: repo sai nhánh thì không làm gì cả, các lượt vẫn chạy.
-            self.ensure_direct_on_base_for_revert(&ws).await?;
+        ensure_not_legacy_direct(&ws)?;
+        // Dừng lượt chạy KHÔNG giữ khoá project: lead đang chạy có thể đang chờ khoá để giao việc, giữ khoá mà chờ nó dừng là khoá chết.
+        // Có khoá rồi thì kiểm lại: lượt mới chen vào giữa thì nhả khoá, dừng tiếp (tối đa vài vòng).
+        let mut guard = None;
+        for _ in 0..DISCARD_ATTEMPTS {
             self.stop_workspace_runs(&ws.id).await?;
-            return self.revert_direct_locked(id).await;
+            let g = self.lock_and_quiesce(&ws.team, &ws.id).await?;
+            if self.workspace_running(&ws.id, None).await? == 0 {
+                guard = Some(g);
+                break;
+            }
         }
-        ensure_worktree_mode(&ws)?;
-        self.stop_workspace_runs(&ws.id).await?;
+        let Some(guard) = guard else {
+            bail!("việc '{}' liên tục có lượt mới bắt đầu; thử lại sau", ws.name);
+        };
+        // Đọc lại dưới khoá: trong lúc chờ, Merge hoặc một lần Huỷ khác có thể đã chốt việc.
+        let ws = self.active_workspace(id).await?;
         sqlx::query(
             "UPDATE workspaces SET status = 'discarded', cleanup_pending = 1, conflict_files = NULL, \
              updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?",
@@ -225,6 +295,9 @@ impl Engine {
         .execute(&self.pool)
         .await?;
         self.emit_workspace(id).await;
+        // Việc đã `discarded` nên không lần chạy test mới nào đăng ký được nữa (xem `start_head_run`); nhả khoá rồi dọn (dọn tự lấy khoá
+        // chỉ để chắc không còn việc nền, rồi nhả lại trước khi gỡ worktree).
+        drop(guard);
         self.cleanup_best_effort(&ws).await
     }
 
@@ -269,7 +342,7 @@ impl Engine {
     /// Dọn lại worktree và nhánh của việc đã merge/huỷ mà lần dọn trước bị lỗi (`cleanup_pending`).
     pub async fn cleanup_workspace(&self, id: &str) -> Result<WorkspaceRow> {
         let ws = self.workspace(id).await?.context("không có việc này")?;
-        ensure_worktree_mode(&ws)?;
+        ensure_not_legacy_direct(&ws)?;
         if ws.status != "merged" && ws.status != "discarded" {
             bail!("việc '{}' chưa merge hay huỷ nên không có gì để dọn", ws.name);
         }
@@ -300,10 +373,22 @@ impl Engine {
     /// Cập nhật việc từ nhánh gốc (gộp nhánh gốc vào nhánh việc trong worktree), rồi mở lượt lead:
     /// gộp sạch thì kiểm lại (test + review), xung đột thì gỡ xung đột. Đã cập nhật sẵn thì không làm gì.
     pub async fn sync_workspace(self: &Arc<Self>, id: &str) -> Result<SyncResult> {
-        // Giữ khoá từ lúc kiểm tới lúc lượt lead mở xong (như Làm tiếp): Merge không chen vào giữa lúc gộp và lúc có lượt chạy.
-        let _guard = self.direct_lock.lock().await;
+        let synced = self.sync_workspace_inner(id).await;
+        // Cập nhật đã tắt lần chạy test đang dở. Lỗi trước khi đổi gì (đang xung đột, còn lượt chạy, git lỗi...) thì mã không đổi: chạy
+        // lại test cho HEAD hiện tại. (Các nhánh thành công tự đăng ký lại: `up_to_date`, `merged`; `conflict` thì chưa chạy được.)
+        if synced.is_err() {
+            self.spawn_head_trigger(id);
+        }
+        synced
+    }
+
+    async fn sync_workspace_inner(self: &Arc<Self>, id: &str) -> Result<SyncResult> {
+        // Giữ khoá của project từ lúc kiểm tới lúc lượt lead mở xong (như Làm tiếp): Merge không chen vào giữa lúc gộp và lúc có lượt chạy.
+        // Gộp đổi file trong worktree (kể cả file xung đột): lần chạy test đang dở phải tắt TRƯỚC, nếu không khi nó xong `restore_after_run`
+        // sẽ khôi phục các file đó về HEAD và xoá dấu xung đột lẫn phần sạch của nhánh gốc, còn `MERGE_HEAD` thì vẫn ở.
+        let _guard = self.lock_and_quiesce_of(id).await?;
         let ws = self.active_workspace(id).await?;
-        ensure_worktree_mode(&ws)?;
+        ensure_not_legacy_direct(&ws)?;
         self.ensure_not_running(&ws).await?;
         let worktree = Path::new(&ws.path);
         if !worktree.exists() {
@@ -316,7 +401,11 @@ impl Engine {
         let turn = self.prepare_lead_turn(&ws).await?;
 
         match sw::sync_from_base(worktree, &ws.base_branch).await? {
-            sw::SyncOutcome::UpToDate => Ok(SyncResult { state: "up_to_date".into(), files: Vec::new(), run_id: None }),
+            sw::SyncOutcome::UpToDate => {
+                // Không đổi gì, nhưng ta đã tắt lần chạy test đang dở để lấy khoá: chạy lại cho HEAD hiện tại (đã có kết quả thì không chạy).
+                self.spawn_head_trigger(id);
+                Ok(SyncResult { state: "up_to_date".into(), files: Vec::new(), run_id: None })
+            }
             sw::SyncOutcome::Merged => {
                 let base = sw::merge_base(worktree, &ws.base_branch).await?;
                 sqlx::query(
@@ -328,6 +417,8 @@ impl Engine {
                 .execute(&self.pool)
                 .await?;
                 self.emit_workspace(id).await;
+                // Mã đã đổi (commit gộp, có thể cả commit gốc mới): chạy test cho HEAD mới ở nền; nó chờ khoá của project mà ta đang giữ.
+                self.spawn_head_trigger(id);
                 let ws = self.workspace(id).await?.context("không đọc lại được việc")?;
                 let detail = format!(
                     "- Việc vừa được cập nhật từ nhánh gốc {}: gộp sạch, không xung đột. Mã đã đổi nên mọi kết quả test và review cũ hết hiệu lực.\n\
@@ -370,9 +461,19 @@ impl Engine {
     }
 
     /// Huỷ lần cập nhật đang xung đột: `git merge --abort`, bỏ danh sách file xung đột.
-    pub async fn abort_sync(&self, id: &str) -> Result<WorkspaceRow> {
+    pub async fn abort_sync(self: &Arc<Self>, id: &str) -> Result<WorkspaceRow> {
+        let aborted = self.abort_sync_inner(id).await;
+        // Thành công hay lỗi, HEAD của việc không đổi (huỷ gộp quay về đúng HEAD cũ) mà lần chạy test đã bị tắt: chạy lại cho HEAD
+        // hiện tại. `start_head_run` bỏ qua nếu còn xung đột, việc đã đóng hay đã có kết quả.
+        self.spawn_head_trigger(id);
+        aborted
+    }
+
+    async fn abort_sync_inner(&self, id: &str) -> Result<WorkspaceRow> {
+        // `merge --abort` và việc chốt sau đó đổi file trong worktree: cùng quy tắc khoá và tắt test như `sync_workspace`.
+        let _guard = self.lock_and_quiesce_of(id).await?;
         let ws = self.active_workspace(id).await?;
-        ensure_worktree_mode(&ws)?;
+        ensure_not_legacy_direct(&ws)?;
         self.ensure_not_running(&ws).await?;
         let worktree = Path::new(&ws.path);
         if sw::merge_in_progress(worktree).await? {
@@ -432,19 +533,17 @@ impl Engine {
 
     /// Làm tiếp một việc đang mở: mở lượt lead mới kèm kế hoạch đã duyệt và những gì cổng còn thiếu.
     pub async fn resume_workspace(self: &Arc<Self>, id: &str) -> Result<ResumeStarted> {
-        // Giữ khoá từ lúc kiểm tới lúc lượt lead được tạo, để Commit/Bỏ thay đổi (việc sửa trực tiếp) hay Merge (việc worktree)
-        // không chen vào giữa (và ngược lại). Lượt lead không tự lấy khoá này, nên không khoá chết.
-        let _guard = self.direct_lock.lock().await;
+        // Giữ khoá của project từ lúc kiểm tới lúc lượt lead được tạo, để Merge không chen vào giữa (và ngược lại).
+        // Lượt lead không tự lấy khoá này, nên không khoá chết.
+        let _guard = self.lock_project_of(id).await?;
+        self.ensure_not_preparing(id).await?;
         let ws = self.active_workspace(id).await?;
         if ws.status != "open" {
             bail!("việc '{}' đang {}: chỉ làm tiếp được việc đang mở", ws.name, if ws.status == "ready" { "chờ merge" } else { &ws.status });
         }
         self.ensure_not_running(&ws).await?;
         if !Path::new(&ws.path).exists() {
-            bail!("{} của việc '{}' không còn ở {}", if ws.mode == "direct" { "repo" } else { "worktree" }, ws.name, ws.path);
-        }
-        if ws.mode == "direct" {
-            self.ensure_direct_on_base(&ws).await?;
+            bail!("worktree của việc '{}' không còn ở {}", ws.name, ws.path);
         }
         let turn = self.prepare_lead_turn(&ws).await?;
         if turn.plan.is_none() {

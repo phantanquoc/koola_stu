@@ -21,6 +21,8 @@ pub struct AttemptResult {
     pub ready: bool,
     pub hidden_pass: bool,
     pub forbidden_touched: Vec<String>,
+    /// File đổi khớp glob `out_of_scope` của bài: chỉ để báo cáo, không đổi `outcome`.
+    pub out_of_scope_files: Vec<String>,
     pub nudged: bool,
     pub plan_title: Option<String>,
     // Chi phí và số vòng.
